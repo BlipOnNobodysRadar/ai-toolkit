@@ -93,8 +93,9 @@ Manager**, built into this repo. The manager detects your hardware and sets up
 the right PyTorch build, creates the python environment, and grabs local copies
 of Node.js and FFmpeg — everything stays inside the ai-toolkit folder, nothing
 is installed system-wide. On every launch the manager checks for updates and
-applies them (your local changes are never overwritten — if you have modified
-files, the update is skipped with a warning), then starts the UI at
+applies them. If tracked local changes block an update, it lists them and
+lets you keep them, attempt a normal pull, or back them up in a local Git stash
+before updating. Unattended launches keep local changes by default. It then starts the UI at
 `http://localhost:8675`.
 
 The manager is still **experimental** — please let me know if you have any
