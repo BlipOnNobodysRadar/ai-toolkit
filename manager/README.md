@@ -51,8 +51,7 @@ python3 -m manager doctor      # diagnose problems
   Windows it strips the `libc` fields off the Linux-only optional binaries
   (`@next/swc-linux-*`, rollup, lightningcss), on Linux it adds them back — so
   with the install baked into `npm run build_and_start` every user got a dirty
-  tree on every launch, which then blocks `manager update` (a dirty tree aborts
-  the pull). `nodejs.ensure_ui_deps` owns the install instead: `npm install
+  tree on every launch, which then blocks `manager update` by default. `nodejs.ensure_ui_deps` owns the install instead: `npm install
   --no-save`, gated on a hash of `ui/package.json` + `ui/package-lock.json`
   (stored in the venv state), with the lockfile bytes snapshotted and restored
   either way. `manager launch` therefore runs `npm run db_build_start`, not
@@ -86,10 +85,11 @@ python3 -m manager doctor      # diagnose problems
 - **Update flow**: `update` pulls fast-forward only, then **re-execs**
   `python -m manager sync` so the freshly pulled manager code — not the stale
   in-memory copy — performs its own dependency sync and migrations.
-  **Local work is never overwritten**: a dirty tree aborts the update by
-  default (untracked files don't count), `--auto` (used by the run_* scripts)
-  warns and skips the pull instead so launching still works, and there is no
-  reset/clean anywhere — even `--force` relies on git itself refusing to
-  clobber modified files.
-- **Migrations** ([migrations.py](migrations.py)): one-time post-update steps,
-  each applied at most once per environment.
+  If incoming commits are available and tracked edits are present, the manager
+  lists the files. At a terminal, choose to skip the pull (default), attempt a
+  normal fast-forward pull with the edits intact, or stash tracked edits and
+  update without reapplying them. The stash is local and recoverable with
+  `git stash list` / `git stash apply`. Untracked/ignored files are not cleaned,
+  and diverged branches or remaining submodule edits are not forcibly reset.
+  Noninteractive `--auto` retains local changes and skips the pull; `--force`
+  still means attempt a non-destructive fast-forward pull.
