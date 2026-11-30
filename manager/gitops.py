@@ -30,13 +30,42 @@ def current_commit():
     return out
 
 
+def tracked_changes():
+    """List staged/unstaged tracked changes, including dirty submodules.
+
+    Include the branch header so util.run's stripping cannot remove the
+    leading space of the first porcelain status entry.
+    """
+    _, out = _git([
+        "status", "--porcelain=v1", "--branch",
+        "--untracked-files=no", "--ignore-submodules=none",
+    ])
+    return [line for line in (out or "").splitlines()
+            if line and not line.startswith("##")]
+
+
 def is_dirty():
-    _, out = _git(["status", "--porcelain"])
-    # untracked files don't block updates; modified/staged tracked files do
-    for line in (out or "").splitlines():
-        if not line.startswith("??"):
-            return True
-    return False
+    return bool(tracked_changes())
+
+
+def can_fast_forward():
+    """Whether updating to the fetched upstream would preserve local commits."""
+    code, _ = _git(["merge-base", "--is-ancestor", "HEAD", "@{u}"], check=False)
+    return code == 0
+
+
+def stash_tracked_changes():
+    """Back up tracked edits without removing untracked/ignored files.
+
+    Do not pop the stash automatically: the user chose to update without
+    these edits. A submodule's internal changes are not saved by this stash;
+    callers must check tracked_changes() again before pulling.
+    """
+    code, _ = _git(
+        ["stash", "push", "-m", "AI Toolkit manager: before code update"],
+        capture=False, check=False,
+    )
+    return code == 0
 
 
 def fetch():
