@@ -93,3 +93,5 @@ python3 -m manager doctor      # diagnose problems
   and diverged branches or remaining submodule edits are not forcibly reset.
   Noninteractive `--auto` retains local changes and skips the pull; `--force`
   still means attempt a non-destructive fast-forward pull.
+- **Migrations** ([migrations.py](migrations.py)): one-time post-update steps,
+  each applied at most once per environment.
