@@ -648,3 +648,14 @@ def test_fused_backward_warns_by_default_and_refuses_in_strict_mode_for_active_d
     monkeypatch.setenv('AITK_STRICT_INVARIANTS', '1')
     with pytest.raises(ValueError, match='fused backward-stepping optimizer'):
         f._check_accumulation_support(optimizer)
+
+
+@pytest.mark.parametrize("flush_between", [False, True])
+def test_microbatch_allocator_flush_is_opt_in(tmp_path, monkeypatch, flush_between):
+    f, p, raw = trainer(tmp_path, gas=1, rawr=False, optimizer="sgd")
+    f.model_config.low_vram = True
+    f.train_config.empty_cache_between_microbatches = flush_between
+    calls = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append(1))
+    f.hook_train_loop([torch.ones_like(p), torch.ones_like(p)])
+    assert len(calls) == (2 if flush_between else 0)

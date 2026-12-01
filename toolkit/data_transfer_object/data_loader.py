@@ -633,6 +633,32 @@ class DataLoaderBatchDTO:
             print(e)
             raise e
 
+    def pin_memory(self):
+        from toolkit.advanced_prompt_embeds import AdvancedPromptEmbeds
+
+        def pin(value):
+            if isinstance(value, torch.Tensor):
+                return value.pin_memory() if value.device.type == 'cpu' else value
+            if isinstance(value, list):
+                return [pin(item) for item in value]
+            if isinstance(value, tuple):
+                return tuple(pin(item) for item in value)
+            if isinstance(value, dict):
+                return {key: pin(item) for key, item in value.items()}
+            if isinstance(value, AdvancedPromptEmbeds):
+                for key in value.keys():
+                    value[key] = pin(value[key])
+            elif isinstance(value, PromptEmbeds):
+                for key in ("text_embeds", "pooled_embeds", "attention_mask"):
+                    setattr(value, key, pin(getattr(value, key)))
+            return value
+
+        # Operate on transfer storage directly: reading .tensor would expand uint8 pixels.
+        for name, value in vars(self).items():
+            if name != "file_items" and value is not None:
+                setattr(self, name, pin(value))
+        return self
+
     def get_is_reg_list(self):
         return [x.is_reg for x in self.file_items]
 

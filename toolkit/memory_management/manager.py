@@ -1,5 +1,6 @@
 import ctypes
 import gc
+from collections import defaultdict
 
 import torch
 from .manager_modules import (
@@ -12,7 +13,8 @@ from .manager_modules import (
     _storage_device,
     _ensure_cpu_pinned,
 )
-import random
+
+from toolkit.print import print_acc
 
 LINEAR_MODULES = [
     "Linear",
@@ -26,25 +28,106 @@ CONV_MODULES = [
     "QConv2d",
 ]
 
-UNMANAGED_MODULES = [
-    "LayerNorm",
-    "BatchNorm1d",
-    "BatchNorm2d",
-    "BatchNorm3d",
-    "GroupNorm",
-    "InstanceNorm1d",
-    "InstanceNorm2d",
-    "InstanceNorm3d",
-    "Embedding",
-    "EmbeddingBag",
-    "RNNBase",
-    "LSTM",
-    "GRU",
-    "RNN",
-    "Conv3d"
-]
 
-UNMANAGED_MODULES_INCLUDES = ["RotaryEmbedding", "Norm", "RotaryPosEmbed"]
+def _storage_bytes(tensor):
+    # Tensor subclasses (e.g. torchao) can have several packed physical tensors.
+    if hasattr(tensor, "__tensor_flatten__"):
+        names, _ = tensor.__tensor_flatten__()
+        for name in names:
+            yield from _storage_bytes(getattr(tensor, name))
+    else:
+        storage = tensor.untyped_storage()
+        yield storage._cdata, storage.nbytes()
+
+
+def _moves_to_cpu(manager_type, is_buffer, name):
+    if manager_type is EmbeddingLayerMemoryManager:
+        return is_buffer or name == "weight"
+    if manager_type is OstrisLinearLayerMemoryManager:
+        return is_buffer or name == "bias"
+    return manager_type is not None and not is_buffer and name in ("weight", "bias")
+
+
+def _offload_plan(root, fraction, ignore):
+    """Choose whole tied groups in registration order against the eligible byte budget."""
+    if not 0 <= fraction <= 1:
+        raise ValueError("offload_percent must be in [0, 1]")
+    ignored = {child for obj in ignore if isinstance(obj, torch.nn.Module) for child in obj.modules()}
+    excluded_storage = {key for obj in ignore if isinstance(obj, torch.Tensor)
+                        for key, size in _storage_bytes(obj)}
+    parent = {}
+    sizes = {}
+    owners = {}
+    movable_storage = set()
+    resident_storage = set()
+    managers = {}
+    resident = set()
+    aliases = defaultdict(list)
+    views = defaultdict(list)
+
+    def group(module):
+        while parent[module] is not module:
+            parent[module] = parent[parent[module]]
+            module = parent[module]
+        return module
+
+    for module in root.modules():
+        parent[module] = module
+        kind = module.__class__.__name__
+        if kind in LINEAR_MODULES:
+            managers[module] = (OstrisLinearLayerMemoryManager if getattr(module, "is_ostris_quantized", False)
+                                else LinearLayerMemoryManager)
+        elif kind in CONV_MODULES:
+            managers[module] = ConvLayerMemoryManager
+        elif isinstance(module, torch.nn.Embedding) and module.weight.numel() * module.weight.element_size() > 64 * 1024 * 1024:
+            managers[module] = EmbeddingLayerMemoryManager
+        if module not in managers or module in ignored:
+            resident.add(module)
+        for table in (module._parameters, module._buffers):
+            for name, tensor in table.items():
+                if tensor is None:
+                    continue
+                aliases[id(tensor)].append((table, name))
+                if type(tensor) in (torch.Tensor, torch.nn.Parameter) and tensor.layout == torch.strided:
+                    views[tensor.untyped_storage()._cdata].append((table, name))
+                for key, size in _storage_bytes(tensor):
+                    sizes[key] = size
+                    movable = _moves_to_cpu(managers.get(module), table is module._buffers, name)
+                    (movable_storage if movable else resident_storage).add(key)
+                    if key in excluded_storage:
+                        resident.add(module)
+                    previous = owners.setdefault(key, module)
+                    parent[group(module)] = group(previous)
+
+    excluded = {group(m) for m in resident}
+    # A custom layer may register auxiliary state in addition to its bouncing
+    # weights. A resident auxiliary alias must also keep its tied owner resident.
+    excluded.update(group(owners[key]) for key in movable_storage & resident_storage)
+    weights = defaultdict(int)
+    for key, module in owners.items():
+        if key in movable_storage:
+            weights[group(module)] += sizes[key]
+    candidates = list(dict.fromkeys(group(m) for m in managers if group(m) not in excluded))
+    target = sum(weights[g] for g in candidates) * fraction
+    selected = set()
+    offloaded = 0
+    for g in candidates:
+        size = weights[g]
+        if offloaded + size <= target:
+            selected.add(g)
+            offloaded += size
+    tied_views = []
+    for refs in views.values():
+        if len({id(table[name]) for table, name in refs}) > 1:
+            # Snapshot aliased views before pinning or device moves split their storage.
+            first = refs[0][0][refs[0][1]]
+            storage = first.untyped_storage()
+            raw = torch.empty(0, device=first.device, dtype=torch.uint8).set_(storage, 0, (storage.nbytes(),), (1,))
+            layouts = [(table, name, table[name].storage_offset(), table[name].shape, table[name].stride())
+                       for table, name in refs]
+            tied_views.append((raw, layouts))
+    return ({m: manager for m, manager in managers.items() if group(m) in selected},
+            offloaded, sum(sizes.values()) - offloaded, [a for a in aliases.values() if len(a) > 1], tied_views)
 
 
 class MemoryManager:
@@ -55,7 +138,7 @@ class MemoryManager:
     ):
         self.module: torch.nn.Module = module
         self.process_device: torch.device = process_device
-        self.unmanaged_modules: list[torch.nn.Module] = []
+        self.resident_modules: list[torch.nn.Module] = []
 
     def memory_managed_to(self, *args, **kwargs):
         # the manager owns placement: the resident (unmanaged/ignore) set must
@@ -77,14 +160,8 @@ class MemoryManager:
         move_resident = target_device is not None and (
             torch.device(target_device) == torch.device(self.process_device)
         )
-        if target_device is None or move_resident:
-            # first move all the unmanaged modules
-            for module in self.unmanaged_modules:
-                if isinstance(module, torch.Tensor):
-                    # Parameters and bare tensor buffers cannot move this way
-                    module.data = module.data.to(*args, **kwargs)
-                else:
-                    module.to(*args, **kwargs)
+        if move_resident:
+            self._place_resident(self.process_device)
         # check for a dtype argument
         dtype = None
         if "dtype" in kwargs:
@@ -98,6 +175,20 @@ class MemoryManager:
             return self.module._mm_to(dtype=dtype)
         return self.module
 
+    def _place_resident(self, device):
+        for child in self.resident_modules:
+            manager_type = type(child._layer_memory_manager) if hasattr(child, "_layer_memory_manager") else None
+            for name, param in list(child.named_parameters(recurse=False)):
+                if _moves_to_cpu(manager_type, False, name):
+                    continue
+                if name in getattr(child, "_cpu_master_parameter_names", ()):
+                    param.data = _ensure_cpu_pinned(param.data).detach()
+                elif _storage_device(param) != device:
+                    _move_own_param(child, name, param, device)
+            for name, buf in child.named_buffers(recurse=False):
+                if not _moves_to_cpu(manager_type, True, name) and buf.device != device:
+                    child._buffers[name] = buf.to(device)
+
     @classmethod
     def attach(
         cls,
@@ -110,6 +201,7 @@ class MemoryManager:
             # already attached
             return
 
+        plan, offloaded, resident, aliases, tied_views = _offload_plan(module, offload_percent, ignore_modules)
         module._memory_manager = cls(module, device)
 
         # override the to method to handle memory management
@@ -145,168 +237,41 @@ class MemoryManager:
             # exotic class layouts (__slots__ etc.): keep the original class
             module._mm_orig_class = None
 
-        # add ignore modules to unmanaged list; they must stay RESIDENT on the
-        # compute device (fp32 tables, pad tokens) — a model attached while
-        # parked on cpu would otherwise feed cpu tensors into gpu math
-        for im in ignore_modules:
-            module._memory_manager.unmanaged_modules.append(im)
-            try:
-                if isinstance(im, torch.Tensor):
-                    im.data = im.data.to(device)
-                elif isinstance(im, torch.nn.Module):
-                    im.to(device)
-            except Exception:
-                pass
+        manager = module._memory_manager
+        manager.offloaded_bytes, manager.resident_bytes = offloaded, resident
+        print_acc(f"Layer offload: {offloaded:,} offloaded bytes, {resident:,} resident bytes "
+                  f"({len(plan)} managed layers)")
+        for child in module.modules():
+            layer_manager = plan.get(child)
+            if layer_manager is not None:
+                layer_manager.attach(child, manager)
+                ara_ref = getattr(child, "ara_lora_ref", None)
+                if ara_ref is not None and ara_ref() is not None:
+                    MemoryManager.attach(ara_ref(), device)
 
-        # count ignore modules as processed — including their whole subtree: an
-        # ignored module stays resident, so none of its children may get a
-        # layer manager (a managed child would pin its weight back to cpu
-        # behind the parent's back)
-        modules_processed = [x for x in ignore_modules]
-        for im in ignore_modules:
-            if isinstance(im, torch.nn.Module):
-                modules_processed.extend(im.modules())
+        # Generic linear/conv managers bounce weight and bias only. Any additional
+        # direct state stays on the compute device, including buffers on managed layers.
+        manager.resident_modules = list(module.modules())
+        manager._place_resident(device)
 
-        # weights tied to an embedding (lm_head <-> embed_tokens) must not be
-        # managed: pinning the linear's weight to cpu strands the (unmanaged)
-        # embedding that shares the same tensor
-        embedding_weight_ptrs = {
-            m.weight.data_ptr()
-            for m in module.modules()
-            if isinstance(m, torch.nn.Embedding)
-        }
-        # weights of embeddings that get MANAGED (cpu-resident bouncing): a
-        # linear sharing one of these must be managed too, not left resident
-        managed_embedding_ptrs = set()
-        # attach to all modules
-        for name, sub_module in module.named_modules():
-            for child_name, child_module in sub_module.named_modules():
-                if (
-                    child_module.__class__.__name__ in LINEAR_MODULES
-                    and child_module not in modules_processed
-                ):
-                    skip = False
-                    if offload_percent < 1.0:
-                        # randomly skip some modules
-                        if random.random() > offload_percent:
-                            skip = True
-                    if (
-                        not getattr(child_module, "is_ostris_quantized", False)
-                        and isinstance(getattr(child_module, "weight", None), torch.Tensor)
-                        and child_module.weight.data_ptr() in embedding_weight_ptrs
-                        and child_module.weight.data_ptr()
-                        not in managed_embedding_ptrs
-                    ):
-                        skip = True
-                    if skip:
-                        module._memory_manager.unmanaged_modules.append(child_module)
-                    else:
-                        # linear; OstrisLinear bounces its quantized buffers instead
-                        # of a dequantized weight (module.weight is a property)
-                        if getattr(child_module, "is_ostris_quantized", False):
-                            OstrisLinearLayerMemoryManager.attach(
-                                child_module, module._memory_manager
-                            )
-                        else:
-                            LinearLayerMemoryManager.attach(
-                                child_module, module._memory_manager
-                            )
-                        # attach to ARA as well
-                        if hasattr(child_module, "ara_lora_ref"):
-                            ara = child_module.ara_lora_ref()
-                            if ara not in modules_processed:
-                                MemoryManager.attach(
-                                    ara,
-                                    device,
-                                )
-                    modules_processed.append(child_module)
-                elif (
-                    child_module.__class__.__name__ in CONV_MODULES
-                    and child_module not in modules_processed
-                ):
-                    skip = False
-                    if offload_percent < 1.0:
-                        # randomly skip some modules
-                        if random.random() > offload_percent:
-                            skip = True
-                    if skip:
-                        module._memory_manager.unmanaged_modules.append(child_module)
-                    else:
-                        # conv
-                        ConvLayerMemoryManager.attach(
-                            child_module, module._memory_manager
-                        )
-                        # attach to ARA as well
-                        if hasattr(child_module, "ara_lora_ref"):
-                            ara = child_module.ara_lora_ref()
-                            if ara not in modules_processed:
-                                MemoryManager.attach(
-                                    ara,
-                                    device,
-                                )
-                            modules_processed.append(ara)
-                    modules_processed.append(child_module)
-                elif (
-                    isinstance(child_module, torch.nn.Embedding)
-                    and child_module not in modules_processed
-                    and child_module.weight.numel()
-                    * child_module.weight.element_size()
-                    > 64 * 1024 * 1024
-                ):
-                    # (the cpu gather is autograd-transparent, so a trainable
-                    # embedding still gets grads — they just land on cpu)
-                    # large frozen vocab table: cpu-resident, rows gathered on
-                    # cpu (only the looked-up tokens cross the bus)
-                    EmbeddingLayerMemoryManager.attach(
-                        child_module, module._memory_manager
-                    )
-                    # a tied lm_head must bounce the (now cpu-resident) shared
-                    # weight rather than stay resident; record both the pre-
-                    # and post-move ptrs (a cpu->cpu move keeps the tensor)
-                    managed_embedding_ptrs.add(child_module.weight.data_ptr())
-                    embedding_weight_ptrs.add(child_module.weight.data_ptr())
-                    modules_processed.append(child_module)
-                elif child_module.__class__.__name__ in UNMANAGED_MODULES or any(
-                    inc in child_module.__class__.__name__
-                    for inc in UNMANAGED_MODULES_INCLUDES
-                ):
-                    # unmanaged — but never re-list a module the nested walk
-                    # already managed (a managed Embedding landing here would
-                    # get hauled back to the gpu by memory_managed_to), and
-                    # don't append duplicates
-                    if (
-                        child_module not in modules_processed
-                        and not hasattr(child_module, "_layer_memory_manager")
-                        and child_module
-                        not in module._memory_manager.unmanaged_modules
-                    ):
-                        module._memory_manager.unmanaged_modules.append(child_module)
-                else:
-                    continue
-
-        # everything NOT managed is the resident set and must live on the
-        # compute device. A model attached while parked on cpu (the offload
-        # load flow) otherwise keeps its rotary buffers / norms / conv towers
-        # on cpu and the first forward explodes on a device mismatch. Managed
-        # layers (pinned-cpu weights, cpu-resident bouncing embeddings) are
-        # skipped via their _layer_memory_manager.
-        for sub in module.modules():
-            if hasattr(sub, "_layer_memory_manager"):
+        for raw, layouts in tied_views:
+            table, name, *_ = layouts[0]
+            target = table[name]
+            if all(t[n].untyped_storage()._cdata == target.untyped_storage()._cdata for t, n, *_ in layouts):
                 continue
-            # quantized tensor subclasses (torchao) ignore `p.data = ...` -- an unmanaged
-            # quantized linear (offload_percent < 1) would stay on cpu; _move_own_param
-            # swaps the Parameter in that case
-            for name, p in list(sub.named_parameters(recurse=False)):
-                if name in getattr(sub, '_cpu_master_parameter_names', ()):
-                    # Adapter scalars and full norm deltas materialize explicitly
-                    # in their forward. Their masters and optimizer stay on CPU.
-                    p.data = _ensure_cpu_pinned(p.data).detach()
-                    continue
-                if p is not None and _storage_device(p) != device:
-                    _move_own_param(sub, name, p, device)
-            for name, b in sub._buffers.items():
-                if b is not None and b.device != device:
-                    sub._buffers[name] = b.to(device)
+            raw = raw.to(target.device)
+            if target.is_pinned():
+                raw = _ensure_cpu_pinned(raw)
+            for table, name, offset, shape, strides in layouts:
+                tensor = table[name]
+                tensor.data = tensor.new_empty(0).set_(raw.untyped_storage(), offset, shape, strides)
+
+        # Quantized tensor moves may replace a Parameter; reconnect every tied registration.
+        for registrations in aliases:
+            table, name = registrations[0]
+            canonical = table[name]
+            for alias_table, alias_name in registrations[1:]:
+                alias_table[alias_name] = canonical
 
     @classmethod
     def detach(cls, module: torch.nn.Module):
@@ -324,14 +289,7 @@ class MemoryManager:
             module.__class__ = module._mm_orig_class
             del module._mm_orig_class
 
-        for unmanaged in module._memory_manager.unmanaged_modules:
-            try:
-                if isinstance(unmanaged, torch.Tensor):
-                    unmanaged.data = unmanaged.data.to('cpu')
-                else:
-                    unmanaged.to('cpu')
-            except Exception:
-                pass
+        module._memory_manager._place_resident(torch.device("cpu"))
 
         if hasattr(module, "_mm_to"):
             module.to = module._mm_to
@@ -361,14 +319,7 @@ class MemoryManager:
                     continue
                 try:
                     if param.data.is_pinned():
-                        object.__setattr__(
-                            child,
-                            param_name,
-                            torch.nn.Parameter(
-                                param.data.clone(),
-                                requires_grad=param.requires_grad,
-                            ),
-                        )
+                        param.data = param.detach().clone()
                 except Exception:
                     pass
 

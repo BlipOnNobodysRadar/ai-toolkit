@@ -80,6 +80,9 @@ def attention(
         x = F.scaled_dot_product_attention(
             q, k, v, attn_mask=mask, scale=scale, enable_gqa=gqa
         )
+    if mask is not None and mask.shape[-2] == 1:
+        # Broadcast key mask on self attention: padded queries used to have an empty row.
+        x = x.masked_fill(~mask[..., :q.shape[-2]].transpose(-1, -2), 0)
     return rearrange(x, "B H L D -> B L (H D)")
 
 
@@ -455,6 +458,7 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
     def __init__(self, config: SingleMMDiTConfig):
         super().__init__()
         self.config = config
+        self.checkpoint_every_n = 1
         self.gradient_checkpointing = False
 
         headdim = config.features // config.heads
@@ -540,7 +544,7 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
         t = self.tmlp(temb(t, self.config.tdim, device=img.device, dtype=img.dtype))
         tvec = self.tproj(t)
 
-        txtmask = _mask(mask[:, : context.shape[1]])
+        txtmask = mask[:, None, None, :context.shape[1]]
 
         context = self.txtfusion(context, mask=txtmask)
         context = self.txtmlp(context)
@@ -574,7 +578,7 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
             blockvec = (tvec, self.tproj(t0), txtlen + imglen - reflen)
 
         padmask = mask  # (B, L) key-padding mask, incl. the 256-alignment pad
-        mask = _mask(mask)
+        mask = padmask[:, None, None, :]
 
         if reflen > 0 and isolate_refs:
             # Asymmetric attention (OminiControl2-style "feature reuse"): ref
@@ -589,7 +593,7 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
                 combined.shape[1], dtype=torch.bool, device=combined.device
             )
             is_ref[split : split + reflen] = True
-            mask = mask & (~is_ref[:, None] | is_ref[None, :])
+            mask = _mask(padmask) & (~is_ref[:, None] | is_ref[None, :])
 
         # Ref K/V caching (inference-only; requires isolate_refs so the cached
         # features are step-invariant). Capture mode: this pass has the refs in
@@ -607,13 +611,15 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
             blockcaches, refmask = ref_kv_cache
             # live queries may attend a cached ref key wherever that ref token
             # is real (refmask right-pads samples with fewer ref tokens)
-            extra = padmask.unsqueeze(1).unsqueeze(3) & refmask.unsqueeze(1).unsqueeze(2)
+            extra = refmask[:, None, None, :]
+            if mask.shape[-2] != 1:
+                extra = padmask[:, None, :, None] & extra
             mask = torch.cat((mask, extra), dim=3)
 
         freqs = self.posemb(pos)
 
-        for block, blockkv in zip(self.blocks, blockcaches):
-            if self.gradient_checkpointing and torch.is_grad_enabled():
+        for index, (block, blockkv) in enumerate(zip(self.blocks, blockcaches)):
+            if self.gradient_checkpointing and torch.is_grad_enabled() and index % self.checkpoint_every_n == 0:
                 combined = checkpoint(
                     block,
                     combined,
@@ -636,4 +642,4 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
         final = self.last(combined, t)
         output = final[:, txtlen : txtlen + imglen - reflen, :]
 
-        return output
+        return output.masked_fill(~padmask[:, txtlen:txtlen + imglen - reflen, None], 0)

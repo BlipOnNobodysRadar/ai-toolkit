@@ -125,7 +125,15 @@ class ExponentialMovingAverage:
             )
         one_minus_decay = 1.0 - decay
         with torch.no_grad():
+            groups = {}
+            plain = not self.use_feedback and self.param_multiplier == 1.0
             for s_param, param in zip(self.shadow_params, parameters):
+                if (plain and s_param.dtype == param.dtype == torch.float32 and
+                        s_param.device == param.device and s_param.layout == param.layout == torch.strided):
+                    shadows, sources = groups.setdefault((param.device, param.dtype), ([], []))
+                    shadows.append(s_param)
+                    sources.append(param)
+                    continue
                 s_param_float = s_param.float()
                 if s_param.dtype != torch.float32:
                     s_param_float = s_param_float.to(torch.float32)
@@ -150,6 +158,9 @@ class ExponentialMovingAverage:
                 if update_param and param.dtype != torch.float32:
                     copy_stochastic(param, param_float)
                 
+
+            for shadows, sources in groups.values():
+                torch._foreach_lerp_(shadows, sources, one_minus_decay)
 
     @torch.no_grad()
     def restart_parameters(self, restarted):

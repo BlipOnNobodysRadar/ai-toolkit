@@ -318,3 +318,14 @@ def test_cuda_pinned_offload_identical_and_saves_memory(monkeypatch):
           f"saved {saved / 2**20:.1f} MiB; block inputs {layers} x {boundary_bytes / 2**20:.1f} MiB")
     # all but about two block inputs (the one in flight and the one being produced) should be gone at the peak
     assert saved >= (layers - 3) * boundary_bytes
+
+
+def test_alternating_h3_blocks_stash_only_checkpointed_inputs(stash_log):
+    model = build()
+    model.checkpoint_every_n = 2
+    batches = [make_inputs(model.params)]
+    plain = run(model, batches, offload=False)
+    partial = run(model, batches, offload=True)
+    assert len(stash_log) == 2
+    for name, grad in plain[1].items():
+        torch.testing.assert_close(partial[1][name], grad)

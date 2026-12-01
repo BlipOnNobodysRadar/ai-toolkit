@@ -2472,7 +2472,7 @@ class SDTrainer(BaseSDTrainProcess):
                 total_loss = loss
             else:
                 total_loss += loss
-            if len(batch_list) > 1 and self.model_config.low_vram:
+            if len(batch_list) > 1 and getattr(self.train_config, 'empty_cache_between_microbatches', False):
                 torch.cuda.empty_cache()
 
 

@@ -139,3 +139,17 @@ def test_cuda_padded_training_step_selects_cudnn_and_matches_mem_efficient(monke
     assert rel(o1, o2) < 2e-2 and rel(dx1, dx2) < 5e-2
     worst = max(rel(g1[n], g2[n]) for n in g2 if g2[n].norm() > 0)
     assert worst < 5e-2 and all(torch.isfinite(g).all() for g in g1.values())
+
+
+def test_moss_alternating_joint_blocks(monkeypatch):
+    model = _model(True)
+    model.checkpoint_every_n = 2
+    called = []
+    real = moss.checkpoint
+    def record(block, *args, **kwargs):
+        called.append(block)
+        return real(block, *args, **kwargs)
+    monkeypatch.setattr(moss, "checkpoint", record)
+    model(*_padded_batch([5])).sum().backward()
+    assert [i for i, b in enumerate(model.layers) if b in called] == [0, 2]
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)

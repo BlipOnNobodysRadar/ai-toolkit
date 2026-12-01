@@ -577,6 +577,40 @@ def setup(trainer):
         trainer._validation_cache['paired'] = True
 
 
+def _tensor_revision(tensor):
+    # Held-out tensors are immutable snapshots from setup. Track replacement and
+    # in-place edits without reading image-sized payloads on every validation.
+    version = object() if torch.is_inference(tensor) else tensor._version
+    return (id(tensor), version, tensor.dtype, tensor.device)
+
+
+def _reference_revision(trainer):
+    sd = trainer.sd
+    assistant = getattr(sd, "assistant_lora", None)
+    modules = [m for m in (sd.unet, assistant) if isinstance(m, torch.nn.Module)]
+    policy_ids = {id(p) for p in trainer.network.parameters()} if isinstance(trainer.network, torch.nn.Module) else set()
+    predictor = trainer.predict_noise
+    return (id(sd), id(sd.unet), id(getattr(predictor, "__func__", predictor)),
+            id(sd.noise_scheduler), sd.noise_scheduler.config.num_train_timesteps,
+            getattr(sd, "prediction_type", None), getattr(trainer, "_merged_base_generation", 0),
+            id(assistant), getattr(assistant, "is_active", None), repr(getattr(assistant, "multiplier", None)),
+            tuple(_tensor_revision(t) for module in modules for t in (*module.parameters(), *module.buffers())
+                  if id(t) not in policy_ids))
+
+
+def _conditioning_revision(embeds):
+    def revision(value):
+        if isinstance(value, torch.Tensor):
+            return _tensor_revision(value)
+        if isinstance(value, (list, tuple)):
+            return tuple(revision(v) for v in value)
+        return None
+
+    if hasattr(embeds, "keys"):
+        return tuple((key, revision(embeds[key])) for key in embeds.keys())
+    return tuple(revision(getattr(embeds, key, None)) for key in ("text_embeds", "pooled_embeds", "attention_mask"))
+
+
 def _validate_paired(trainer, cfg, phase, device, dtype):
     from toolkit.diffusion_dpo import (
         prediction_errors,
@@ -609,6 +643,11 @@ def _validate_paired(trainer, cfg, phase, device, dtype):
         trainer.sd.unet.eval()
         network.multiplier = 1.0
         with torch.no_grad(), optimizer_ctx, network:
+            revision = _reference_revision(trainer)
+            if revision != trainer._validation_cache.get("reference_revision"):
+                for cached in cache:
+                    cached.pop("reference_errors", None)
+                trainer._validation_cache["reference_revision"] = revision
             for batch_index, cached in enumerate(cache):
                 pair_latents_cpu = cached['latents']
                 noise_cpu = cached['noise']
@@ -624,6 +663,15 @@ def _validate_paired(trainer, cfg, phase, device, dtype):
                 elif noise_cpu.shape[0] != pair_count:
                     raise ValueError('Cached DPO validation noise is not one value per pair')
 
+                # Each cache entry belongs to this dataset batch, including both arms and its prompt.
+                data_key = (tuple(chosen_ids), _tensor_revision(pair_latents_cpu),
+                            _tensor_revision(cached['noise']), _conditioning_revision(embeds_cpu),
+                            getattr(cfg, 'seed', 42) + batch_index, dtype, device,
+                            torch.is_autocast_enabled(device.type), torch.get_autocast_dtype(device.type))
+                if cached.get("reference_inputs") != data_key:
+                    cached["reference_inputs"] = data_key
+                    cached.pop("reference_errors", None)
+                reference_by_sigma = cached.setdefault("reference_errors", {})
                 batch_start = global_pair_index
                 global_pair_index += pair_count
                 for sigma in cfg.validation_sigmas:
@@ -643,9 +691,14 @@ def _validate_paired(trainer, cfg, phase, device, dtype):
                         embeds = embeds_cpu.clone().to(device, dtype=dtype)
                         conditioning = concat_prompt_embeds([embeds, embeds])
 
-                        reference = reference_errors(
-                            trainer, noisy, timesteps, conditioning, target
-                        )
+                        reference = reference_by_sigma.get(float(sigma))
+                        if reference is None:
+                            # Isolate reference RNG so a hit and a miss leave the same policy draw.
+                            with fixed_rng(getattr(cfg, 'seed', 42) + batch_index, device):
+                                reference = reference_errors(trainer, noisy, timesteps, conditioning, target)
+                            reference_by_sigma[float(sigma)] = reference.detach().cpu()
+                        else:
+                            reference = reference.to(device)
                         policy_pred = trainer.predict_noise(noisy, timesteps, conditioning)
                         policy = prediction_errors(policy_pred, target)
                         margins = preference_logits(

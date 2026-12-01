@@ -513,6 +513,7 @@ class MiniMaxH3Transformer(nn.Module, OstrisModelMixin):
         self.blocks = nn.ModuleList([MiniMaxH3Block(p) for _ in range(p.num_layers)])
         self.final_layer = MiniMaxH3FinalLayer(p)
 
+        self.checkpoint_every_n = 1
         self.gradient_checkpointing = False
         # model.activation_offloading: with gradient checkpointing, keep each
         # block's saved input in CPU RAM between forward and backward
@@ -649,8 +650,8 @@ class MiniMaxH3Transformer(nn.Module, OstrisModelMixin):
         offloader = (
             ActivationOffloader() if checkpointing and self.activation_offloading else None
         )
-        for block in self.blocks:
-            if checkpointing:
+        for index, block in enumerate(self.blocks):
+            if checkpointing and index % self.checkpoint_every_n == 0:
                 block_out = checkpoint(
                     block,
                     x,

@@ -381,6 +381,7 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
         self.final_norm_video = _RMSNorm(dim)
         self.final_linear_video = nn.Linear(dim, params.latent_channels, bias=False)
         self.video_head_modulation = nn.Linear(dim, 2 * dim)
+        self.checkpoint_every_n = 1
         self.gradient_checkpointing = False
         self._bands = {}
 
@@ -634,7 +635,10 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
             elif reuse_refs:
                 x = layer(x, rope, modulation, joint_mask, kv_cache=ref_kv_cache["kv"][index])
             else:
-                x = self._ckpt(layer, x, rope, modulation, joint_mask, isolate_split)
+                if index % self.checkpoint_every_n == 0:
+                    x = self._ckpt(layer, x, rope, modulation, joint_mask, isolate_split)
+                else:
+                    x = layer(x, rope, modulation, joint_mask, isolate_split)
         if capture:
             ref_kv_cache["kv"] = captured
             ref_kv_cache["mask"] = ref_valid

@@ -456,6 +456,11 @@ class TrainConfig:
         self.skip_first_sample = kwargs.get('skip_first_sample', False)
         self.force_first_sample = kwargs.get('force_first_sample', False)
         self.gradient_checkpointing = kwargs.get('gradient_checkpointing', True)
+        self.checkpoint_every_n = kwargs.get('checkpoint_every_n', 1)
+        if type(self.checkpoint_every_n) is not int or self.checkpoint_every_n < 1:
+            raise ValueError("train.checkpoint_every_n must be a positive integer")
+        self.compile_blocks = kwargs.get('compile_blocks', False)
+        self.empty_cache_between_microbatches = kwargs.get('empty_cache_between_microbatches', False)
         self.weight_jitter = kwargs.get('weight_jitter', 0.0)
         self.merge_network_on_save = kwargs.get('merge_network_on_save', False)
         self.merge_network_on_save_strength = kwargs.get('merge_network_on_save_strength', 1.0)
@@ -867,7 +872,7 @@ class ModelConfig:
             self.qtype, self.accuracy_recovery_adapter = self.qtype.split('|')
 
         # compile the model with torch compile
-        self.compile = kwargs.get("compile", False)
+        self.compile = kwargs.get("compile", kwargs.get("block_compile", False))
 
         if self.compile and self.quantize:
             print("Quantized model detected - allowing torch.compile (experimental)")

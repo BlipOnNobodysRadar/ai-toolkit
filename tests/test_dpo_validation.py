@@ -386,3 +386,26 @@ def test_paired_validation_restores_network_state_on_failure(tmp_path):
     assert trainer.network.is_active is False
     assert trainer.network.multiplier == pytest.approx(7.0)
     assert trainer.sd.unet.training is True
+
+
+def test_frozen_errors_reused_until_reference_or_fixed_inputs_change(tmp_path):
+    trainer = _PolicyTrainer(tmp_path)
+    batch = _paired_cache(tmp_path)
+    trainer._validation_cache = {"paired": True, "native_batches": [batch]}
+    calls = []
+    predict = trainer.predict_noise
+    def counted(*args):
+        calls.append(trainer.network.is_active)
+        return predict(*args)
+    trainer.predict_noise = counted
+    tv.validate(trainer)
+    tv.validate(trainer)
+    assert calls.count(False) == 2 and calls.count(True) == 4
+    batch["noise"].add_(1)
+    tv.validate(trainer)
+    with torch.no_grad():
+        trainer.sd.unet.dummy.add_(1)
+    tv.validate(trainer)
+    trainer.train_config.validation_config.validation_sigmas.append(.5)
+    tv.validate(trainer)
+    assert calls.count(False) == 7 and calls.count(True) == 11

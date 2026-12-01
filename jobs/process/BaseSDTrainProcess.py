@@ -209,6 +209,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
         self.modules_being_trained: List[torch.nn.Module] = []
 
         # update modelconfig dtype to match train
+        if self.train_config.compile_blocks:
+            model_config.update(compile=True, block_compile=True)
         model_config['dtype'] = self.train_config.dtype
         self.model_config = ModelConfig(**model_config)
 
@@ -1289,6 +1291,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
                 self.network.merge_in(merge_weight=self.train_config.merge_network_on_save_strength)
                 # reset weights to zero
+                self._merged_base_generation = getattr(self, "_merged_base_generation", 0) + 1
                 restarted = self.network.reset_weights()
                 self.drop_optimizer_state(restarted)
                 self.network.is_merged_in = False
@@ -2721,6 +2724,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
         #         print_acc("sage attention is not installed. Using SDP instead")
 
         if self.train_config.gradient_checkpointing:
+            if hasattr(unet, "checkpoint_every_n"):
+                unet.checkpoint_every_n = self.train_config.checkpoint_every_n
             # if has method enable_gradient_checkpointing
             if hasattr(unet, 'enable_gradient_checkpointing'):
                 unet.enable_gradient_checkpointing()
@@ -3188,7 +3193,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
         #     -> block-level compilation
         # ============================================================
         if self.model_config.compile:
-            compiled_refs = []  # (block_list, index, original_block) for rollback on failure
+            compiled_refs = []  # in-place forwards to restore on setup failure
             try:
                 inner_unet_check = unwrap_model(self.sd.unet)
                 is_unet_offloaded = hasattr(inner_unet_check, '_memory_manager')
@@ -3233,6 +3238,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 # BLOCK COMPILE
                 # ====================================================
                 if block_compile:
+                    from toolkit.regional_compile import compile_block
                     BLOCK_LIST_ATTRS = self.sd.get_transformer_block_names()
 
                     if BLOCK_LIST_ATTRS is None or len(BLOCK_LIST_ATTRS) == 0:
@@ -3269,30 +3275,17 @@ class BaseSDTrainProcess(BaseTrainProcess):
                             if not isinstance(block, torch.nn.Module):
                                 continue
 
-                            if hasattr(block, '_hf_hook'):
-                                continue
-
-                            compiled_refs.append((block_list, i, block))
-                            block_list[i] = torch.compile(
-                                block,
-                                mode=compile_mode,
-                                dynamic=compile_dynamic,
-                                fullgraph=compile_fullgraph,
-                            )
-                            compiled_block_count += 1
+                            original = block.forward
+                            if compile_block(block, f"{attr_name}.{i}", mode=compile_mode,
+                                             dynamic=compile_dynamic, fullgraph=compile_fullgraph):
+                                compiled_refs.append((block, original))
+                                compiled_block_count += 1
 
                     if compiled_block_count > 0:
-                        if user_set_cache_limit:
-                            auto_cache_limit = max(cache_size_limit, compiled_block_count * 2)
-                            if auto_cache_limit != cache_size_limit:
-                                torch._dynamo.config.cache_size_limit = auto_cache_limit
-                                cache_info = f", cache_size_limit={auto_cache_limit} (auto)"
-                            else:
-                                cache_info = f", cache_size_limit={cache_size_limit}"
-                        else:
-                            auto_cache_limit = compiled_block_count * 2
-                            torch._dynamo.config.cache_size_limit = auto_cache_limit
-                            cache_info = f", cache_size_limit={auto_cache_limit} (auto)"
+                        if not user_set_cache_limit:
+                            torch._dynamo.config.cache_size_limit = max(
+                                torch._dynamo.config.cache_size_limit, 2 * compiled_block_count)
+                        cache_info = f", cache_size_limit={torch._dynamo.config.cache_size_limit}"
                         print_acc(
                             f"Compiled {compiled_block_count} transformer block(s) "
                             f"with torch.compile (mode='{compile_mode}', fullgraph={compile_fullgraph}, dynamic={compile_dynamic}{cache_info})."
@@ -3300,33 +3293,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                         print_acc("The first forward pass will be slow during compile. This is normal.")
                         print_acc("If you are experiencing issues, disable block_compile.")
                     else:
-                        print_acc(
-                            f"No individual transformer blocks found; "
-                            f"falling back to whole-model torch.compile "
-                            f"(mode='{compile_mode}', fullgraph={compile_fullgraph}, dynamic={compile_dynamic}{cache_info})."
-                        )
-                        print_acc("The first forward pass will hang for a while. This is normal.")
-
-                        if is_unet_quantized and not is_unet_offloaded and compile_fullgraph:
-                            print_acc(
-                                "Quantized model detected: fullgraph=True is incompatible "
-                                "for whole-model compile, switching to fullgraph=False."
-                            )
-                            compile_fullgraph = False
-
-                        if compile_mode == 'default':
-                            self.sd.unet = torch.compile(
-                                self.sd.unet,
-                                dynamic=compile_dynamic,
-                                fullgraph=compile_fullgraph,
-                            )
-                        else:
-                            self.sd.unet = torch.compile(
-                                self.sd.unet,
-                                mode=compile_mode,
-                                dynamic=compile_dynamic,
-                                fullgraph=compile_fullgraph,
-                            )
+                        print_acc("No resident transformer blocks eligible for regional compilation; using eager.")
 
                 # ====================================================
                 # WHOLE MODEL COMPILE
@@ -3363,7 +3330,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                             fullgraph=compile_fullgraph,
                         )
 
-                if not is_unet_offloaded:
+                if not block_compile and not is_unet_offloaded:
                     # once compiled, dynamo guards hold weakrefs to the params;
                     # .to() on quantized params requires swap_tensors, which fails
                     # on tensors with weakrefs. The model stays on device anyway,
@@ -3375,8 +3342,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 # undo any block-level compiles that happened before the failure,
                 # so "continuing without compilation" is actually true
                 if len(compiled_refs) > 0:
-                    for block_list, i, original_block in compiled_refs:
-                        block_list[i] = original_block
+                    for block, original in compiled_refs:
+                        block.forward = original
 
                 if 'triton' in str(e).lower():
                     print_acc("WARNING: compile is disabled.")
