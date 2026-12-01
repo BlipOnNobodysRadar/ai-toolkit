@@ -284,6 +284,7 @@ class OstrisModelMixin:
         base_model=None,
         quantize_device: Optional[torch.device] = None,
         exclude_quant_modules: Optional[List[str]] = None,
+        before_placement=None,
         **_load_only_kwargs,  # tolerate component_load_kwargs() extras
     ):
         """The post-load half of `load` — quantize (incl. "qtype|ara"), attach
@@ -311,7 +312,7 @@ class OstrisModelMixin:
             )
         )
         if ComponentPool.current is not None:
-            if getattr(self, "_aitk_policy", None) == policy:
+            if before_placement is None and getattr(self, "_aitk_policy", None) == policy:
                 ComponentPool.current.touch_module(self)
                 return self
             if hasattr(self, "_memory_manager"):
@@ -431,6 +432,11 @@ class OstrisModelMixin:
                 )
             self.aitk_is_quantized = True
             self.aitk_qtype = qtype
+
+        if before_placement is not None:
+            # Adapters capture concrete forwards. Quantization may replace linears;
+            # paging needs the final adapter references when it wraps those forwards.
+            before_placement(self)
 
         if offload and offload > 0:
             from toolkit.memory_management import MemoryManager

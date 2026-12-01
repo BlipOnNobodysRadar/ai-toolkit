@@ -440,6 +440,10 @@ class MinimaxH3Model(BaseModel):
         network.force_to(self.device_torch, dtype=self.torch_dtype)
         network._update_torch_multiplier()
         network.load_weights(lora_state_dict)
+        unmatched = [key for key in network.last_load_report["unexpected"]
+                     if key.endswith(("lora_A.weight", "lora_B.weight", "lora_down.weight", "lora_up.weight"))]
+        if unmatched:
+            raise ValueError(f"H3 assistant weights have no matching target after quantization: {unmatched[:5]}")
 
         # frozen: the adapter shapes the training distribution but is never
         # itself trained, so its params must not collect gradients
@@ -581,12 +585,10 @@ class MinimaxH3Model(BaseModel):
             getattr(self.model_config, "activation_offloading", False)
         )
 
-        # load assistant lora if specified (merged into the quantized weights)
-        if self.model_config.assistant_lora_path is not None:
-            self.load_training_adapter(transformer)
-
-        # quantize + offload + placement, all driven by model_config
-        transformer.aitk_post_load(**self.component_load_kwargs("transformer"))
+        transformer.aitk_post_load(
+            **self.component_load_kwargs("transformer"),
+            before_placement=self.load_training_adapter if self.model_config.assistant_lora_path else None,
+        )
         flush()
 
         tokenizer, processor, text_encoder = self._load_text_encoder()
@@ -1150,24 +1152,10 @@ class MinimaxH3Model(BaseModel):
         return "minimax_h3"
 
     def get_transformer_block_names(self) -> Optional[List[str]]:
-        return ["blocks"]
+        return MiniMaxH3Transformer.get_transformer_block_names()
 
-    def get_quantization_exclude_modules(self) -> Optional[List[str]]:
-        # float32 islands, the conditioning projection, the token refiner and
-        # the AdaLN projections — all shipped unquantized in the pre-quantized
-        # checkpoints (pruned files carry tiny fp16 adaln linears fed by the
-        # 8-dim time table), so excluding them makes quantize with the
-        # checkpoint's own qtype an exact no-op and keeps the sensitive
-        # modulation path at full precision under any other qtype.
-        return [
-            "video_patch_proj*",
-            "audio_patch_proj*",
-            "time_embedder*",
-            "final_layer*",
-            "condition_proj*",
-            "token_refiner*",
-            "*adaln_proj*",
-        ]
+    def get_quantization_exclude_modules(self):
+        return MiniMaxH3Transformer.get_quantization_exclude_modules()
 
     # ComfyUI's MiniMax-H3 keys are the original checkpoint keys, so the
     # standard diffusion_model prefix maps directly

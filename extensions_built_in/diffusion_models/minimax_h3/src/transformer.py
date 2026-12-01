@@ -458,6 +458,25 @@ class MiniMaxH3Transformer(nn.Module, OstrisModelMixin):
     def get_transformer_block_names(cls):
         return ["blocks"]
 
+    @classmethod
+    def get_quantization_exclude_modules(cls):
+        # float32 islands, the conditioning projection, the token refiner and
+        # the AdaLN projections — all shipped unquantized in the pre-quantized
+        # checkpoints (pruned files carry tiny fp16 adaln linears fed by the
+        # 8-dim time table), so excluding them makes quantize with the
+        # checkpoint's own qtype an exact no-op and keeps the sensitive
+        # modulation path at full precision under any other qtype.
+        return [
+            "video_patch_proj*",
+            "audio_patch_proj*",
+            "time_embedder*",
+            "final_layer*",
+            "condition_proj*",
+            "token_refiner*",
+            "*adaln_proj*",
+        ]
+
+
     def __init__(self, params: Optional[MiniMaxH3TransformerParams] = None):
         super().__init__()
         if params is None:
