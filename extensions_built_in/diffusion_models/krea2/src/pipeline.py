@@ -45,6 +45,11 @@ def pad_text_features(
     deferred to here. Returns ``(features (B, Lt, F), mask (B, Lt))``; the mask is
     1 for real text tokens and 0 for padding.
     """
+    if len(features_list) == 1:
+        # The bs=1 accumulation recipe has no padding. Make its independent
+        # batch buffer in one copy, even when the cached features need a cast.
+        features = features_list[0].to(device, dtype, copy=True, memory_format=torch.contiguous_format).unsqueeze(0)
+        return features, torch.ones(features.shape[:2], dtype=torch.long, device=device)
     lengths = [f.shape[0] for f in features_list]
     max_len = max(lengths)
     dim = features_list[0].shape[-1]

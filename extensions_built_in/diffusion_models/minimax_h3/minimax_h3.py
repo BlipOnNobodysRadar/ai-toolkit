@@ -994,9 +994,12 @@ class MinimaxH3Model(BaseModel):
             for i, emb in enumerate(text_embed_list):
                 text_batch[i, : emb.shape[0]] = emb.to(device, dtype)
 
-            video_rows = patchify_video_latents(
-                latent_model_input.to(device, torch.float32)
-            ).to(dtype)
+            # Patchification only rearranges values. Pack at transformer
+            # precision, and avoid casting a DTO's audio extras a second time.
+            video = latent_model_input.tensor if isinstance(latent_model_input, DTO) else latent_model_input
+            if video.dtype == torch.float64:
+                video = video.float()
+            video_rows = patchify_video_latents(video.to(device, dtype))
             if cond_rows is not None:
                 video_rows = torch.cat([cond_rows, video_rows], dim=1)
 

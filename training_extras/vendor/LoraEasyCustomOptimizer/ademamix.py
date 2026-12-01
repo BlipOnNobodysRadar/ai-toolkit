@@ -10,9 +10,20 @@ from pytorch_optimizer.base.exception import NoSparseGradientError
 from pytorch_optimizer.base.optimizer import BaseOptimizer
 from pytorch_optimizer.base.type import Betas, Closure, Defaults, Loss, ParamGroup
 from .utils import apply_weight_decay, copy_stochastic_, UPDATE_STRATEGY, NORM_TYPE, agc, _paper_orthograd, adaptive_eps, _get_compiled_stable_spam_clipping, _stable_spam_clipping_impl, stable_spam_bias_terms, stable_spam_clipping_compiled
+from .utils import _stable_spam_clipping_debiased
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+_NS_COEFFICIENTS = (
+    (3955/1024, -8306/1024, 5008/1024),
+    (3735/1024, -6681/1024, 3463/1024),
+    (3799/1024, -6499/1024, 3211/1024),
+    (4019/1024, -6385/1024, 2906/1024),
+    (2677/1024, -3029/1024, 1162/1024),
+    (2172/1024, -1833/1024,  682/1024)
+)
 
 
 # https://github.com/kozistr/pytorch_optimizer/blob/6397d56279ad80b26c4bba7fb4b04852b517fdeb/pytorch_optimizer/optimizer/shampoo_utils.py#L533
@@ -33,22 +44,13 @@ def zero_power_via_newton_schulz_6(grad: torch.Tensor) -> torch.Tensor:
     G_shape = grad.shape
     grad = grad.view(grad.size(0), -1)
 
-    abc_list = [
-      (3955/1024, -8306/1024, 5008/1024),
-      (3735/1024, -6681/1024, 3463/1024),
-      (3799/1024, -6499/1024, 3211/1024),
-      (4019/1024, -6385/1024, 2906/1024),
-      (2677/1024, -3029/1024, 1162/1024),
-      (2172/1024, -1833/1024,  682/1024)
-   ]
-
     X = grad.float()
     if grad.size(0) > grad.size(1):
         X = X.T
 
     X = X.div(X.norm().add(1e-16))# ensure top singular value <= 1
     #for _ in range(num_steps):
-    for a,b,c in abc_list:
+    for a,b,c in _NS_COEFFICIENTS:
         A = X @ X.T
         B = b * A + c * A @ A
         X = a * X + B @ X
@@ -1202,6 +1204,8 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
         sync_chunk_size: int = 256,
         state_storage_dtype: str|torch.dtype = torch.bfloat16,
         state_storage_device: str|torch.device = "cpu",
+        foreach: bool = True,
+        foreach_chunk_bytes: int = 128 * 1024**2,
         **kwargs,
     ):
         self.validate_learning_rate(lr)
@@ -1225,12 +1229,18 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
             final_dtype = state_storage_dtype
 
         self.sync_chunk_size = sync_chunk_size
+        if foreach_chunk_bytes <= 0:
+            raise ValueError("foreach_chunk_bytes must be positive")
+        # Execution policy stays local when resuming old or scalar checkpoints.
+        self.foreach = foreach and not any(kwargs.get(k) for k in
+                                           ('stochastic_rounding', 'd_coef', 'kahan_sum'))
+        self.foreach_chunk_bytes = foreach_chunk_bytes
         self.state_storage_dtype = final_dtype
         self.state_storage_device = state_storage_device
 
         if not (0.0 <= update_strategy_scale <= 1.0):
             raise ValueError(f"update_strategy_scale ({update_strategy_scale}) must lie in [0.0, 1.0].")
-        
+
         # Override zero to tiny
         if eps_floor is not None and eps_floor < eps and eps_floor <= 0:
             eps_floor = torch.finfo(torch.float32).tiny
@@ -1280,6 +1290,204 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
         for event in getattr(self, "_step_events", {}).values():
             event.synchronize()
 
+    def _moments(self, p, cuda_available):
+        state = self.state[p]
+        if not state:
+            for key in ('exp_avg', 'exp_avg_sq'):
+                value = torch.zeros_like(p, dtype=self.state_storage_dtype, device=self.state_storage_device)
+                if value.device.type == 'cpu' and cuda_available:
+                    value = value.pin_memory()
+                state[key] = value
+        return state
+
+    def _batches(self, group, cuda_available):
+        """Yield (original last index, parameters, use foreach) in RNG/writeback order."""
+        enabled = (
+            self.foreach and group.get('foreach', True)
+            and not any(group.get(k) for k in ('use_compass', 'stochastic_rounding', 'kahan_sum', 'd_coef'))
+            and not (group['use_orthograd'] and group.get('is_ortho_group'))
+            and not (group['torch_compile'] and (group['use_stable_spam_clipping'] or group['use_newton_schulz']))
+            and group['update_strategy'] in (None, 'unmodified', 'cautious')
+            and group['update_strategy_scale'] in (0., 1.)
+            and isinstance(group['lr'], (float, int)) and isinstance(group['weight_decay'], (float, int))
+            and group['weight_decouple']
+        )
+        if not enabled:
+            for i, p in enumerate(group['params']):
+                if p.grad is not None:
+                    yield i, [p], False
+            return
+        batch, size, last_key = [], 0, None
+        weights, gradients = set(), set()
+        last = 0
+        for i, p in enumerate(group['params']):
+            if p.grad is None:
+                continue
+            # StableSPAM, RMS and packing use at most five full FP32 rows at
+            # once. Newton-Schulz and the moment update subdivide this window
+            # independently. Keep oversized singleton work on the scalar path.
+            cost = (5 * p.numel() + 16) * 4
+            eligible = ((8 * p.numel() + 16) * 4 <= self.foreach_chunk_bytes
+                        and type(p) in (torch.Tensor, torch.nn.Parameter) and type(p.grad) is torch.Tensor
+                        and p.dtype in (torch.float32, torch.float16, torch.bfloat16)
+                        and p.device.type in ('cpu', 'cuda') and not (cuda_available and p.device.type == 'cpu')
+                        and p.numel() > 0 and p.is_contiguous() and p.grad.is_contiguous()
+                        and p.grad.layout == torch.strided)
+            if eligible:
+                p_store = p.untyped_storage().data_ptr()
+                g_store = p.grad.untyped_storage().data_ptr()
+                # Preserve sequential semantics for tied/overlapping views,
+                # including a gradient backed by another parameter's storage.
+                eligible = (p_store != g_store and p_store not in weights
+                            and p_store not in gradients and g_store not in weights)
+                state = self.state.get(p)
+                if state and not (state['exp_avg'].is_contiguous() and state['exp_avg_sq'].is_contiguous()):
+                    eligible = False
+            host_writes = p.device.type == 'cuda' and torch.device(self.state_storage_device).type == 'cpu'
+            key = (p.device, p.dtype, p.numel(), bool(p.ndim), i // self.sync_chunk_size if host_writes else None)
+            if batch and (not eligible or key != last_key or size + cost > self.foreach_chunk_bytes):
+                yield last, batch, True
+                batch, size = [], 0
+                weights.clear()
+                gradients.clear()
+            if eligible:
+                weights.add(p_store)
+                gradients.add(g_store)
+                batch.append(p)
+                size += cost
+                last, last_key = i, key
+            else:
+                yield i, [p], False
+        if batch:
+            yield last, batch, True
+
+    @staticmethod
+    def _batch_spam(grad, states, step, eps):
+        # vmap the existing tensor-only StableSPAM equation. Each row retains its
+        # own maxima/norms and scalar checkpoint entries, including late gradients.
+        keys = ('ssc_m_max_t', 'ssc_m_norm_t', 'ssc_v_norm_t')
+        zero = grad.new_zeros(())
+        history = [torch.stack([s.get(k, zero).to(grad.device) for s in states]) for k in keys]
+        corrections = tuple(1.0 - g ** step for g in (.999, .85, .99999))
+        def clip(g, m, n, v):
+            return _stable_spam_clipping_debiased(g, m, n, v, *corrections, eps=eps)
+        grad, *values = torch.vmap(clip)(grad, *history)
+        for key, packed in zip(keys, values):
+            for state, value in zip(states, packed.unbind()):
+                state[key] = value
+        return grad
+
+    @staticmethod
+    def _batch_newton_schulz(rows, n):
+        # Match the reference GEMM strides for tall and wide inputs. Packing a
+        # transposed tall input as a contiguous wide matrix can flip cautious
+        # signs on rank-512 gradients. Explicit BMM avoids per-iteration vmap views.
+        matrices = rows.view(len(rows), n, -1)
+        wide = matrices.mT if n > matrices.size(2) else matrices
+        x = wide / torch.linalg.vector_norm(wide, dim=(1, 2), keepdim=True).add_(1e-16)
+        for a, b, c in _NS_COEFFICIENTS:
+            gram = torch.bmm(x, x.mT)
+            # The reference scales the left operand *before* the GEMM.
+            # Moving these coefficients into a GEMM epilogue can flip the
+            # cautious sign mask on full rank-512 matrices at later steps.
+            poly = (c * gram).bmm(gram).add_(b * gram)
+            x = poly.bmm(x).add_(a * x)
+        result = (x.mT if n > matrices.size(2) else x).reshape_as(rows)
+        # Same per-matrix dot in the original flattened order, including tall factors.
+        dot = torch.bmm(rows.unsqueeze(1), result.unsqueeze(2)).view(-1, 1)
+        return result.mul_(dot.clamp_(-1., 1.))
+
+    def _normalized_gradients(self, group, params, states):
+        """Batch equal-length reductions, including both orientations of a LoRA factor."""
+        rows = torch.stack([p.grad.view(-1) for p in params]).float()
+        if group['use_stable_spam_clipping']:
+            rows = self._batch_spam(rows, states, group['step'], group['eps_floor'])
+        rms = rows.square().mean(1, keepdim=True).sqrt_()
+        eps = group['eps']
+        if group['eps_floor'] is not None and group['eps_floor'] < eps:
+            eps = (rms * group['eps2']).clamp_(group['eps_floor'], eps)
+        rows.div_(rms.clamp_min_(1.))
+        if group['use_newton_schulz'] and params[0].ndim:
+            orientations = {}
+            for i, p in enumerate(params):
+                orientations.setdefault(p.shape[0], []).append(i)
+            available = self.foreach_chunk_bytes - rows.nbytes
+            for n, indices in orientations.items():
+                gram_size = min(n, rows.size(1) // n) ** 2
+                # Packed input and both sides of the polynomial update, plus
+                # intermediate Gram matrices. Singles use the scalar workspace.
+                capacity = max(1, available // (4 * (4 * rows.size(1) + 4 * gram_size)))
+                if len(indices) == len(rows) and len(rows) <= capacity:
+                    rows = self._batch_newton_schulz(rows, n)
+                    break
+                for start in range(0, len(indices), capacity):
+                    subset = indices[start:start + capacity]
+                    if len(subset) == 1:
+                        row = rows[subset[0]]
+                        row.copy_(zero_power_via_newton_schulz_6(row.view(n, -1)).reshape(-1))
+                    else:
+                        batch = torch.stack([rows[i] for i in subset])
+                        for i, out in zip(subset, self._batch_newton_schulz(batch, n)):
+                            rows[i].copy_(out)
+                        del batch, out
+        return rows, eps
+
+    def _update_moments_and_weights(self, group, params, states, rows, eps, beta1, beta2):
+        step, device = group['step'], params[0].device
+        # Transfer pinned moments at storage precision before casting on the
+        # compute device. The packed first moment serves both sign reductions.
+        avg = torch.stack([s['exp_avg'].reshape(-1).to(device, non_blocking=True) for s in states]).float()
+        var = [s['exp_avg_sq'].to(device, non_blocking=True).float().view(-1) for s in states]
+        mask = (rows * avg).gt_(0).clamp_min_(beta1)
+        mask.div_(mask.mean(1, keepdim=True).clamp_min_(1e-3))
+        avg.mul_(mask).mul_(beta1).add_(rows, alpha=1.0-beta1)
+        del mask
+
+        if step == 1:
+            residual = (rows - avg).unbind()
+            torch._foreach_addcmul_(var, residual, residual)
+        else:
+            denom = torch.stack(var).view_as(rows).sqrt_().div_((1 - beta2 ** step) ** .5).add_(eps)
+            residual = (rows - avg).unbind() if group['use_adabelief'] else rows.unbind()
+            new_var = torch._foreach_mul(var, beta2)
+            torch._foreach_addcmul_(new_var, residual, residual, value=1.0-beta2)
+            decay = max(min(beta2, group['amsgrad_max_decay_rate']), group['amsgrad_min_decay_rate'])
+            torch._foreach_mul_(var, decay)
+            torch._foreach_maximum_(var, new_var)
+            del residual, new_var
+            update = rows.mul(group['alpha']).add_(avg)
+            if group['update_strategy'] == 'cautious' and group['update_strategy_scale']:
+                mask = (update * rows).gt_(0)
+                update.mul_(mask.div_(mask.mean(1, keepdim=True).clamp_min_(1e-3)))
+            clip = (step - 1) ** .25
+            update.div_(denom).div_(1 - beta1 ** step).clamp_(-clip, clip)
+        weights = [p.float().view(-1) for p in params]
+        if step > 1:
+            if group['weight_decay']:
+                torch._foreach_mul_(weights, 1.0 - group['lr'] * group['weight_decay'])
+            torch._foreach_add_(weights, update.unbind(), alpha=-group['lr'])
+        for p, state, w, m, v in zip(params, states, weights, avg, var):
+            self._write_back(p, state, w.view_as(p), m.view_as(p), v.view_as(p))
+
+    def _foreach_chunk(self, group, params, beta1, beta2, cuda_available):
+        states = [self._moments(p, cuda_available) for p in params]
+        rows, eps = self._normalized_gradients(group, params, states)
+        # Keep the packed gradients, but page through moment and weight
+        # workspaces in source order so stochastic writeback consumes the same RNG.
+        available = self.foreach_chunk_bytes - rows.nbytes
+        capacity = max(1, available // (4 * (7 * rows.size(1) + 16)))
+        for start in range(0, len(params), capacity):
+            part = slice(start, start + capacity)
+            self._update_moments_and_weights(group, params[part], states[part], rows[part],
+                                             eps[part] if torch.is_tensor(eps) else eps, beta1, beta2)
+
+    def _write_back(self, p, state, weight, avg, var):
+        for target, source in ((p, weight), (state['exp_avg'], avg), (state['exp_avg_sq'], var)):
+            if target.dtype == torch.bfloat16:
+                copy_stochastic_(target, source)
+            elif target is not source:
+                target.copy_(source, non_blocking=target.device.type != 'cpu' or target.is_pinned())
+
     def state_dict(self):
         self._join_state_writes()
         return super().state_dict()
@@ -1302,7 +1510,7 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
                     if moment and str(device) == 'cpu' and torch.cuda.is_available():
                         restored = restored.pin_memory()
                     self.state[p][name] = restored
-    
+
     def init_group(self, group, **kwargs) -> None:
         pass
 
@@ -1324,6 +1532,151 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
             return f_inv((1.0 - a) * f(beta_start) + a * f(beta_end))
 
         return beta_end
+
+    def _scalar_param(self, p, group, compute_device, state, beta1, beta2, corrections, wd_scalars, spam_bias_terms):
+        step = group['step']
+        adopt_clip, bias_correction1, bias_correction2_sqrt = corrections
+        use_orthograd = group['use_orthograd']
+        use_compass = group['use_compass']
+        use_adabelief = group['use_adabelief']
+        use_newton_schulz = group['use_newton_schulz']
+        update_strategy = group['update_strategy']
+        update_strategy_scale = group['update_strategy_scale']
+        amsgrad_min_decay_rate = group['amsgrad_min_decay_rate']
+        amsgrad_max_decay_rate = group['amsgrad_max_decay_rate']
+        torch_compile = group['torch_compile']
+        use_stable_spam_clipping = group['use_stable_spam_clipping']
+        eps_floor = group['eps_floor']
+        apply_ortho_to_group = group.get('is_ortho_group', False)
+        grad = p.grad
+        # 1. Queue Host-to-Device copy
+        # Move first, then cast on the compute device: a combined
+        # device+dtype .to() converts on the CPU into a pageable temp,
+        # which makes the H2D host-synchronous and doubles bf16 bytes.
+        # bf16/fp16 -> fp32 is exact, so results are unchanged.
+        exp_avg = state["exp_avg"].to(
+            compute_device, non_blocking=True
+        ).to(torch.float32)
+        exp_avg_sq = state["exp_avg_sq"].to(
+            compute_device, non_blocking=True
+        ).to(torch.float32)
+
+        grad = grad.to(compute_device, non_blocking=True).to(torch.float32)
+        p_fp32 = (
+            p.to(compute_device, non_blocking=True).to(torch.float32)
+        )
+
+        if apply_ortho_to_group and use_orthograd:
+            _paper_orthograd(param=p_fp32, grad=grad)
+
+        if use_stable_spam_clipping:
+            if torch_compile:
+                grad = stable_spam_clipping_compiled(state,
+                                    grad,
+                                    step,
+                                    eps=eps_floor,
+                                    bias_cache=spam_bias_terms)
+            else:
+                grad = _stable_spam_clipping_impl(state,
+                                    grad,
+                                    step=step,
+                                    eps=eps_floor)
+
+        # Calculate RMS of grad once
+        rms_grad = torch.sqrt(torch.mean(grad.pow(2)))
+        curr_eps = adaptive_eps(grad, group, rms_grad=rms_grad)
+
+        # RMS Norm
+        grad_normed = grad.div(rms_grad.clamp_min_(1))
+
+        if use_newton_schulz:
+            if grad_normed.ndim > 0:
+                if torch_compile:
+                    grad_normed = zero_power_via_newton_schulz_6_compile(grad_normed)
+                else:
+                    grad_normed = zero_power_via_newton_schulz_6(grad_normed)
+            elif grad_normed.numel() > 1:
+                if torch_compile:
+                    grad_normed = bias_rms_compile(grad_normed)
+                else:
+                    grad_normed = bias_rms(grad_normed)
+
+        # Adaptive ema
+        mask = (grad_normed * exp_avg > 0).to(grad_normed.dtype)
+        mask.clamp_min_(beta1)
+        mask.div_(mask.mean().clamp_(min=1e-3)) # Divide by mean (0.001-1.0)
+        exp_avg.mul_(mask)
+
+        exp_avg.mul_(beta1).add_(grad_normed, alpha=1.0 - beta1)
+
+        # Compass amplification + beta1 Bias correction
+        if use_compass:
+            bias_corrected_axp_avg = exp_avg.div(bias_correction1)
+            c_t = grad_normed.add(bias_corrected_axp_avg, alpha=group['alpha'])
+        else:
+            c_t = grad_normed
+
+        if step == 1:
+            if use_compass:
+                # Try adding residual to c_t
+                grad_residual = c_t.add(grad_normed.add(bias_corrected_axp_avg, alpha=-1))
+            else:
+                grad_residual = grad_normed - exp_avg
+            exp_avg_sq.addcmul_(grad_residual, grad_residual)
+        else:
+            de_nom = exp_avg_sq.sqrt().div_(bias_correction2_sqrt).add_(curr_eps)
+
+            if use_adabelief:
+                if use_compass:
+                    # Try adding residual to c_t
+                    grad_residual = c_t.add(grad_normed.add(bias_corrected_axp_avg, alpha=-1))
+                else:
+                    grad_residual = grad_normed - exp_avg
+                new_exp_avg_sq = exp_avg_sq.mul(beta2).addcmul_(grad_residual, grad_residual, value=1.0 - beta2)
+            else:
+                new_exp_avg_sq = exp_avg_sq.mul(beta2).addcmul_(c_t, c_t, value=1.0 - beta2)
+
+            # Decaying amsgrad
+            torch.maximum(exp_avg_sq.mul(max(min(beta2, amsgrad_max_decay_rate), amsgrad_min_decay_rate)), new_exp_avg_sq, out=exp_avg_sq)
+
+            if use_compass:
+                update = c_t
+            else:
+                update = (group['alpha'] * grad_normed + exp_avg)
+
+            update = apply_update_strategies(update, grad_normed, update_strategy, update_strategy_scale)
+
+            update.div_(de_nom)
+
+            if not use_compass:
+                update.div_(bias_correction1)
+
+            update.clamp_(-adopt_clip, adopt_clip)
+
+            wd_lr, wd = group['lr'], group['weight_decay']
+            if torch_compile and wd != 0.0 and group['weight_decouple']:  # coupled decay runs eagerly
+                # Same values apply_weight_decay would build per param
+                # (fp32 on p_fp32's device), but one blocking H2D per
+                # step instead of two per parameter.
+                if compute_device not in wd_scalars:
+                    wd_scalars[compute_device] = tuple(
+                        v if isinstance(v, torch.Tensor)
+                        else torch.tensor(v, device=compute_device, dtype=torch.float32)
+                        for v in (wd_lr, wd)
+                    )
+                wd_lr, wd = wd_scalars[compute_device]
+            apply_weight_decay(
+                p=p_fp32,
+                grad=grad_normed,
+                lr=wd_lr,
+                weight_decay=wd,
+                weight_decouple=group['weight_decouple'],
+                fixed_decay=False,
+                torch_compile=group.get('torch_compile', False),
+            )
+
+            p_fp32.add_(update, alpha=-group['lr'])
+        self._write_back(p, state, p_fp32, exp_avg, exp_avg_sq)
 
     @torch.no_grad()
     def step(self, closure: Closure = None) -> Loss:
@@ -1350,25 +1703,7 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
 
             step = group['step']
 
-            adopt_clip: float = (step-1)**0.25
-
             beta1, beta2 = group['betas']
-
-            use_orthograd = group['use_orthograd']
-            use_compass = group['use_compass']
-            use_adabelief = group['use_adabelief']
-            use_newton_schulz = group['use_newton_schulz']
-            update_strategy  = group['update_strategy']
-            update_strategy_scale  = group['update_strategy_scale']
-            amsgrad_min_decay_rate  = group['amsgrad_min_decay_rate']
-            amsgrad_max_decay_rate  = group['amsgrad_max_decay_rate']
-            torch_compile = group['torch_compile']
-
-            use_stable_spam_clipping = group["use_stable_spam_clipping"]
-            apply_ortho_to_group = group.get('is_ortho_group', False) # Default to False if key missing
-
-            eps_floor = group['eps_floor']
-
             if group['beta1_warmup']:
                 beta1 = self.linear_hl_warmup_scheduler(
                     step, beta_end=beta1, beta_start=group['min_beta1'], warmup=group['beta1_warmup']
@@ -1376,36 +1711,13 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
 
             beta2 = ((beta2 ** step - beta2) / (beta2 ** step - 1.0))
 
-            bias_correction1 = 1 - beta1 ** step
-            bias_correction2_sqrt = (1 - beta2 ** step) ** (1/2)
+            corrections = ((step - 1) ** .25, 1 - beta1 ** step, (1 - beta2 ** step) ** .5)
+            for i, batch, use_foreach in self._batches(group, cuda_available):
+                p = batch[0]
 
-            for i, p in enumerate(group["params"]):
-                if p.grad is None:
-                    continue
-
-                p_fp32 = p
-                grad = p.grad
                 device = p.device
-                if grad.is_sparse:
+                if p.grad.is_sparse:
                     raise NoSparseGradientError(str(self))
-
-                state = self.state[p]
-
-                if len(state) == 0:
-                    if self.state_storage_device == "cpu" and cuda_available:
-                        state["exp_avg"] = torch.zeros_like(
-                            p.data, dtype=self.state_storage_dtype, device=self.state_storage_device
-                        ).pin_memory()
-                        state["exp_avg_sq"] = torch.zeros_like(
-                            p.data, dtype=self.state_storage_dtype, device=self.state_storage_device
-                        ).pin_memory()
-                    else:
-                        state["exp_avg"] = torch.zeros_like(
-                            p.data, dtype=self.state_storage_dtype, device=self.state_storage_device
-                        )
-                        state["exp_avg_sq"] = torch.zeros_like(
-                            p.data, dtype=self.state_storage_dtype, device=self.state_storage_device
-                        )
 
                 # ========= Asynchronously queue all operations for this parameter =========
                 # Retain CUDA offload when available; CPU-only runs must never
@@ -1420,158 +1732,15 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
                     if previous is not None:
                         stream.wait_event(previous)
 
-                # 1. Queue Host-to-Device copy
-                # Move first, then cast on the compute device: a combined
-                # device+dtype .to() converts on the CPU into a pageable temp,
-                # which makes the H2D host-synchronous and doubles bf16 bytes.
-                # bf16/fp16 -> fp32 is exact, so results are unchanged.
-                exp_avg = state["exp_avg"].to(
-                    compute_device, non_blocking=True
-                ).to(torch.float32)
-                exp_avg_sq = state["exp_avg_sq"].to(
-                    compute_device, non_blocking=True
-                ).to(torch.float32)
-
-                grad = grad.to(compute_device, non_blocking=True).to(torch.float32)
-                p_fp32 = (
-                    p.to(compute_device, non_blocking=True).to(torch.float32)
-                )
-
-                if apply_ortho_to_group and use_orthograd:
-                    _paper_orthograd(param=p_fp32, grad=grad)
-
-                if use_stable_spam_clipping:
-                    if torch_compile:
-                        grad = stable_spam_clipping_compiled(state,
-                                            grad,
-                                            step,
-                                            eps=eps_floor,
-                                            bias_cache=spam_bias_terms)
-                    else:
-                        grad = _stable_spam_clipping_impl(state, 
-                                            grad, 
-                                            step=step,
-                                            eps=eps_floor)
-
-                # Calculate RMS of grad once
-                rms_grad = torch.sqrt(torch.mean(grad.pow(2)))
-                curr_eps = adaptive_eps(grad, group, rms_grad=rms_grad)
-
-                # RMS Norm
-                grad_normed = grad.div(rms_grad.clamp_min_(1))
-
-                if use_newton_schulz:
-                    if grad_normed.ndim > 0:
-                        if torch_compile:
-                            grad_normed = zero_power_via_newton_schulz_6_compile(grad_normed)
-                        else:
-                            grad_normed = zero_power_via_newton_schulz_6(grad_normed)
-                    elif grad_normed.numel() > 1:
-                        if torch_compile:
-                            grad_normed = bias_rms_compile(grad_normed)
-                        else:
-                            grad_normed = bias_rms(grad_normed)
-                            
-                # Adaptive ema
-                mask = (grad_normed * exp_avg > 0).to(grad_normed.dtype)
-                mask.clamp_min_(beta1)
-                mask.div_(mask.mean().clamp_(min=1e-3)) # Divide by mean (0.001-1.0)
-                exp_avg.mul_(mask)
-
-                exp_avg.mul_(beta1).add_(grad_normed, alpha=1.0 - beta1)
-
-                # Compass amplification + beta1 Bias correction
-                if use_compass:
-                    bias_corrected_axp_avg = exp_avg.div(bias_correction1)
-                    c_t = grad_normed.add(bias_corrected_axp_avg, alpha=group['alpha'])
+                if use_foreach:
+                    self._foreach_chunk(group, batch, beta1, beta2, cuda_available)
                 else:
-                    c_t = grad_normed
-
-                if step == 1:
-                    if use_compass:
-                        # Try adding residual to c_t
-                        grad_residual = c_t.add(grad_normed.add(bias_corrected_axp_avg, alpha=-1))
-                    else:
-                        grad_residual = grad_normed - exp_avg
-                    exp_avg_sq.addcmul_(grad_residual, grad_residual)
-                else:
-                    de_nom = exp_avg_sq.sqrt().div_(bias_correction2_sqrt).add_(curr_eps)
-
-                    if use_adabelief:
-                        if use_compass:
-                            # Try adding residual to c_t
-                            grad_residual = c_t.add(grad_normed.add(bias_corrected_axp_avg, alpha=-1))
-                        else:
-                            grad_residual = grad_normed - exp_avg
-                        new_exp_avg_sq = exp_avg_sq.mul(beta2).addcmul_(grad_residual, grad_residual, value=1.0 - beta2)
-                    else:
-                        new_exp_avg_sq = exp_avg_sq.mul(beta2).addcmul_(c_t, c_t, value=1.0 - beta2)
-
-                    # Decaying amsgrad
-                    torch.maximum(exp_avg_sq.mul(max(min(beta2, amsgrad_max_decay_rate), amsgrad_min_decay_rate)), new_exp_avg_sq, out=exp_avg_sq)
-
-                    if use_compass:
-                        update = c_t
-                    else:
-                        update = (group['alpha'] * grad_normed + exp_avg)
-
-                    update = apply_update_strategies(update, grad_normed, update_strategy, update_strategy_scale)
-
-                    update.div_(de_nom)
-
-                    if not use_compass:
-                        update.div_(bias_correction1)
-
-                    update.clamp_(-adopt_clip, adopt_clip)
-
-                    wd_lr, wd = group['lr'], group['weight_decay']
-                    if torch_compile and wd != 0.0 and group['weight_decouple']:  # coupled decay runs eagerly
-                        # Same values apply_weight_decay would build per param
-                        # (fp32 on p_fp32's device), but one blocking H2D per
-                        # step instead of two per parameter.
-                        if compute_device not in wd_scalars:
-                            wd_scalars[compute_device] = tuple(
-                                v if isinstance(v, torch.Tensor)
-                                else torch.tensor(v, device=compute_device, dtype=torch.float32)
-                                for v in (wd_lr, wd)
-                            )
-                        wd_lr, wd = wd_scalars[compute_device]
-                    apply_weight_decay(
-                        p=p_fp32,
-                        grad=grad_normed,
-                        lr=wd_lr,
-                        weight_decay=wd,
-                        weight_decouple=group['weight_decouple'],
-                        fixed_decay=False,
-                        torch_compile=group.get('torch_compile', False),
-                    )
-
-                    p_fp32.add_(update, alpha=-group['lr'])
-
-                # 3. Queue Device-to-Host copy
-                # only use stochastic rounding if using bf16
-                if device.type == "cpu":
-                    if p.dtype == torch.bfloat16:
-                        copy_stochastic_(p.data, p_fp32)
-                    else:
-                        # The group joins the copy stream before the host reads p.
-                        p.data.copy_(p_fp32, non_blocking=p.data.is_pinned())
-                else:
-                    # Original GPU path
-                    if p.dtype == torch.bfloat16:
-                        copy_stochastic_(p, p_fp32)
-                    else:
-                        p.data.copy_(p_fp32, non_blocking=True)
-                if self.state_storage_dtype == torch.bfloat16:
-                    copy_stochastic_(state["exp_avg"], exp_avg)
-                    copy_stochastic_(state["exp_avg_sq"], exp_avg_sq)
-                else:
-                    state["exp_avg"].copy_(exp_avg, non_blocking=True)
-                    state["exp_avg_sq"].copy_(exp_avg_sq, non_blocking=True)
+                    state = self._moments(p, cuda_available)
+                    self._scalar_param(p, group, compute_device, state, beta1, beta2, corrections,
+                                       wd_scalars, spam_bias_terms)
 
                 if compute_device.type == "cuda" and (
-                    device.type == "cpu" or state["exp_avg"].device.type == "cpu"
-                    or state["exp_avg_sq"].device.type == "cpu"
+                    device.type == "cpu" or self.state[p]["exp_avg"].device.type == "cpu"
                 ):
                     pending_host_writes.add(compute_device)
                     if (i + 1) % self.sync_chunk_size == 0:

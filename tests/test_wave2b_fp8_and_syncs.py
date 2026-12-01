@@ -253,6 +253,20 @@ def test_h3_joint_block_cache_and_eager_fusion(sizes, monkeypatch):
         b = holder.get_noise_prediction(video, timestep, inputs)
     assert a.shape == b.shape == video.shape and holder._packing_geometry.cache_info().hits == 1
 
+    from toolkit.dto import DTO
+    holder.torch_dtype = torch.bfloat16
+    captured = []
+    def capture(module, args, kwargs):
+        captured.append(kwargs["hidden_states"])
+    hook = model.register_forward_pre_hook(capture, with_kwargs=True)
+    try:
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            holder.get_noise_prediction(DTO(video.bfloat16(), extra=torch.zeros(7)), timestep, inputs)
+    finally:
+        hook.remove()
+    expected = packing.patchify_video_latents(video.bfloat16().float()).bfloat16()
+    assert captured[0].dtype == expected.dtype and torch.equal(captured[0], expected)
+
 
 def test_h3_pointwise_training_graph_capture():
     norm = nn.RMSNorm(16, eps=1e-5)
