@@ -42,6 +42,7 @@ import {
   applyDpoMode,
   clearDpoConfig,
   handleModelArchChange,
+  datasetPreset,
   isImageDpoEligible,
   isValidDpoBeta,
 } from './utils';
@@ -1609,7 +1610,8 @@ export default function SimpleJob({
                         <FormGroup label="Resolutions" className="pt-2">
                           <div className="grid grid-cols-2 gap-2">
                             {[
-                              [256, 512, 768, 1024],
+                              [...new Set([256, ...(modelArch?.datasetPresets ? [384, 480] : []), 512, 768, 1024,
+                                ...dataset.resolution.filter(r => r < 1280)])].sort((a, b) => a - b),
                               [1280, 1328, 1536, 2048],
                             ].map(resGroup => (
                               <div key={resGroup[0]} className="space-y-2">
@@ -1635,27 +1637,31 @@ export default function SimpleJob({
                   </div>
                 </div>
               ))}
-              <button
-                type="button"
-                onClick={() => {
-                  const newDataset = objectCopy(defaultDatasetConfig);
-                  // automaticallt add the controls for a new dataset
-                  const controls = modelArch?.controls ?? [];
-                  newDataset.controls = controls;
-                  // arch dataset defaults (datasets[x].*) apply to added datasets too, not just at arch switch
-                  for (const key in modelArch?.defaults ?? {}) {
-                    const marker = 'datasets[x].';
-                    const idx = key.indexOf(marker);
-                    if (idx !== -1) {
-                      (newDataset as any)[key.slice(idx + marker.length)] = modelArch!.defaults![key][0];
+              {(modelArch?.datasetPresets ? (['image', 'video'] as const) : (['image'] as const)).map(kind => (
+                <button
+                  key={kind}
+                  type="button"
+                  onClick={() => {
+                    const newDataset = objectCopy(defaultDatasetConfig);
+                    // automaticallt add the controls for a new dataset
+                    const controls = modelArch?.controls ?? [];
+                    newDataset.controls = controls;
+                    // arch dataset defaults (datasets[x].*) apply to added datasets too, not just at arch switch
+                    for (const key in modelArch?.defaults ?? {}) {
+                      const marker = 'datasets[x].';
+                      const idx = key.indexOf(marker);
+                      if (idx !== -1) {
+                        (newDataset as any)[key.slice(idx + marker.length)] = modelArch!.defaults![key][0];
+                      }
                     }
-                  }
-                  setJobConfig([...jobConfig.config.process[0].datasets, newDataset], 'config.process[0].datasets');
-                }}
-                className="w-full px-4 py-2 bg-gray-700 hover:bg-gray-600 rounded-lg transition-colors"
-              >
-                Add Dataset
-              </button>
+                    Object.assign(newDataset, datasetPreset(modelArch, newDataset, kind));
+                    setJobConfig([...jobConfig.config.process[0].datasets, newDataset], 'config.process[0].datasets');
+                  }}
+                  className="w-full px-4 py-2 bg-gray-700 hover:bg-gray-600 rounded-lg transition-colors"
+                >
+                  {modelArch?.datasetPresets ? (kind === 'video' ? 'Add Video Dataset' : 'Add Still Dataset') : 'Add Dataset'}
+                </button>
+              ))}
             </>
           </Card>
         </div>

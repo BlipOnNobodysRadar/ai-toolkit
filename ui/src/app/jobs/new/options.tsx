@@ -1,5 +1,5 @@
 import React from 'react';
-import { GroupedSelectOption, SelectOption, JobConfig, ConfigDoc } from '@/types';
+import { GroupedSelectOption, SelectOption, JobConfig, ConfigDoc, DatasetConfig } from '@/types';
 import { defaultSliderConfig } from './jobConfig';
 
 type Control = 'depth' | 'line' | 'pose' | 'inpaint';
@@ -107,6 +107,7 @@ export interface ModelArch {
   isVideoModel?: boolean;
   hasMultiLinePrompts?: boolean;
   defaults?: { [key: string]: any };
+  datasetPresets?: { image: Partial<DatasetConfig>; video: Partial<DatasetConfig>; videoFrameCounts: number[] };
   disableSections?: DisableableSections[];
   additionalSections?: AdditionalSections[];
   accuracyRecoveryAdapters?: { [key: string]: string };

@@ -1,4 +1,4 @@
-import { DpoFeedbackConfig, GroupedSelectOption, JobConfig, SelectOption } from '@/types';
+import { DatasetConfig, DpoFeedbackConfig, GroupedSelectOption, JobConfig, SelectOption } from '@/types';
 import { ModelArch } from './options';
 import { objectCopy } from '@/utils/basic';
 
@@ -207,6 +207,15 @@ const expandDatasetDefaults = (
   return expandedDefaults;
 };
 
+export function datasetPreset(arch: ModelArch | undefined, dataset: DatasetConfig, kind?: 'image' | 'video') {
+  const presets = arch?.datasetPresets;
+  if (!presets) return {};
+  const video = kind ? kind === 'video' : dataset.num_frames > 1;
+  if (!video) return presets.image;
+  const frames = presets.videoFrameCounts.includes(dataset.num_frames) ? dataset.num_frames : presets.video.num_frames;
+  return { ...presets.video, num_frames: frames };
+}
+
 export const handleModelArchChange = (
   modelArchs: ModelArch[],
   currentArchName: string,
@@ -349,4 +358,13 @@ export const handleModelArchChange = (
   for (const key in newDefaults) {
     setJobConfig(newDefaults[key][0], key);
   }
+  if (newArch?.datasetPresets) {
+    // Read modality from the original rows, before the previous arch's wildcard defaults were reset.
+    jobConfig.config.process[0].datasets.forEach((dataset, index) => {
+      for (const [field, value] of Object.entries(datasetPreset(newArch, dataset))) {
+        setJobConfig(value, `config.process[0].datasets[${index}].${field}`);
+      }
+    });
+  }
+
 };

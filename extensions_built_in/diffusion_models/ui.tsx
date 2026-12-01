@@ -77,6 +77,199 @@ const qwenImage21TransparencyOption: CustomModelOption[] = [
   },
 ];
 
+const minimaxH3: ModelArch = {
+    name: "minimax_h3",
+    label: "MiniMax-H3",
+    group: "video",
+    isVideoModel: true,
+    defaults: {
+      // default updates when [selected, unselected] in the UI
+      "config.process[0].model.name_or_path": [
+        "Comfy-Org/MiniMax-H3",
+        defaultNameOrPath,
+      ],
+      // the Comfy-Org weights are pre-quantized (int8 convrot DiT, nvfp4 TE); these
+      // qtypes match the checkpoints exactly, so the load is unchanged. Picking a
+      // different qtype re-quantizes layer by layer into that format.
+      "config.process[0].model.quantize": [true, false],
+      "config.process[0].model.qtype": ["convrot8", "qfloat8"],
+      "config.process[0].model.quantize_te": [true, false],
+      "config.process[0].model.qtype_te": ["nvfp4", "qfloat8"],
+      "config.process[0].model.low_vram": [true, false],
+      "config.process[0].sample.sampler": ["flowmatch", "flowmatch"],
+      "config.process[0].train.noise_scheduler": ["flowmatch", "flowmatch"],
+      "config.process[0].train.cache_text_embeddings": [true, false],
+      "config.process[0].model.assistant_lora_path": [
+        "ostris/minimax_h3_training_adapter/minimax_h3_training_adapter_v3.safetensors",
+        undefined,
+      ],
+      "config.process[0].network.linear": [16, defaultLinearRank],
+      "config.process[0].network.linear_alpha": [16, defaultLinearRank],
+      "config.process[0].network.network_kwargs.ignore_if_contains": [
+        ["adaln_proj"],
+        [],
+      ],
+      "config.process[0].sample.num_frames": [107, 1],
+      "config.process[0].sample.fps": [24, 1],
+      "config.process[0].sample.width": [768, 1024],
+      "config.process[0].sample.height": [768, 1024],
+      "config.process[0].sample.guidance_scale": [1, 4],
+      "config.process[0].sample.sample_steps": [28, 25],
+      "config.process[0].train.audio_loss_multiplier": [1.0, undefined],
+      "config.process[0].train.timestep_type": ["shift", "sigmoid"],
+      "config.process[0].datasets[x].do_i2v": [false, undefined],
+      "config.process[0].datasets[x].do_audio": [true, undefined],
+      "config.process[0].datasets[x].cache_latents_to_disk": [true, false],
+      "config.process[0].datasets[x].fps": [24, undefined],
+      "config.process[0].datasets[x].num_frames": [39, undefined],
+      "config.process[0].datasets[x].auto_frame_count": [true, undefined],
+    },
+    disableSections: ["network.conv"],
+    additionalSections: [
+      "sample.ctrl_img",
+      "datasets.num_frames",
+      "model.layer_offloading",
+      "model.low_vram",
+      "datasets.do_audio",
+      "datasets.audio_normalize",
+      "datasets.audio_preserve_pitch",
+      "datasets.do_i2v",
+      "train.audio_loss_multiplier",
+      "datasets.auto_frame_count",
+      "model.assistant_lora_path",
+    ],
+    customModelSelectOptions: [
+      {
+        label: "Distillation Handling Method",
+        options: [
+          { value: "cg", label: "Contrastive Guidance" },
+          { value: "ta", label: "Training Adapter (default)" },
+          {
+            value: "both",
+            label: "Contrastive Guidance + Training Adapter",
+          },
+          { value: "none", label: "None" },
+        ],
+        getValue: (config: JobConfig) => {
+          const assistantLoraPath =
+            config?.config?.process?.[0]?.model?.assistant_lora_path;
+          const hasAssistantLoraPath =
+            assistantLoraPath && assistantLoraPath.trim() !== "";
+          const hasContrastiveGuidance =
+            config?.config?.process?.[0]?.train?.do_guidance_loss;
+          if (hasAssistantLoraPath && hasContrastiveGuidance) {
+            return "both";
+          }
+          if (hasAssistantLoraPath) {
+            return "ta";
+          }
+          if (hasContrastiveGuidance) {
+            return "cg";
+          }
+          return "none";
+        },
+        onChange: (
+          value: string,
+          config: JobConfig,
+          setJobConfig: (value: any, key: string) => void,
+        ) => {
+          if (value === "cg") {
+            setJobConfig(true, "config.process[0].train.do_guidance_loss");
+            setJobConfig(
+              undefined,
+              "config.process[0].model.assistant_lora_path",
+            );
+            if (!config?.config?.process?.[0]?.train?.guidance_loss_target) {
+              setJobConfig(3.5, "config.process[0].train.guidance_loss_target");
+            }
+          } else if (value === "ta") {
+            setJobConfig(undefined, "config.process[0].train.do_guidance_loss");
+            setJobConfig(
+              undefined,
+              "config.process[0].train.guidance_loss_target",
+            );
+            setJobConfig(
+              "ostris/minimax_h3_training_adapter/minimax_h3_training_adapter_v3.safetensors",
+              "config.process[0].model.assistant_lora_path",
+            );
+          } else if (value === "both") {
+            setJobConfig(true, "config.process[0].train.do_guidance_loss");
+            setJobConfig(
+              "ostris/minimax_h3_training_adapter/minimax_h3_training_adapter_v3.safetensors",
+              "config.process[0].model.assistant_lora_path",
+            );
+            if (!config?.config?.process?.[0]?.train?.guidance_loss_target) {
+              setJobConfig(3.5, "config.process[0].train.guidance_loss_target");
+            }
+          } else if (value === "none") {
+            setJobConfig(undefined, "config.process[0].train.do_guidance_loss");
+            setJobConfig(
+              undefined,
+              "config.process[0].train.guidance_loss_target",
+            );
+            setJobConfig(
+              undefined,
+              "config.process[0].model.assistant_lora_path",
+            );
+          }
+        },
+        doc: {
+          title: "MiniMax-H3 Distillation Handling",
+          description: (
+            <div>
+              MiniMax H3 is a guidance distilled model, so training on it
+              directly will make the guidance distillation break down. There are
+              two different ways to train on this model without breaking the
+              guidance distillation: Contrastive Guidance and Training Adapter.
+              Both have their pros and cons. The adapter is faster, but will
+              still break down over a long run. Contrastive Guidance is slower,
+              but is less likely to break down.
+            </div>
+          ),
+        },
+      },
+    ],
+    modelNotes: (
+      <div className="space-y-2">
+        <p>
+          Weights load from the{" "}
+          <Link href="/settings" className="text-blue-400 hover:underline">
+            Models Folder Path
+          </Link>{" "}
+          set in settings. Anything missing is downloaded there from{" "}
+          <code>Comfy-Org/MiniMax-H3</code> on first load (~43GB total). Files
+          used:
+        </p>
+        <pre className="bg-gray-900 border border-gray-700 rounded-lg p-3 text-xs overflow-x-auto">
+          <code>{`<MODELS_PATH>/
+├── diffusion_models/
+│   └── minimax_h3_fl2va_pruned_int8_convrot.safetensors
+├── text_encoders/
+│   └── qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors
+└── vae/
+    ├── minimax_h3_video_vae_fp16.safetensors
+    └── minimax_h3_audio_vae_fp32.safetensors`}</code>
+        </pre>
+        <p>
+          The checkpoints are pre-quantized and load directly: int8 ConvRot DiT
+          (~21GB) and nvfp4 Qwen3-VL text encoder (~16GB). The default qtypes (
+          <code>convrot8</code> / <code>nvfp4</code>) match the files exactly,
+          so nothing is re-quantized on load. Picking a different quantization
+          re-quantizes the pre-quantized layers into that format, one layer at a
+          time.
+        </p>
+        <p>
+          Supports t2v and first-frame i2v (ctrl img / i2v datasets) with joint
+          audio. The model is guidance-distilled — keep guidance scale at 1.
+          Video is fixed 24 fps and frame counts snap down to the 17n+5 grid (5,
+          22, 39, 56, ..., 107, 124 ≈ 5s). Image datasets (num_frames 1) train
+          as single frames, and a sample with num_frames 1 renders a single
+          image.
+        </p>
+      </div>
+    ),
+  };
+
 export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
   {
     name: "anima",
@@ -1020,196 +1213,47 @@ export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
     disableSections: ["network.conv"],
     additionalSections: ["model.low_vram", "model.layer_offloading"],
   },
+  minimaxH3,
   {
-    name: "minimax_h3",
-    label: "MiniMax-H3",
-    group: "video",
-    isVideoModel: true,
+    ...minimaxH3,
+    name: "minimax_h3:e3",
+    label: "MiniMax-H3 Video ? Arm E3 Clean b06-49",
     defaults: {
-      // default updates when [selected, unselected] in the UI
-      "config.process[0].model.name_or_path": [
-        "Comfy-Org/MiniMax-H3",
-        defaultNameOrPath,
-      ],
-      // the Comfy-Org weights are pre-quantized (int8 convrot DiT, nvfp4 TE); these
-      // qtypes match the checkpoints exactly, so the load is unchanged. Picking a
-      // different qtype re-quantizes layer by layer into that format.
-      "config.process[0].model.quantize": [true, false],
-      "config.process[0].model.qtype": ["convrot8", "qfloat8"],
-      "config.process[0].model.quantize_te": [true, false],
-      "config.process[0].model.qtype_te": ["nvfp4", "qfloat8"],
-      "config.process[0].model.low_vram": [true, false],
-      "config.process[0].sample.sampler": ["flowmatch", "flowmatch"],
-      "config.process[0].train.noise_scheduler": ["flowmatch", "flowmatch"],
-      "config.process[0].train.cache_text_embeddings": [true, false],
-      "config.process[0].model.assistant_lora_path": [
-        "ostris/minimax_h3_training_adapter/minimax_h3_training_adapter_v3.safetensors",
+      ...Object.fromEntries(Object.entries(minimaxH3.defaults!).filter(([key]) => !key.includes("datasets[x]"))),
+      "config.process[0].network.type": ["lora", "lora"],
+      "config.process[0].network.rank": [undefined, undefined],
+      "config.process[0].network.pretrained_lora_path": [undefined, undefined],
+      "config.process[0].network.linear": [64, defaultLinearRank],
+      "config.process[0].network.linear_alpha": [64, defaultLinearRank],
+      "config.process[0].network.layer_offloading": [false, undefined],
+      "config.process[0].network.compute_dtype": ["bf16", undefined],
+      "config.process[0].network.lora_plus_ratio": [4, undefined],
+      "config.process[0].network.network_kwargs.use_scalar": [false, undefined],
+      "config.process[0].network.network_kwargs.scalar_init_value": [0, undefined],
+      "config.process[0].network.network_kwargs.only_if_contains": [
+        Array.from({ length: 44 }, (_, index) => `blocks.${index + 6}.`),
         undefined,
       ],
-      "config.process[0].network.linear": [16, defaultLinearRank],
-      "config.process[0].network.linear_alpha": [16, defaultLinearRank],
-      "config.process[0].network.network_kwargs.ignore_if_contains": [
-        ["adaln_proj"],
-        [],
-      ],
-      "config.process[0].sample.num_frames": [107, 1],
-      "config.process[0].sample.fps": [24, 1],
-      "config.process[0].sample.width": [768, 1024],
-      "config.process[0].sample.height": [768, 1024],
-      "config.process[0].sample.guidance_scale": [1, 4],
-      "config.process[0].sample.sample_steps": [28, 25],
-      "config.process[0].train.audio_loss_multiplier": [1.0, undefined],
-      "config.process[0].train.timestep_type": ["shift", "sigmoid"],
-      "config.process[0].datasets[x].do_i2v": [false, undefined],
-      "config.process[0].datasets[x].do_audio": [true, undefined],
+      "config.process[0].model.layer_offloading": [true, false],
+      "config.process[0].train.optimizer": ["adamw", "adamw8bit"],
+      "config.process[0].train.lr": [0.0001, 0.0001],
+      "config.process[0].train.lr_scheduler": ["constant", undefined],
+      "config.process[0].train.ema_config.use_ema": [true, false],
+      "config.process[0].train.ema_config.ema_decay": [0.98, 0.99],
+      "config.process[0].train.timestep_type": ["logit_normal", "sigmoid"],
+      "config.process[0].train.logit_normal_mean": [1.0, undefined],
+      "config.process[0].train.logit_normal_std": [1.15, undefined],
       "config.process[0].datasets[x].cache_latents_to_disk": [true, false],
-      "config.process[0].datasets[x].fps": [24, undefined],
-      "config.process[0].datasets[x].num_frames": [39, undefined],
-      "config.process[0].datasets[x].auto_frame_count": [true, undefined],
+      "config.process[0].datasets[x].do_i2v": [false, undefined],
     },
-    disableSections: ["network.conv"],
-    additionalSections: [
-      "sample.ctrl_img",
-      "datasets.num_frames",
-      "model.layer_offloading",
-      "model.low_vram",
-      "datasets.do_audio",
-      "datasets.audio_normalize",
-      "datasets.audio_preserve_pitch",
-      "datasets.do_i2v",
-      "train.audio_loss_multiplier",
-      "datasets.auto_frame_count",
-      "model.assistant_lora_path",
-    ],
-    customModelSelectOptions: [
-      {
-        label: "Distillation Handling Method",
-        options: [
-          { value: "cg", label: "Contrastive Guidance" },
-          { value: "ta", label: "Training Adapter (default)" },
-          {
-            value: "both",
-            label: "Contrastive Guidance + Training Adapter",
-          },
-          { value: "none", label: "None" },
-        ],
-        getValue: (config: JobConfig) => {
-          const assistantLoraPath =
-            config?.config?.process?.[0]?.model?.assistant_lora_path;
-          const hasAssistantLoraPath =
-            assistantLoraPath && assistantLoraPath.trim() !== "";
-          const hasContrastiveGuidance =
-            config?.config?.process?.[0]?.train?.do_guidance_loss;
-          if (hasAssistantLoraPath && hasContrastiveGuidance) {
-            return "both";
-          }
-          if (hasAssistantLoraPath) {
-            return "ta";
-          }
-          if (hasContrastiveGuidance) {
-            return "cg";
-          }
-          return "none";
-        },
-        onChange: (
-          value: string,
-          config: JobConfig,
-          setJobConfig: (value: any, key: string) => void,
-        ) => {
-          if (value === "cg") {
-            setJobConfig(true, "config.process[0].train.do_guidance_loss");
-            setJobConfig(
-              undefined,
-              "config.process[0].model.assistant_lora_path",
-            );
-            if (!config?.config?.process?.[0]?.train?.guidance_loss_target) {
-              setJobConfig(3.5, "config.process[0].train.guidance_loss_target");
-            }
-          } else if (value === "ta") {
-            setJobConfig(undefined, "config.process[0].train.do_guidance_loss");
-            setJobConfig(
-              undefined,
-              "config.process[0].train.guidance_loss_target",
-            );
-            setJobConfig(
-              "ostris/minimax_h3_training_adapter/minimax_h3_training_adapter_v3.safetensors",
-              "config.process[0].model.assistant_lora_path",
-            );
-          } else if (value === "both") {
-            setJobConfig(true, "config.process[0].train.do_guidance_loss");
-            setJobConfig(
-              "ostris/minimax_h3_training_adapter/minimax_h3_training_adapter_v3.safetensors",
-              "config.process[0].model.assistant_lora_path",
-            );
-            if (!config?.config?.process?.[0]?.train?.guidance_loss_target) {
-              setJobConfig(3.5, "config.process[0].train.guidance_loss_target");
-            }
-          } else if (value === "none") {
-            setJobConfig(undefined, "config.process[0].train.do_guidance_loss");
-            setJobConfig(
-              undefined,
-              "config.process[0].train.guidance_loss_target",
-            );
-            setJobConfig(
-              undefined,
-              "config.process[0].model.assistant_lora_path",
-            );
-          }
-        },
-        doc: {
-          title: "MiniMax-H3 Distillation Handling",
-          description: (
-            <div>
-              MiniMax H3 is a guidance distilled model, so training on it
-              directly will make the guidance distillation break down. There are
-              two different ways to train on this model without breaking the
-              guidance distillation: Contrastive Guidance and Training Adapter.
-              Both have their pros and cons. The adapter is faster, but will
-              still break down over a long run. Contrastive Guidance is slower,
-              but is less likely to break down.
-            </div>
-          ),
-        },
-      },
-    ],
+    datasetPresets: {
+      image: { resolution: [480], num_frames: 1, auto_frame_count: false, do_audio: false },
+      video: { resolution: [384], num_frames: 107, fps: 24, auto_frame_count: false, do_audio: true },
+      videoFrameCounts: [90, 107, 124],
+    },
     modelNotes: (
-      <div className="space-y-2">
-        <p>
-          Weights load from the{" "}
-          <Link href="/settings" className="text-blue-400 hover:underline">
-            Models Folder Path
-          </Link>{" "}
-          set in settings. Anything missing is downloaded there from{" "}
-          <code>Comfy-Org/MiniMax-H3</code> on first load (~43GB total). Files
-          used:
-        </p>
-        <pre className="bg-gray-900 border border-gray-700 rounded-lg p-3 text-xs overflow-x-auto">
-          <code>{`<MODELS_PATH>/
-├── diffusion_models/
-│   └── minimax_h3_fl2va_pruned_int8_convrot.safetensors
-├── text_encoders/
-│   └── qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors
-└── vae/
-    ├── minimax_h3_video_vae_fp16.safetensors
-    └── minimax_h3_audio_vae_fp32.safetensors`}</code>
-        </pre>
-        <p>
-          The checkpoints are pre-quantized and load directly: int8 ConvRot DiT
-          (~21GB) and nvfp4 Qwen3-VL text encoder (~16GB). The default qtypes (
-          <code>convrot8</code> / <code>nvfp4</code>) match the files exactly,
-          so nothing is re-quantized on load. Picking a different quantization
-          re-quantizes the pre-quantized layers into that format, one layer at a
-          time.
-        </p>
-        <p>
-          Supports t2v and first-frame i2v (ctrl img / i2v datasets) with joint
-          audio. The model is guidance-distilled — keep guidance scale at 1.
-          Video is fixed 24 fps and frame counts snap down to the 17n+5 grid (5,
-          22, 39, 56, ..., 107, 124 ≈ 5s). Image datasets (num_frames 1) train
-          as single frames, and a sample with num_frames 1 renders a single
-          image.
-        </p>
-      </div>
+      <p>Use separate folders for 480p stills and 384p video clips. Group clips by length and choose
+        90, 107, or 124 frames at 24 fps for each video dataset.</p>
     ),
   },
   {
