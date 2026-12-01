@@ -30,6 +30,7 @@ from toolkit.buckets import get_bucket_for_image_size, get_resolution
 from toolkit.config_modules import ControlTypes
 from toolkit.control_generator import ControlGenerator
 from toolkit.dto import DTO, DISK_PREFIX
+from toolkit.lazy_file_list import LazyFileList, PathTable, add_control_path_to_file_item
 from toolkit.metadata import get_meta_for_safetensors
 from toolkit.models.pixtral_vision import PixtralVisionImagePreprocessorCompatible
 from toolkit.prompt_utils import inject_trigger_into_prompt
@@ -51,6 +52,7 @@ TEXT_EMBED_CACHE_BATCH = 16  # prompts per text-encoder forward when caching
 if TYPE_CHECKING:
     from toolkit.data_loader import AiToolkitDataset
     from toolkit.data_transfer_object.data_loader import FileItemDTO
+    from toolkit.lazy_file_list import LazyFileList
     from toolkit.stable_diffusion_model import StableDiffusion
 
 accelerator = get_accelerator()
@@ -239,6 +241,23 @@ def get_batch_signature(config: 'DatasetConfig') -> tuple:
     )
 
 
+def _iter_file_records(items):
+    return items.iter_with_rid() if isinstance(items, LazyFileList) else enumerate(items)
+
+
+def _base_crop(config, w, h):
+    width, height = int(w * config.scale), int(h * config.scale)
+    if config.square_crop:
+        cw = ch = config.resolution
+    else:
+        bucket = get_bucket_for_image_size(width, height, resolution=config.resolution,
+                                           divisibility=config.bucket_tolerance)
+        cw, ch = bucket["width"], bucket["height"]
+    scale = max(cw / width, ch / height)
+    sw, sh = math.ceil(width * scale), math.ceil(height * scale)
+    return sw, sh, (sw - cw) // 2, (sh - ch) // 2, cw, ch
+
+
 class BucketsMixin:
     def __init__(self):
         self.buckets: Dict[str, Bucket] = {}
@@ -246,16 +265,16 @@ class BucketsMixin:
 
     def build_batch_indices(self: 'AiToolkitDataset'):
         self.batch_indices = []
+        batch_size = self.batch_size
         for key, bucket in self.buckets.items():
-            for start_idx in range(0, len(bucket.file_list_idx), self.batch_size):
-                end_idx = min(start_idx + self.batch_size, len(bucket.file_list_idx))
-                batch = bucket.file_list_idx[start_idx:end_idx]
-                # if the bucket has fewer items left than the requested batch size,
-                # duplicate items from this batch to pad it up to batch_size
-                if len(batch) < self.batch_size and len(batch) > 0:
-                    pad = [batch[i % len(batch)] for i in range(self.batch_size - len(batch))]
-                    batch = batch + pad
-                self.batch_indices.append(batch)
+            idx = bucket.file_list_idx
+            batches = [idx[start_idx:start_idx + batch_size] for start_idx in range(0, len(idx), batch_size)]
+            # if the bucket has fewer items left than the requested batch size,
+            # duplicate items from this batch to pad it up to batch_size
+            if batches and len(batches[-1]) < batch_size:
+                batch = batches[-1]
+                batches[-1] = batch + [batch[i % len(batch)] for i in range(batch_size - len(batch))]
+            self.batch_indices.extend(batches)
 
     def shuffle_buckets(self: 'AiToolkitDataset'):
         for key, bucket in self.buckets.items():
@@ -322,106 +341,123 @@ class BucketsMixin:
 
         config: 'DatasetConfig' = self.dataset_config
         bucket_tolerance = config.bucket_tolerance
-        file_list: List['FileItemDTO'] = self.file_list
+        file_list: 'LazyFileList' = self.file_list
         # pooled datasets suffix the key so only batch-compatible sources share a bucket
         is_pooled = getattr(self, 'is_pooled', False)
         signature_ids: Dict[tuple, int] = {}
 
+        # Third-party datasets can still supply eager DTO lists.
+        if not isinstance(file_list, LazyFileList):
+            for idx, item in enumerate(file_list):
+                cfg = item.dataset_config
+                if item.is_audio_model:
+                    dims, key = (item.width, 1), f"{item.width}ms"
+                else:
+                    sw, sh, item.crop_x, item.crop_y, item.crop_width, item.crop_height = _base_crop(cfg, item.width, item.height)
+                    item.scale_to_width = item.base_scale_to_width = sw
+                    item.scale_to_height = item.base_scale_to_height = sh
+                    if getattr(cfg, 'random_crop_percent', 0):
+                        self.roll_random_crop(item)
+                    elif cfg.random_crop and not cfg.square_crop:
+                        item.crop_x = random.randint(0, sw - item.crop_width)
+                        item.crop_y = random.randint(0, sh - item.crop_height)
+                    self.sync_dpo_geometry(item)
+                    dims = (item.crop_width, item.crop_height)
+                    key = f"{dims[0]}x{dims[1]}" + (f"x{item.num_frames}f" if self.is_video else "")
+                if is_pooled:
+                    key += f"#s{signature_ids.setdefault(get_batch_signature(cfg), len(signature_ids))}"
+                self.buckets.setdefault(key, Bucket(*dims)).file_list_idx.append(idx)
+            self.shuffle_buckets()
+            self.build_batch_indices()
+            return
+
         # for file_item in enumerate(file_list):
-        for idx, file_item in enumerate(file_list):
-            file_item: 'FileItemDTO' = file_item
-            item_config: 'DatasetConfig' = file_item.dataset_config
+        source_suffix = []
+        for item_kwargs in file_list.sources:
             key_suffix = ''
             if is_pooled:
-                sig = get_batch_signature(item_config)
+                sig = get_batch_signature(item_kwargs['dataset_config'])
                 if sig not in signature_ids:
                     signature_ids[sig] = len(signature_ids)
                 key_suffix = f'#s{signature_ids[sig]}'
-            if file_item.is_audio_model:
-                bucket_key = f"{file_item.width}ms{key_suffix}"
-                if bucket_key not in self.buckets:
-                    self.buckets[bucket_key] = Bucket(file_item.width, 1)
-                self.buckets[bucket_key].file_list_idx.append(idx)
-                continue
-            resolution = item_config.resolution
-            width = int(file_item.width * item_config.scale)
-            height = int(file_item.height * item_config.scale)
+            source_suffix.append(key_suffix)
 
-            if item_config.square_crop:
-                # we scale first so smallest size matches resolution
-                scale_factor_x = resolution / width
-                scale_factor_y = resolution / height
-                scale_factor = max(scale_factor_x, scale_factor_y)
-                file_item.scale_to_width = math.ceil(width * scale_factor)
-                file_item.scale_to_height = math.ceil(height * scale_factor)
-                file_item.crop_width = resolution
-                file_item.crop_height = resolution
-                file_item.base_scale_to_width = file_item.scale_to_width
-                file_item.base_scale_to_height = file_item.scale_to_height
-                if getattr(item_config, 'random_crop_percent', 0) > 0:
-                    self.roll_random_crop(file_item)
-                elif width > height:
-                    file_item.crop_x = int(file_item.scale_to_width / 2 - resolution / 2)
-                    file_item.crop_y = 0
-                else:
-                    file_item.crop_x = 0
-                    file_item.crop_y = int(file_item.scale_to_height / 2 - resolution / 2)
+        rids = file_list.order
+        num_items = len(rids)
+        src = file_list.src[rids]
+        is_audio = file_list.is_audio[rids]
+        num_frames = file_list.num_frames[rids] if self.is_video else np.zeros(num_items, dtype=np.int64)
+        # every item with the same (source, size, frames, audio) gets the same geometry,
+        # so the per-item math runs once per distinct combination
+        combo_cols = np.stack([
+            src.astype(np.int64), file_list.width[rids], file_list.height[rids], num_frames, is_audio.astype(np.int64),
+        ], axis=1)
+        # 2D np.unique is a slow row sort (~26s at 9M rows); pack each row into one int64 instead
+        packed = np.zeros(num_items, dtype=np.int64)
+        for col in combo_cols.T:
+            values, codes = np.unique(col, return_inverse=True)
+            packed = packed * len(values) + codes.reshape(-1)
+        _, combo_first, combo_of_item = np.unique(packed, return_index=True, return_inverse=True)
+        combo_of_item = combo_of_item.reshape(-1)
+        combos = combo_cols[combo_first]
+
+        combo_geometry = np.zeros((len(combos), 6), dtype=np.int32)
+        combo_has_geometry = np.zeros(len(combos), dtype=bool)
+        combo_random_crop = np.zeros(len(combos), dtype=bool)
+        combo_bucket = np.zeros(len(combos), dtype=np.int64)
+        bucket_keys: List[str] = []
+        bucket_dims: List[tuple] = []
+        bucket_key_ids: Dict[str, int] = {}
+        for c, (src_idx, w, h, frames, audio) in enumerate(combos.tolist()):
+            item_config: 'DatasetConfig' = file_list.sources[src_idx]['dataset_config']
+            key_suffix = source_suffix[src_idx]
+            if audio:
+                bucket_key = f"{w}ms{key_suffix}"
+                dims = (w, 1)
             else:
-                bucket_resolution = get_bucket_for_image_size(
-                    width, height,
-                    resolution=resolution,
-                    divisibility=bucket_tolerance
-                )
-
-                # Calculate scale factors for width and height
-                width_scale_factor = bucket_resolution["width"] / width
-                height_scale_factor = bucket_resolution["height"] / height
-
-                # Use the maximum of the scale factors to ensure both dimensions are scaled above the bucket resolution
-                max_scale_factor = max(width_scale_factor, height_scale_factor)
-
-                # round up
-                file_item.scale_to_width = int(math.ceil(width * max_scale_factor))
-                file_item.scale_to_height = int(math.ceil(height * max_scale_factor))
-
-                file_item.crop_height = bucket_resolution["height"]
-                file_item.crop_width = bucket_resolution["width"]
-
-                new_width = bucket_resolution["width"]
-                new_height = bucket_resolution["height"]
-
-                # remember pre-jitter scale so random_crop_percent can re-roll the crop on each access
-                file_item.base_scale_to_width = file_item.scale_to_width
-                file_item.base_scale_to_height = file_item.scale_to_height
-
-                if getattr(item_config, 'random_crop_percent', 0) > 0:
-                    self.roll_random_crop(file_item)
-                elif item_config.random_crop:
-                    # random crop
-                    crop_x = random.randint(0, file_item.scale_to_width - new_width)
-                    crop_y = random.randint(0, file_item.scale_to_height - new_height)
-                    file_item.crop_x = crop_x
-                    file_item.crop_y = crop_y
-                else:
-                    # do central crop
-                    file_item.crop_x = int((file_item.scale_to_width - new_width) / 2)
-                    file_item.crop_y = int((file_item.scale_to_height - new_height) / 2)
-
-                if file_item.crop_y < 0 or file_item.crop_x < 0:
-                    print_acc('debug')
-
-            # DPO rejected arm always follows the chosen arm's chosen bucket.
-            self.sync_dpo_geometry(file_item)
-
+                geom = _base_crop(item_config, w, h)
+                crop_width, crop_height = geom[-2:]
+                combo_random_crop[c] = item_config.random_crop and not item_config.square_crop
+                combo_geometry[c] = geom
+                combo_has_geometry[c] = True
+                bucket_key = f'{crop_width}x{crop_height}'
+                if self.is_video:
+                    # images (1 frame) and videos must not mix in a batch
+                    bucket_key += f'x{frames}f'
+                bucket_key += key_suffix
+                dims = (crop_width, crop_height)
             # check if bucket exists, if not, create it
-            bucket_key = f'{file_item.crop_width}x{file_item.crop_height}'
-            if self.is_video:
-                # images (1 frame) and videos must not mix in a batch
-                bucket_key += f'x{file_item.num_frames}f'
-            bucket_key += key_suffix
-            if bucket_key not in self.buckets:
-                self.buckets[bucket_key] = Bucket(file_item.crop_width, file_item.crop_height)
-            self.buckets[bucket_key].file_list_idx.append(idx)
+            if bucket_key not in bucket_key_ids:
+                bucket_key_ids[bucket_key] = len(bucket_keys)
+                bucket_keys.append(bucket_key)
+                bucket_dims.append(dims)
+            combo_bucket[c] = bucket_key_ids[bucket_key]
+
+        item_geometry = combo_geometry[combo_of_item]
+        random_crop_items = np.flatnonzero(combo_random_crop[combo_of_item])
+        if len(random_crop_items) > 0:
+            # seeded from python's random so seeded runs stay reproducible
+            rng = np.random.default_rng(random.getrandbits(64))
+            g = item_geometry[random_crop_items]
+            g[:, 2] = rng.integers(0, g[:, 0] - g[:, 4] + 1)
+            g[:, 3] = rng.integers(0, g[:, 1] - g[:, 5] + 1)
+            item_geometry[random_crop_items] = g
+        if file_list.geometry is None:
+            file_list.geometry = np.zeros((len(file_list.src), 6), dtype=np.int32)
+            file_list.has_geometry = np.zeros(len(file_list.src), dtype=bool)
+        file_list.geometry[rids] = item_geometry
+        file_list.has_geometry[rids] = combo_has_geometry[combo_of_item]
+
+        # buckets in order of first appearance, members in position order
+        item_bucket = combo_bucket[combo_of_item]
+        _, first_pos = np.unique(item_bucket, return_index=True)
+        positions_by_bucket = np.argsort(item_bucket, kind='stable')
+        bucket_counts = np.bincount(item_bucket, minlength=len(bucket_keys))
+        bucket_members = np.split(positions_by_bucket, np.cumsum(bucket_counts)[:-1])
+        for b in np.argsort(first_pos, kind='stable').tolist():
+            bucket = Bucket(*bucket_dims[b])
+            bucket.file_list_idx = bucket_members[b].tolist()
+            self.buckets[bucket_keys[b]] = bucket
 
         # print the buckets
         self.shuffle_buckets()
@@ -431,10 +467,12 @@ class BucketsMixin:
             for key, bucket in self.buckets.items():
                 if is_pooled:
                     # per-source breakdown shows that mixing actually happened
+                    source_counts = np.bincount(src[bucket.file_list_idx], minlength=len(file_list.sources))
                     per_source: Dict[str, int] = {}
-                    for i in bucket.file_list_idx:
-                        src = file_list[i].dataset_config.folder_path or file_list[i].dataset_config.dataset_path
-                        per_source[src] = per_source.get(src, 0) + 1
+                    for src_idx in np.flatnonzero(source_counts).tolist():
+                        src_config = file_list.sources[src_idx]['dataset_config']
+                        name = src_config.folder_path or src_config.dataset_path
+                        per_source[name] = per_source.get(name, 0) + int(source_counts[src_idx])
                     breakdown = ', '.join(f'{os.path.basename(os.path.normpath(k))}={v}' for k, v in per_source.items())
                     print_acc(f'{key}: {len(bucket.file_list_idx)} files ({breakdown})')
                 else:
@@ -610,6 +648,31 @@ class CaptionProcessingDTOMixin:
             pass
         return caption
 
+def compute_auto_frame_count(total_frames: int, video_fps: float, dataset_config: 'DatasetConfig', frame_count_snapper, temporal_compression: int) -> int:
+    # allow for any length video here but make sure it is temporally compressable.
+    vid_length_seconds = total_frames / video_fps
+
+    desired_num_frames = int(vid_length_seconds * dataset_config.fps)
+
+    if frame_count_snapper is not None:
+        # model-specific valid-frame-count grid (e.g. minimax_h3's 17n+5)
+        desired_num_frames = frame_count_snapper(desired_num_frames)
+    else:
+        # make sure it is divisible by temporal_compression
+        if dataset_config.trim_auto_frame_count_tail:
+            # snap to the largest valid count that fits inside the video (after the
+            # key frame +1 below) so trim mode never overshoots the source, which
+            # would freeze the last frame and pad the audio tail with silence
+            desired_num_frames = max(0, desired_num_frames - 1) // temporal_compression * temporal_compression
+        else:
+            desired_num_frames = desired_num_frames // temporal_compression * temporal_compression
+
+        # TODO, all models currently add a key frame, but future models may not, update here if this changes.
+        desired_num_frames += 1  # add one for the key frame that is always added
+
+    return desired_num_frames
+
+
 class AudioProcessingDTOMixin:
     def load_and_process_audio(self: 'FileItemDTO'):
         # Default to "no audio" unless we successfully extract it
@@ -637,28 +700,10 @@ class ImageProcessingDTOMixin:
         # frame count this video will train at with auto_frame_count. Also called at
         # FileItemDTO init so bucket keys carry the real frame count, so it must give
         # the same answer at bucketing time and at load time.
-        # allow for any length video here but make sure it is temporally compressable.
-        vid_length_seconds = total_frames / video_fps
-
-        desired_num_frames = int(vid_length_seconds * self.dataset_config.fps)
-
-        if getattr(self, 'frame_count_snapper', None) is not None:
-            # model-specific valid-frame-count grid (e.g. minimax_h3's 17n+5)
-            desired_num_frames = self.frame_count_snapper(desired_num_frames)
-        else:
-            # make sure it is divisible by temporal_compression
-            if self.dataset_config.trim_auto_frame_count_tail:
-                # snap to the largest valid count that fits inside the video (after the
-                # key frame +1 below) so trim mode never overshoots the source, which
-                # would freeze the last frame and pad the audio tail with silence
-                desired_num_frames = max(0, desired_num_frames - 1) // self.temporal_compression * self.temporal_compression
-            else:
-                desired_num_frames = desired_num_frames // self.temporal_compression * self.temporal_compression
-
-            # TODO, all models currently add a key frame, but future models may not, update here if this changes.
-            desired_num_frames += 1  # add one for the key frame that is always added
-
-        return desired_num_frames
+        return compute_auto_frame_count(
+            total_frames, video_fps, self.dataset_config,
+            getattr(self, 'frame_count_snapper', None), self.temporal_compression,
+        )
 
     def load_and_process_video(
         self: 'FileItemDTO',
@@ -2197,7 +2242,7 @@ class LatentCachingMixin:
             # the in-flight window is bounded so decoded videos don't pile up in RAM.
             num_workers = max(1, self.dataset_config.cache_latents_num_workers)
 
-            def _prep(prep_item: 'FileItemDTO'):
+            def _prep(prep_rid: int, prep_item: 'FileItemDTO'):
                 prep_item.is_caching_to_disk = to_disk
                 prep_item.is_caching_to_memory = to_memory
                 prep_item.latent_load_device = self.sd.device
@@ -2209,7 +2254,7 @@ class LatentCachingMixin:
                         complete, cached_state_dict = _read_latent_cache(
                             prep_latent_path, load=to_memory, expected_cache_digest=expected_cache_digest)
                         if complete:
-                            return prep_item, prep_latent_path, cached_state_dict, False
+                            return prep_rid, prep_item, prep_latent_path, cached_state_dict, False
                         # derived data only: rebuild it from the source (same item, same bucket) instead of
                         # trusting it or dropping the item; written atomically below when caching to disk
                         print_acc(f"Unreadable latent cache {prep_latent_path} (interrupted write?); "
@@ -2226,37 +2271,38 @@ class LatentCachingMixin:
                     print_acc(f"Error processing image: {prep_item.path}")
                     print_acc(f"Error: {str(e)}")
                     print_acc(" - Skipping file and removing it from the dataset")
-                    return prep_item, None, None, False
-                return prep_item, prep_latent_path, None, True
+                    return prep_rid, prep_item, None, None, False
+                return prep_rid, prep_item, prep_latent_path, None, True
 
             # Cache both preference arms independently. The rejected arm has its
             # own role-qualified cache key and its own sibling _latent_cache tree.
-            work_items = []
-            for item in self.file_list:
-                work_items.append(item)
-                if getattr(item, 'rejected_item', None) is not None:
-                    work_items.append(item.rejected_item)
+            def iter_arms():
+                entries = _iter_file_records(self.file_list)
+                for rid, chosen in entries:
+                    yield rid, chosen
+                    if getattr(chosen, 'rejected_item', None) is not None:
+                        yield rid, chosen.rejected_item
 
             # use tqdm to show progress
             i = 0
             failed_items = []
-            pbar = tqdm(total=len(work_items), desc=f'Caching latents{" to disk" if to_disk else ""}')
+            pbar = tqdm(total=len(self.file_list) * (2 if getattr(self, "is_dpo", False) else 1), desc=f'Caching latents{" to disk" if to_disk else ""}')
             executor = ThreadPoolExecutor(max_workers=num_workers)
             primary = None
             try:
                 pending = deque()
-                file_iter = iter(work_items)
-                for queued_item in itertools.islice(file_iter, num_workers + 2):
-                    pending.append(executor.submit(_prep, queued_item))
+                file_iter = iter_arms()
+                for queued_rid, queued_item in itertools.islice(file_iter, num_workers + 2):
+                    pending.append(executor.submit(_prep, queued_rid, queued_item))
                 while pending:
-                    file_item, latent_path, cached_state_dict, needs_encode = pending.popleft().result()
+                    rid, file_item, latent_path, cached_state_dict, needs_encode = pending.popleft().result()
                     # keep the window full
-                    next_item = next(file_iter, None)
-                    if next_item is not None:
-                        pending.append(executor.submit(_prep, next_item))
+                    next_entry = next(file_iter, None)
+                    if next_entry is not None:
+                        pending.append(executor.submit(_prep, *next_entry))
                     if latent_path is None:
                         # file failed to load; drop it from the dataset and keep going
-                        failed_items.append(file_item)
+                        failed_items.append(rid)
                         pbar.update(1)
                         continue
                     if needs_encode and borrowed_device_state is None:
@@ -2271,13 +2317,16 @@ class LatentCachingMixin:
                                 f"DPO latent-cache encode failed for {file_item.path}: {e}"
                             ) from e
                         pbar.write(f"Skipping unusable file {file_item.path}: {e}")
-                        failed_items.append(file_item)
+                        failed_items.append(rid)
                         pbar.update(1)
                         continue
                     # models may report per-file repairs (e.g. a patched sheet); print them on their own line with the path
                     for warning in getattr(self.sd, 'pop_encode_warnings', lambda: [])():
                         pbar.write(f"{file_item.path}: {warning}")
                     file_item.is_latent_cached = True
+                    if to_memory and isinstance(self.file_list, LazyFileList) and getattr(file_item, "latent_cache_role", None) != "rejected":
+                        # the latent lives on the item, so it can't be rebuilt from records
+                        self.file_list.pin(rid, file_item)
                     i += 1
                     pbar.update(1)
             except BaseException as e:
@@ -2292,21 +2341,28 @@ class LatentCachingMixin:
                     cleanup.append(lambda: sampling_state.leave_device_preset(self.sd, borrowed_device_state[0]))
                 sampling_state.settle(cleanup, primary, 'the latent caching pass')
 
+            # every surviving item got these; built items take them from here
+            if isinstance(self.file_list, LazyFileList):
+                self.file_list.shared.update(
+                    is_caching_to_disk=to_disk,
+                    is_caching_to_memory=to_memory,
+                    latent_load_device=self.sd.device,
+                    is_latent_cached=True,
+                )
+
             if failed_items:
                 print_acc(f"Removed {len(failed_items)} files from the dataset that failed to load or were unusable")
                 self._remove_file_items(failed_items)
 
-    def _remove_file_items(self: 'AiToolkitDataset', items_to_remove: List['FileItemDTO']):
+    def _remove_file_items(self: 'AiToolkitDataset', rids_to_remove: List[int]):
         # buckets hold raw indices into file_list, so removal requires remapping them
-        remove_ids = {id(item) for item in items_to_remove}
-        old_to_new = {}
-        new_file_list = []
-        for old_idx, item in enumerate(self.file_list):
-            if id(item) in remove_ids:
-                continue
-            old_to_new[old_idx] = len(new_file_list)
-            new_file_list.append(item)
-        self.file_list = new_file_list
+        if isinstance(self.file_list, LazyFileList):
+            old_to_new = self.file_list.remove_rids(rids_to_remove)
+        else:
+            removed = set(rids_to_remove)
+            kept = [idx for idx in range(len(self.file_list)) if idx not in removed]
+            old_to_new = {old: new for new, old in enumerate(kept)}
+            self.file_list[:] = [self.file_list[idx] for idx in kept]
         if self.dataset_config.buckets and getattr(self, 'buckets', None):
             for key in list(self.buckets.keys()):
                 bucket = self.buckets[key]
@@ -2818,7 +2874,7 @@ class TextEmbeddingCachingMixin:
 
             # use tqdm to show progress
             i = 0
-            for file_item in tqdm(self.file_list, desc='Caching text embeddings to disk'):
+            for rid, file_item in tqdm(_iter_file_records(self.file_list), total=len(self.file_list), desc='Caching text embeddings to disk'):
                 file_item.latent_load_device = self.sd.device
 
                 text_embedding_path = file_item.get_text_embedding_path(recalculate=True)
@@ -3008,8 +3064,18 @@ class TextEmbeddingCachingMixin:
                             _publish_cache_file(prompt_embeds.save, path)
                             del prompt_embeds
                 file_item.is_text_embedding_cached = True
+                if isinstance(self.file_list, LazyFileList) and (item_config.shuffle_tokens or item_config.random_triggers):
+                    # the caption (and so the cache key) was randomized at load; a rebuilt item would draw a new one
+                    self.file_list.pin(rid, file_item)
                 i += 1
             flush_pending()
+            # every item got these; built items take them from here
+            if isinstance(self.file_list, LazyFileList):
+                self.file_list.shared.update(
+                    latent_load_device=self.sd.device,
+                    is_text_embedding_cached=True,
+                )
+                self.file_list.te_cached = True
             # restore device state: deliberately not done here (BaseSDTrainProcess parks the text encoder once after
             # all datasets are cached, instead of bouncing it per dataset); a failure ends the run
             # if did_move:
@@ -3147,7 +3213,7 @@ class CLIPCachingMixin:
 
             # use tqdm to show progress
             i = 0
-            for file_item in tqdm(self.file_list, desc=f'Caching clip vision to disk'):
+            for file_item in tqdm(self.file_list, total=len(self.file_list), desc=f'Caching clip vision to disk'):
                 file_item.is_caching_clip_vision_to_disk = True
                 file_item.clip_vision_load_device = self.sd.device
                 file_item.clip_vision_is_quad = is_quad
@@ -3196,6 +3262,16 @@ class CLIPCachingMixin:
             # flush every 100
             # if i % 100 == 0:
             #     flush()
+            # every item got these; built items take them from here
+            if isinstance(self.file_list, LazyFileList):
+                self.file_list.shared.update(
+                    is_caching_clip_vision_to_disk=True,
+                    clip_vision_load_device=self.sd.device,
+                    clip_vision_is_quad=is_quad,
+                    clip_image_encoder_path=image_encoder_path,
+                    clip_vision_unconditional_paths=unconditional_paths,
+                    is_vision_clip_cached=True,
+                )
 
 
 
@@ -3206,22 +3282,7 @@ class ControlCachingMixin:
             self.control_generator: ControlGenerator = None
     
     def add_control_path_to_file_item(self: 'AiToolkitDataset', file_item: 'FileItemDTO', control_path: str, control_type: ControlTypes):
-        if control_type == 'inpaint':
-            file_item.inpaint_path = control_path
-            file_item.has_inpaint_image = True
-        elif control_type == 'mask' or control_type == 'sapiens2_mask':
-            file_item.mask_path = control_path
-            file_item.has_mask_image = True
-        else:
-            if file_item.control_path is None:
-                file_item.control_path = [control_path]
-            elif isinstance(file_item.control_path, str):
-                file_item.control_path = [file_item.control_path, control_path]
-            elif isinstance(file_item.control_path, list):
-                file_item.control_path.append(control_path)
-            else:
-                raise Exception(f"Error: control_path is not a string or list: {file_item.control_path}")
-            file_item.has_control_image = True
+        add_control_path_to_file_item(file_item, control_path, control_type)
 
     def setup_controls(self: 'AiToolkitDataset'):
         if not self.is_generating_controls:
@@ -3235,13 +3296,21 @@ class ControlCachingMixin:
                 sd=self.sd,
             )
 
+            # record-indexed generated paths ('' = none); built items attach them in config order
+            num_records = len(self.file_list.src)
+            generated: Dict[str, List[str]] = {}
             # use tqdm to show progress
-            for file_item in tqdm(self.file_list, desc=f'Generating Controls'):
+            for rid, file_item in tqdm(_iter_file_records(self.file_list), total=len(self.file_list), desc=f'Generating Controls'):
                 for control_type in file_item.dataset_config.controls:
                     # generates the control if it is not already there
                     control_path = self.control_generator.get_control_path(file_item.path, control_type)
                     if control_path is not None:
                         self.add_control_path_to_file_item(file_item, control_path, control_type)
+                        if control_type not in generated:
+                            generated[control_type] = [''] * num_records
+                        generated[control_type][rid] = control_path
+            for control_type, paths in generated.items():
+                self.file_list.control_tables[control_type] = PathTable(paths)
                 
             # remove models
             self.control_generator.cleanup()

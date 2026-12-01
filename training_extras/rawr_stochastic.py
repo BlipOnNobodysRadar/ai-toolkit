@@ -85,15 +85,24 @@ def _datasets(loader):
 def dataset_identity(dataset):
     files = []
     captions = dataset.caption_dict or {}
-    for item in dataset.file_list:
-        # Only the caption source actually read counts: a caption_dict entry wins over the sidecar file
-        # (CaptionProcessingDTOMixin.load_caption), whose dot DatasetConfig normalizes.
-        from_dict = 'caption' in (captions.get(item.path) or {})
-        caption = os.path.splitext(item.path)[0] + item.dataset_config.caption_ext
-        entry = [_file_stamp(item.path), None if from_dict else _file_stamp(caption), item.flip_x, item.flip_y]
-        if getattr(item, 'rejected_path', None):
-            entry.append(_file_stamp(item.rejected_path))
-            entry.append(getattr(item, 'dpo_pair_signature', None))
+    from toolkit.lazy_file_list import LazyFileList
+    records = dataset.file_list
+    for pos in range(len(records)):
+        if isinstance(records, LazyFileList):
+            rid = records.get_rid(pos)
+            path, cfg = records.path(rid), records.config(rid)
+            fx, fy = bool(records.flip_x[rid]), bool(records.flip_y[rid])
+            pair = records.preference_pairs[records.src[rid]].get(path)
+            rejected, signature = (pair[0], pair[4]) if pair else (None, None)
+        else:
+            item = records[pos]
+            path, cfg, fx, fy = item.path, item.dataset_config, item.flip_x, item.flip_y
+            rejected, signature = getattr(item, 'rejected_path', None), getattr(item, 'dpo_pair_signature', None)
+        from_dict = 'caption' in (captions.get(path) or {})
+        caption = os.path.splitext(path)[0] + cfg.caption_ext
+        entry = [_file_stamp(path), None if from_dict else _file_stamp(caption), fx, fy]
+        if rejected:
+            entry.extend([_file_stamp(rejected), signature])
         files.append(entry)
     configs = [vars(c).copy() for c in dataset.source_configs]
     for config in configs:
@@ -106,10 +115,12 @@ def dataset_identity(dataset):
 
 
 def _dataset_state(dataset):
+    from toolkit.lazy_file_list import LazyFileList
+    records = dataset.file_list
+    items = ([records.resume_geometry(rid) for rid in records.order] if isinstance(records, LazyFileList)
+             else [{k: getattr(item, k) for k in ITEM_FIELDS if hasattr(item, k)} for item in records])
     return {'identity': dataset_identity(dataset), 'epoch': dataset.epoch_num,
-            'batches': copy.deepcopy(dataset.batch_indices),
-            'items': [{k: getattr(item, k) for k in ITEM_FIELDS if hasattr(item, k)}
-                      for item in dataset.file_list]}
+            'batches': copy.deepcopy(dataset.batch_indices), 'items': items}
 
 
 def _restore_dataset(dataset, state):
@@ -121,7 +132,12 @@ def _restore_dataset(dataset, state):
     if any(type(i) is not int or not 0 <= i < len(items) for batch in batches for i in batch):
         raise ValueError('Invalid RAWR dataset batch index')
     dataset.batch_indices = copy.deepcopy(batches)
-    for item, saved in zip(dataset.file_list, items):
+    from toolkit.lazy_file_list import LazyFileList
+    for pos, saved in enumerate(items):
+        if isinstance(dataset.file_list, LazyFileList):
+            dataset.file_list.restore_geometry(dataset.file_list.get_rid(pos), saved)
+            continue
+        item = dataset.file_list[pos]
         for key in ITEM_FIELDS:
             if key in saved:
                 setattr(item, key, saved[key])

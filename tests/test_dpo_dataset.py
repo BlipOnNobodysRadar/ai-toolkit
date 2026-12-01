@@ -332,3 +332,47 @@ def test_ordinary_dataset_behavior_is_unchanged(tmp_path):
     batch = DataLoaderBatchDTO(file_items=[item])
     assert batch.rejected_tensor is None
     assert batch.rejected_latents is None
+
+
+def test_rawr_restores_geometry_on_rebuilt_lazy_pairs(tmp_path):
+    from training_extras.rawr_stochastic import _dataset_state, _restore_dataset
+    chosen, rejected = make_tree(tmp_path, ["a.png"], size=(160, 96))
+    ds = AiToolkitDataset(config_for(chosen, rejected, square_crop=True), 1, None)
+    saved = _dataset_state(ds)
+    saved["items"][0]["crop_x"] = 5
+    _restore_dataset(ds, saved)
+    assert not ds.file_list.pinned
+    item = ds.file_list.get_for_load(0)
+    assert item.crop_x == item.rejected_item.crop_x == 5
+
+
+def test_npz_warm_scan_and_subsecond_same_size_replacement(tmp_path, monkeypatch):
+    import toolkit.data_loader as loader
+    folder = tmp_path / "ordinary"
+    folder.mkdir()
+    path = folder / "sample.png"
+    from io import BytesIO
+    images = []
+    for size in [(96, 64), (64, 96)]:
+        with BytesIO() as stream:
+            Image.new("RGB", size).save(stream, format="PNG")
+            images.append(stream.getvalue())
+    length = max(map(len, images))
+    path.write_bytes(images[0].ljust(length, b"\0"))
+    stamp = 1_700_000_000_100_000_000
+    os.utime(path, ns=(stamp, stamp))
+    cfg = DatasetConfig(folder_path=str(folder), resolution=64)
+    def scan():
+        return AiToolkitDataset(cfg, batch_size=1, sd=None).file_list[0]
+    assert scan().width == 96
+    db = folder / ".aitk_size.npz"
+    first_write = db.stat().st_mtime_ns
+    with monkeypatch.context() as patch:
+        patch.setattr(loader, "read_media_size", lambda *a: pytest.fail("warm media decode"))
+        assert scan().width == 96
+        assert db.stat().st_mtime_ns == first_write
+    first_size = path.stat().st_size
+    path.write_bytes(images[1].ljust(length, b"\0"))
+    os.utime(path, ns=(stamp + 100_000_000, stamp + 100_000_000))
+    assert path.stat().st_size == first_size
+    assert scan().width == 64

@@ -215,6 +215,24 @@ class LokrModule(ToolkitModuleMixin, nn.Module):
         self._set_runtime_scale(float(alpha) / self.lora_dim)
         self.register_buffer('alpha', torch.tensor(alpha))  # treat as constant
 
+        self.reset_weights()
+
+        self.multiplier = multiplier
+        self.org_module = [org_module]
+        weight = make_kron(
+            self.lokr_w1 if self.use_w1 else self.lokr_w1_a@self.lokr_w1_b,
+            (self.lokr_w2 if self.use_w2
+             else make_weight_cp(self.lokr_t2, self.lokr_w2_a, self.lokr_w2_b) if self.cp
+             else self.lokr_w2_a@self.lokr_w2_b),
+            self.multiplier * self.scale
+        )
+        assert torch.sum(torch.isnan(weight)) == 0, "weight is nan"
+
+    def restart_params(self):
+        return list(self.parameters(recurse=False))
+
+    @torch.no_grad()
+    def reset_weights(self):
         if self.use_w2:
             torch.nn.init.constant_(self.lokr_w2, 0)
         else:
@@ -229,16 +247,7 @@ class LokrModule(ToolkitModuleMixin, nn.Module):
             torch.nn.init.kaiming_uniform_(self.lokr_w1_a, a=math.sqrt(5))
             torch.nn.init.kaiming_uniform_(self.lokr_w1_b, a=math.sqrt(5))
 
-        self.multiplier = multiplier
-        self.org_module = [org_module]
-        weight = make_kron(
-            self.lokr_w1 if self.use_w1 else self.lokr_w1_a@self.lokr_w1_b,
-            (self.lokr_w2 if self.use_w2
-             else make_weight_cp(self.lokr_t2, self.lokr_w2_a, self.lokr_w2_b) if self.cp
-             else self.lokr_w2_a@self.lokr_w2_b),
-            self.multiplier * self.scale
-        )
-        assert torch.sum(torch.isnan(weight)) == 0, "weight is nan"
+        return self.restart_params()
 
     # Same as locon.py
     def apply_to(self):

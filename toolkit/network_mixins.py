@@ -608,14 +608,31 @@ class ToolkitModuleMixin:
             org_sd[weight_key] = weight.to(weight_device, orig_dtype)
             self.org_module[0].load_state_dict(org_sd)
 
+    def restart_params(self: Module):
+        parts = [getattr(self, name, None) for name in ('lora_down', 'lora_up')]
+        params = [p for part in parts if part is not None for p in part.parameters()]
+        if isinstance(getattr(self, 'scalar', None), torch.nn.Parameter):
+            params.append(self.scalar)
+        return params
+
+    @torch.no_grad()
     def reset_weights(self: Module):
-        # reset the weights to zero
-        org_sd = self.state_dict()
-        for key in org_sd.keys():
-            # only reset lora up
-            if 'lora_up' in key:
-                org_sd[key] = torch.zeros_like(org_sd[key])
-        self.load_state_dict(org_sd)
+        params = self.restart_params()
+        if not params:
+            return []
+        if self.full_rank:
+            self.lora_down.weight.zero_()
+        else:
+            torch.nn.init.kaiming_uniform_(self.lora_down.weight, a=math.sqrt(5))
+            if getattr(self, 'use_scalar', False):
+                torch.nn.init.kaiming_uniform_(self.lora_up.weight, a=math.sqrt(5))
+                self.scalar.zero_()
+            else:
+                self.lora_up.weight.zero_()
+        for part in (self.lora_down, getattr(self, 'lora_up', None)):
+            if getattr(part, 'bias', None) is not None:
+                part.bias.zero_()
+        return params
 
     def setup_lorm(self: Module, state_dict: Optional[Dict[str, Any]] = None):
         # LoRM (Low Rank Middle) is a method reduce the number of parameters in a module while keeping the inputs and
@@ -1070,9 +1087,15 @@ class ToolkitNetworkMixin:
         self.is_checkpointing = False
         self._update_checkpointing()
     
+    def restart_params(self: Network):
+        return [p for module in self.get_all_modules() for p in module.restart_params()]
+
     def reset_weights(self: Network):
+        # returns the params that started over (see restart_params)
+        restarted = []
         for module in self.get_all_modules():
-            module.reset_weights()
+            restarted.extend(module.reset_weights() or [])
+        return restarted
 
     def merge_in(self, merge_weight=1.0):
         if self.network_type.lower() == 'dora':

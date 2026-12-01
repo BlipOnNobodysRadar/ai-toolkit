@@ -374,17 +374,10 @@ def test_legacy_unkeyed_latent_cache_is_reused_and_mismatched_key_misses(tmp_pat
 
 # ---------------------------------------------------------------- one manifest digest per enabled cache kind
 
-class _DummyFileItem:
-    def __init__(self, **kwargs):
-        self.path = kwargs["path"]
-        self.dataset_config = kwargs["dataset_config"]
-        self.kwargs = kwargs
-
-
 def _init_dataset_for_identity_calls(tmp_path, monkeypatch, latent=False, text=False):
     root = tmp_path / "data"
     root.mkdir(parents=True)
-    (root / "a.png").write_bytes(b"not decoded by this fixture")
+    Image.new("RGB", (16, 16)).save(root / "a.png")
     cfg = DatasetConfig(folder_path=str(root), cache_latents_to_disk=latent,
                         cache_text_embeddings=text, bucket_tolerance=8)
     calls = []
@@ -399,7 +392,6 @@ def _init_dataset_for_identity_calls(tmp_path, monkeypatch, latent=False, text=F
 
     monkeypatch.setattr(dl, "build_latent_encoder_identity", latent_builder)
     monkeypatch.setattr(dl, "build_text_encoder_identity", text_builder)
-    monkeypatch.setattr(dl, "FileItemDTO", _DummyFileItem)
     monkeypatch.setattr(dl.AiToolkitDataset, "setup_epoch", lambda self: None)
     sd = SimpleNamespace(
         is_audio_model=False, is_multimodal_llm=False, is_xl=False, is_vega=False, is_ssd=False,
@@ -420,16 +412,16 @@ def test_encoder_identities_built_once_and_only_for_enabled_cache_kinds(tmp_path
     assert calls == [] and dataset.cache_encoder_fingerprints == {}
     dataset, calls = _init_dataset_for_identity_calls(tmp_path / "latent", monkeypatch, latent=True, text=False)
     assert calls == ["latent"] and set(dataset.cache_encoder_fingerprints) == {"latent"}
-    item_kwargs = dataset.file_list[0].kwargs
-    assert item_kwargs["latent_cache_encoder_identity"] == dataset.cache_encoder_fingerprints["latent"]
-    assert isinstance(item_kwargs["latent_cache_encoder_identity"], str)
-    assert item_kwargs["text_encoder_cache_identity"] is None
+    item = dataset.file_list[0]
+    assert item.latent_cache_encoder_identity == dataset.cache_encoder_fingerprints["latent"]
+    assert isinstance(item.latent_cache_encoder_identity, str)
+    assert item.text_encoder_cache_identity is None
     dataset, calls = _init_dataset_for_identity_calls(tmp_path / "text", monkeypatch, latent=False, text=True)
     assert calls == ["text"] and set(dataset.cache_encoder_fingerprints) == {"text"}
-    item_kwargs = dataset.file_list[0].kwargs
-    assert item_kwargs["text_encoder_cache_identity"] == dataset.cache_encoder_fingerprints["text"]
-    assert isinstance(item_kwargs["text_encoder_cache_identity"], str)
-    assert item_kwargs["latent_cache_encoder_identity"] is None
+    item = dataset.file_list[0]
+    assert item.text_encoder_cache_identity == dataset.cache_encoder_fingerprints["text"]
+    assert isinstance(item.text_encoder_cache_identity, str)
+    assert item.latent_cache_encoder_identity is None
 
 
 # ---------------------------------------------------------------- DATA-02 same-bucket bounded retry

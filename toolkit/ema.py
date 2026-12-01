@@ -151,6 +151,16 @@ class ExponentialMovingAverage:
                     copy_stochastic(param, param_float)
                 
 
+    @torch.no_grad()
+    def restart_parameters(self, restarted):
+        # During save(), EMA weights are live. train() subsequently restores collected_params.
+        restart_ids = {id(p) for p in restarted}
+        for index, param in enumerate(self._get_parameters(None)):
+            if id(param) in restart_ids:
+                self.shadow_params[index].copy_(param)
+                if self.collected_params is not None:
+                    self.collected_params[index].copy_(param)
+
     def copy_to(
             self,
             parameters: Optional[Iterable[torch.nn.Parameter]] = None

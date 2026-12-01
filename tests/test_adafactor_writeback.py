@@ -33,3 +33,19 @@ def test_fp32_parameters_are_unchanged_by_the_fix():
     p, _ = one_step(torch.float32, stochastic_rounding=False)
     q, _ = one_step(torch.float32, stochastic_rounding=True)
     assert torch.equal(p, q) and not torch.equal(p.detach(), torch.tensor([[1., -2.], [.5, 3.]]))
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_chunked_step_writes_low_precision_and_advertises_backward_updates(fused):
+    from toolkit.optimizers.pending_grads import steps_in_backward
+    p = torch.nn.Parameter(torch.arange(1, 13, dtype=torch.bfloat16).reshape(4, 3))
+    original = p.detach().clone()
+    opt = Adafactor([p], fused=fused, stochastic_rounding=False, **SETTINGS)
+    opt.CHUNK_ABOVE, opt.CHUNK_NUMEL = 1, 3
+    assert steps_in_backward(opt) == fused
+    p.float().sum().backward()
+    # Unfused accumulation also clears .grad, but defers the parameter update.
+    assert (not torch.equal(p, original)) == fused
+    opt.step()
+    assert opt.state[p]["step"] == 1
+    assert (p != original).all()

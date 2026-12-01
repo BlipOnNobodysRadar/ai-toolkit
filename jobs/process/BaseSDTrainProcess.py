@@ -907,6 +907,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     # checked before loading: torch maps saved state onto parameters by position only
                     identity = optimizer_state_dict.pop(checkpoint_identity.KEY, None)
                     ema_state = optimizer_state_dict.pop(checkpoint_identity.EMA_KEY, None)
+                    restart_weights = optimizer_state_dict.pop('aitk_merge_restart', None)
                     BaseSDTrainProcess._check_optimizer_identity(self, identity, optimizer, optimizer_state_file_path)
                     try:
                         optimizer.load_state_dict(optimizer_state_dict)
@@ -921,6 +922,18 @@ class BaseSDTrainProcess(BaseTrainProcess):
                         print_acc(f"Failed to load optimizer state from {optimizer_state_file_path}")
                         print_acc(e)
                     else:
+                        if (self.network is not None and getattr(getattr(self, "train_config", None), "merge_network_on_save", False)
+                                and getattr(self, "_resume_record", None) is not None):
+                            restarted = self.network.restart_params()
+                            if restart_weights is not None:
+                                if (len(restarted) != len(restart_weights) or
+                                        any(p.shape != v.shape for p, v in zip(restarted, restart_weights))):
+                                    raise ValueError("Continuous-merge restart parameters differ from this save")
+                                with torch.no_grad():
+                                    for param, value in zip(restarted, restart_weights):
+                                        param.copy_(value)
+                            for param in restarted:
+                                optimizer.state.pop(param, None)
                         self._resume_ema_state = ema_state
                     del optimizer_state_dict
                     flush()
@@ -1056,6 +1069,15 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 f"accumulate gradients over several backward passes (gradient_accumulation_steps={gas}, "
                 f"gradient_accumulation={self.train_config.gradient_accumulation}). Use 1 for both, or an unfused "
                 f"optimizer (e.g. automagic3 with optimizer_params fused: false).")
+
+    def drop_optimizer_state(self, params):
+        # params that start over: the optimizer rebuilds their state on the next step
+        if self.optimizer is None:
+            return
+        for param in params:
+            self.optimizer.state.pop(param, None)
+        if self.ema is not None:
+            self.ema.restart_parameters(params)
 
     def save(self, step=None):
         if not self.accelerator.is_main_process:
@@ -1267,7 +1289,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
                 self.network.merge_in(merge_weight=self.train_config.merge_network_on_save_strength)
                 # reset weights to zero
-                self.network.reset_weights()
+                restarted = self.network.reset_weights()
+                self.drop_optimizer_state(restarted)
                 self.network.is_merged_in = False
                 
                 print_acc("Done merging network weights. Saving model...")
@@ -1333,6 +1356,9 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 ema_state = checkpoint_identity.ema_record(getattr(self, 'ema', None))
                 if ema_state is not None:
                     state_dict[checkpoint_identity.EMA_KEY] = ema_state
+                elif getattr(self, 'network', None) is not None and getattr(self.train_config, 'merge_network_on_save', False):
+                    # The model file holds the merged base, not the newly drawn down factors.
+                    state_dict['aitk_merge_restart'] = [p.detach().cpu() for p in self.network.restart_params()]
                 if rawr_pair_save is not None:
                     rawr_extras = None
                     if getattr(self, 'training_extras', None) is not None:

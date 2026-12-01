@@ -285,11 +285,15 @@ class FullModule(ToolkitModuleMixin, torch.nn.Module):
         if self.diff_b is not None and getattr(om, 'bias', None) is not None:
             om.bias.data = (om.bias.data.float() + merge_weight * self.diff_b.float().to(om.bias.device)).to(om.bias.dtype)
 
+    def restart_params(self):
+        return [self.diff] if self.diff_b is None else [self.diff, self.diff_b]
+
     def reset_weights(self: 'FullModule'):
         with torch.no_grad():
             self.diff.zero_()
             if self.diff_b is not None:
                 self.diff_b.zero_()
+        return self.restart_params()
 
 
 class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
