@@ -387,6 +387,9 @@ class OstrisModelMixin:
             exclude = list(exclude_quant_modules or []) + list(
                 self.get_quantization_exclude_modules() or []
             )
+            if qtype == "dynamic_fp8":
+                # The dedicated base-load stage precedes adapter attachment.
+                self.requires_grad_(False)
             q_device = quantize_device if quantize_device is not None else device
             # final home is the quantize gpu (no offloading, no cpu
             # parking): quantized weights stay put — one bus crossing
@@ -957,6 +960,15 @@ class OstrisModelMixin:
         exclude = list(exclude or []) + list(
             self.get_quantization_exclude_modules() or []
         )
+
+        if qtype == "dynamic_fp8":
+            from toolkit.util.quantize import quantize_module
+
+            self.requires_grad_(False)
+            quantize_module(self, qtype, device=device, exclude=exclude)
+            self.aitk_is_quantized = True
+            self.aitk_qtype = qtype
+            return self
 
         blocks: List[torch.nn.Module] = []
         for name in self.get_transformer_block_names() or []:

@@ -87,6 +87,20 @@ class OstrisLinear(torch.nn.Linear):
 
     is_ostris_quantized = True
 
+    def _apply(self, fn, recurse=True):
+        names = getattr(self.ostris_quantizer, "fixed_dtype_buffers", ())
+        if not names:
+            return super()._apply(fn, recurse)
+        protected = {id(self._buffers[name]) for name in names}
+
+        def apply(t):
+            if id(t) in protected:
+                # Byte views also preserve scalar FP32 scales on .half()/.to().
+                return fn(t.reshape(-1).view(torch.uint8)).view(t.dtype).reshape(t.shape)
+            return fn(t)
+
+        return super()._apply(apply, recurse)
+
     @torch.no_grad()
     def dequantize_weight(self) -> torch.Tensor:
         """Reconstruct the weight in the original basis and dtype."""
@@ -125,6 +139,22 @@ class OstrisLinear(torch.nn.Linear):
     @torch.no_grad()
     def requantize_(self, fp_weight: torch.Tensor) -> None:
         self.ostris_quantizer.requantize_(self, fp_weight)
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        if self.ostris_quantizer.qtype == "dynamic_fp8":
+            key = prefix + "weight"
+            state_dict = state_dict.copy()
+            weight = state_dict.pop(key, None)
+            if weight is None:
+                if strict:
+                    missing_keys.append(key)
+            elif weight.shape != (self.out_features, self.in_features):
+                error_msgs.append(f"size mismatch for {key}: got {tuple(weight.shape)}")
+            else:
+                self.requantize_(weight.to(self.weight_fp8.device))
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict,
+                                      missing_keys, unexpected_keys, error_msgs)
 
     def _save_to_state_dict(self, destination, prefix, keep_vars):
         # emit a lazy stand-in instead of the materialized weight: a full-model
@@ -166,6 +196,13 @@ class OstrisLazyWeight(torch.Tensor):
     def dequantize(self) -> torch.Tensor:
         return self._ostris_module.dequantize_weight()
 
+    def __reduce_ex__(self, protocol):
+        # Ordinary torch.save(state_dict) must serialize a tensor, not a live
+        # module reference (which can include LoRA weakrefs and paging hooks).
+        if self._ostris_module.ostris_quantizer.qtype == "dynamic_fp8":
+            return self.dequantize().cpu().__reduce_ex__(protocol)
+        return super().__reduce_ex__(protocol)
+
     def __repr__(self):
         return (
             f"OstrisLazyWeight(shape={tuple(self.shape)}, dtype={self.dtype}, "
@@ -187,13 +224,16 @@ def get_ostris_quantizer(qtype: str) -> Optional[OstrisQuantizer]:
     does not belong to a custom backend. Add new backends here."""
     from toolkit.util.convrot_quant import CONVROT_QTYPES, get_convrot_quantizer
     from toolkit.util.float8_quant import FLOAT8_QTYPES, Float8Quantizer
+    from toolkit.util.dynamic_fp8_quant import DynamicFP8Quantizer
     from toolkit.util.nvfp4_quant import NVFP4_QTYPES, Nvfp4Quantizer
     from toolkit.util.orbit_quant import ORBIT_QTYPES, OrbitQuantizer
     from toolkit.util.orbit_vq_quant import ORBIT_VQ_QTYPES, OrbitVQQuantizer
     from toolkit.util.uintx_quant import UINTX_QTYPES, UIntXQuantizer
 
     quantizer = None
-    if qtype in ORBIT_QTYPES:
+    if qtype == "dynamic_fp8":
+        quantizer = DynamicFP8Quantizer()
+    elif qtype in ORBIT_QTYPES:
         quantizer = OrbitQuantizer(ORBIT_QTYPES[qtype])
     elif qtype in ORBIT_VQ_QTYPES:
         quantizer = OrbitVQQuantizer(**ORBIT_VQ_QTYPES[qtype])

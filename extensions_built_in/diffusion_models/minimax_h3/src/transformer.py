@@ -28,6 +28,7 @@ and both heads predict the data-ward velocity ``clean - noise``.
 
 import math
 from dataclasses import dataclass
+from functools import cache
 from typing import Optional, Tuple
 
 from toolkit.memory_management.activation_offload import ActivationOffloader
@@ -211,17 +212,41 @@ class MiniMaxH3Attention(nn.Module):
         return self.out_proj(out)
 
 
+@cache
+def _compiled_pointwise(fn):
+    return torch.compile(fn, dynamic=True)
+
+
+def _pointwise(enabled, fn, x, *args):
+    if enabled and x.is_cuda and torch.is_grad_enabled() and not torch.compiler.is_compiling():
+        return _compiled_pointwise(fn)(x, *args)
+    return fn(x, *args)
+
+
+def _swiglu(projected):
+    gate, up = projected.chunk(2, dim=-1)
+    return F.silu(gate) * up
+
+
+def _norm_modulate(x, norm, scale, shift, indices):
+    return norm(x) * (1.0 + scale[indices].to(x.dtype)) + shift[indices].to(x.dtype)
+
+
+def _gate_residual(x, update, gate, indices):
+    return x + gate[indices].to(x.dtype) * update
+
+
 class MiniMaxH3Mlp(nn.Module):
     """SwiGLU: fc1 packs [gate | up]; silu(gate) * up -> fc2. No biases."""
 
     def __init__(self, hidden: int, ffn: int):
         super().__init__()
+        self.fused_pointwise = False
         self.fc1 = nn.Linear(hidden, ffn * 2, bias=False)
         self.fc2 = nn.Linear(ffn, hidden, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate, up = self.fc1(x).chunk(2, dim=-1)
-        return self.fc2(F.silu(gate) * up)
+        return self.fc2(_pointwise(self.fused_pointwise, _swiglu, self.fc1(x)))
 
 
 class MiniMaxH3AdalnProj(nn.Module):
@@ -261,7 +286,8 @@ class MiniMaxH3AdalnProj(nn.Module):
         bias = self.linear.bias
         if bias is not None:
             bias = bias.to(device=temb.device, dtype=torch.float32)
-        x = F.linear(temb.float(), weight, bias)
+        with torch.autocast(device_type=temb.device.type, enabled=False):
+            x = F.linear(temb.float(), weight, bias)
         x = x.view(x.shape[0] * self.modalities, self.expand * self.hidden)
         return x.chunk(self.expand, dim=-1)
 
@@ -308,6 +334,7 @@ class MiniMaxH3Block(nn.Module):
 
     def __init__(self, p: MiniMaxH3TransformerParams):
         super().__init__()
+        self.fused_pointwise = False
         self.norm1 = nn.RMSNorm(p.hidden_size, eps=p.norm_eps)
         self.norm2 = nn.RMSNorm(p.hidden_size, eps=p.norm_eps)
         self.attn = MiniMaxH3Attention(
@@ -339,20 +366,12 @@ class MiniMaxH3Block(nn.Module):
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
             self.adaln_proj(temb)
         )
-        dt = x.dtype  # pruned checkpoints store the adaln projections fp16
-
-        h = self.norm1(x) * (1.0 + scale_msa[adaln_indices].to(dt)) + shift_msa[
-            adaln_indices
-        ].to(dt)
-        x = x + gate_msa[adaln_indices].to(dt) * self.attn(
-            h, rotary_emb, attn_mask, vsa
-        )
-
-        h = self.norm2(x) * (1.0 + scale_mlp[adaln_indices].to(dt)) + shift_mlp[
-            adaln_indices
-        ].to(dt)
-        x = x + gate_mlp[adaln_indices].to(dt) * self.mlp(h)
-        return x
+        fused = self.fused_pointwise
+        h = _pointwise(fused, _norm_modulate, x, self.norm1, scale_msa, shift_msa, adaln_indices)
+        attn = self.attn(h, rotary_emb, attn_mask, vsa)
+        x = _pointwise(fused, _gate_residual, x, attn, gate_msa, adaln_indices)
+        h = _pointwise(fused, _norm_modulate, x, self.norm2, scale_mlp, shift_mlp, adaln_indices)
+        return _pointwise(fused, _gate_residual, x, self.mlp(h), gate_mlp, adaln_indices)
 
 
 class MiniMaxH3FinalLayer(nn.Module):
@@ -540,6 +559,11 @@ class MiniMaxH3Transformer(nn.Module, OstrisModelMixin):
     def disable_gradient_checkpointing(self):
         self.enable_gradient_checkpointing(False)
 
+    def set_fused_pointwise(self, enabled):
+        for module in self.modules():
+            if isinstance(module, (MiniMaxH3Block, MiniMaxH3Mlp)):
+                module.fused_pointwise = bool(enabled)
+
     @property
     def device(self):
         return self.condition_proj.weight.device
@@ -580,6 +604,7 @@ class MiniMaxH3Transformer(nn.Module, OstrisModelMixin):
         # PDD checkpoints only: per-sample (video, audio) head weights, each
         # (B, pdd_steps), from packing.build_pdd_weights
         pdd_weights: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        has_padding: Optional[bool] = None,
     ):
         """Returns (video_out (B, Nv, 96), audio_out (B, Na, 32)) — the
         data-ward velocity ``clean - noise`` for every row, in input order.
@@ -603,9 +628,12 @@ class MiniMaxH3Transformer(nn.Module, OstrisModelMixin):
         # (their outputs are discarded), which keeps SDPA rows finite
         attn_mask = None
         text_attn_mask = None
-        is_pad = token_tags < 0
-        if bool(is_pad.any()):
-            live = ~is_pad
+        if has_padding is None:
+            # Direct callers without packing metadata still get the unmasked
+            # attention / VSA fast path when their actual tags permit it.
+            has_padding = bool((token_tags < 0).any())
+        if has_padding:
+            live = token_tags >= 0
             attn_mask = live[:, None, None, :]
             text_attn_mask = live[:, text_indices][:, None, None, :]
 
@@ -643,6 +671,7 @@ class MiniMaxH3Transformer(nn.Module, OstrisModelMixin):
                     token_tags=token_tags,
                     sparsity=self.vsa_sparsity,
                     device=x.device,
+                    has_padding=has_padding,
                 )
             )
 

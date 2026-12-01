@@ -1276,7 +1276,16 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
     def __str__(self) -> str:
         return 'SimplifiedAdEMAMixExM'
 
+    def _join_state_writes(self):
+        for event in getattr(self, "_step_events", {}).values():
+            event.synchronize()
+
+    def state_dict(self):
+        self._join_state_writes()
+        return super().state_dict()
+
     def load_state_dict(self, state_dict):
+        self._join_state_writes()
         # Optimizer.load_state_dict casts floating state to each parameter's
         # dtype/device. Restore directly from the source tensors: casting back
         # after a BF16 parameter cast cannot recover lost FP32 precision.
@@ -1324,8 +1333,11 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
                 loss = closure()
 
         cuda_available = torch.cuda.is_available()
+        streams = {}
+        if not hasattr(self, "_step_events"):
+            self._step_events = {}
         for group in self.param_groups:
-            compute_cuda_devices = set()
+            pending_host_writes = set()
             # Per-step lr/wd tensors for the compiled weight decay, one pair per
             # compute device. Rebuilt every step so scheduler lr changes apply.
             wd_scalars = {}
@@ -1402,8 +1414,11 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
                     compute_device = torch.device("cuda", torch.cuda.current_device())
                 else:
                     compute_device = device
-                if compute_device.type == "cuda":
-                    compute_cuda_devices.add(compute_device)
+                if compute_device.type == "cuda" and compute_device not in streams:
+                    stream = streams[compute_device] = torch.cuda.current_stream(compute_device)
+                    previous = self._step_events.get(compute_device)
+                    if previous is not None:
+                        stream.wait_event(previous)
 
                 # 1. Queue Host-to-Device copy
                 # Move first, then cast on the compute device: a combined
@@ -1539,8 +1554,7 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
                     if p.dtype == torch.bfloat16:
                         copy_stochastic_(p.data, p_fp32)
                     else:
-                        # Async D2H into pinned memory; the group-end torch.cuda.synchronize
-                        # below is what makes this safe. Do not read p on the host before it.
+                        # The group joins the copy stream before the host reads p.
                         p.data.copy_(p_fp32, non_blocking=p.data.is_pinned())
                 else:
                     # Original GPU path
@@ -1555,16 +1569,22 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
                     state["exp_avg"].copy_(exp_avg, non_blocking=True)
                     state["exp_avg_sq"].copy_(exp_avg_sq, non_blocking=True)
 
-                # ========= Check if we need to synchronize =========
-                # We synchronize after processing a chunk of parameters.
-                # The (i + 1) ensures we sync after the 1st, 2nd, ... chunk.
-                if compute_device.type == "cuda" and (i + 1) % self.sync_chunk_size == 0:
-                    torch.cuda.synchronize(compute_device)
+                if compute_device.type == "cuda" and (
+                    device.type == "cpu" or state["exp_avg"].device.type == "cpu"
+                    or state["exp_avg_sq"].device.type == "cpu"
+                ):
+                    pending_host_writes.add(compute_device)
+                    if (i + 1) % self.sync_chunk_size == 0:
+                        streams[compute_device].synchronize()
+                        pending_host_writes.discard(compute_device)
 
-            # Final synchronization to handle the last partial chunk
-            # This ensures all operations for the group are complete before exiting.
-            for compute_device in compute_cuda_devices:
-                torch.cuda.synchronize(compute_device)
+            for compute_device in pending_host_writes:
+                streams[compute_device].synchronize()
+
+        # CUDA-resident updates stay asynchronous. Checkpoint readers and a
+        # later step on a different stream can join just the optimizer work.
+        for device, stream in streams.items():
+            self._step_events[device] = stream.record_event(self._step_events.get(device))
 
         return loss
 

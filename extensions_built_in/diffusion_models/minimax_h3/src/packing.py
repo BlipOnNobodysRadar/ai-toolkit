@@ -16,6 +16,7 @@ that shared clock is the released checkpoint's audio/video alignment.
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -470,6 +471,47 @@ def build_packed_sequence(
         num_condition_video_rows=num_cond_video,
         num_condition_audio_rows=num_cond_audio,
     )
+
+
+@dataclass(frozen=True)
+class BatchGeometry:
+    position_ids: torch.Tensor
+    media_tags: torch.Tensor
+    video_indices: torch.Tensor
+    audio_indices: torch.Tensor
+    text_indices: torch.Tensor
+    num_condition_video_rows: int
+    num_condition_audio_rows: int
+    has_padding: bool
+
+    def token_tags(self, text_tags):
+        # Equal-length prompts can have different vision tags. Only the media
+        # suffix is static. Never read a CUDA tag to form the cache key.
+        device = self.media_tags.device
+        text = torch.nn.utils.rnn.pad_sequence(
+            [tags.to(device=device, dtype=torch.long) for tags in text_tags],
+            batch_first=True, padding_value=PAD_TAG,
+        )
+        return torch.cat((text, self.media_tags), dim=1)
+
+
+def make_geometry_cache(entries=1):
+    """Per-holder device cache. By default retain just the most recent batch."""
+    @lru_cache(maxsize=entries)
+    @torch.inference_mode(False)  # a validation miss may warm the next training step
+    def geometry(text_lengths, video_grid, audio_len, anchors, refs, device):
+        layouts = [
+            build_packed_sequence(torch.full((length,), TEXT_TAG), *video_grid, audio_len,
+                                  keyframe_anchors=anchors, ref_blocks=refs)
+            for length in text_lengths
+        ]
+        positions, tags, video, audio, text, pads = pad_layouts_to_batch(layouts)
+        return BatchGeometry(
+            positions.to(device), tags[:, text.numel():].contiguous().to(device),
+            video.to(device), audio.to(device), text.to(device),
+            layouts[0].num_condition_video_rows, layouts[0].num_condition_audio_rows, any(pads),
+        )
+    return geometry
 
 
 def build_row_timesteps(

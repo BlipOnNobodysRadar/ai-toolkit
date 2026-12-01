@@ -99,7 +99,7 @@ def trim_caption_tokens(embeds: torch.Tensor, tags: torch.Tensor, max_length):
     without re-encoding. Returns (embeds, tags) — same objects when nothing to
     trim.
     """
-    if max_length is None or max_length <= 0:
+    if max_length is None or max_length <= 0 or tags.shape[0] <= max_length:
         return embeds, tags
     is_vision = tags.to("cpu") == VIDEO_TAG
     if bool(is_vision.any()):

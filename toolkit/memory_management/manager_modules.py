@@ -919,9 +919,11 @@ class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
                     module._buffers[n] = t
                 if gpu_bias is not None:
                     bias.data = gpu_bias
+                self.staged_cpu_buffers = cpu_bufs
                 try:
                     out = self._original_forward(x)
                 finally:
+                    del self.staged_cpu_buffers
                     for n, t in cpu_bufs.items():
                         module._buffers[n] = t
                     if bias_cpu is not None:

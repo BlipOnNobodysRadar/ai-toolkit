@@ -72,9 +72,7 @@ from .src.audio_vae import MiniMaxH3AudioVAE
 from .src.packing import (
     KEYFRAME_ENCODE_SEED,
     KEYFRAME_NOISE_AUG_T,
-    build_packed_sequence,
     pack_audio_latents,
-    pad_layouts_to_batch,
     unpack_audio_tokens,
     patchify_video_latents,
     remap_sigma,
@@ -219,6 +217,9 @@ class MinimaxH3Model(BaseModel):
 
         self.processor = None  # Qwen3VLProcessor
         self._warned_frame_trim = False
+        self._packing_geometry = packing.make_geometry_cache(
+            self.model_config.model_kwargs.get("packing_cache_entries", 1)
+        )
         # video-ref presentation context: dataset config while caching training
         # embeds; the sample's frame cap while encoding sample prompts
         self._ref_video_dataset_config = None
@@ -467,7 +468,9 @@ class MinimaxH3Model(BaseModel):
         # the mixin single-file path: config sniffed from the checkpoint
         # (adaln_t_table), pre-quantized ConvRot linears attached, everything
         # else at its stored precision (the bf16/fp16/fp32 mix is deliberate)
-        return MiniMaxH3Transformer.load_model(dit_path, dtype=self.torch_dtype)
+        transformer = MiniMaxH3Transformer.load_model(dit_path, dtype=self.torch_dtype)
+        transformer.set_fused_pointwise(self.model_config.model_kwargs.get("fused_pointwise", False))
+        return transformer
 
     def _load_text_encoder(self):
         from accelerate import init_empty_weights
@@ -957,29 +960,14 @@ class MinimaxH3Model(BaseModel):
             text_tag_list = [t for _, t in trimmed]
 
             # --- packed layout (per item: text lengths differ) --------------
-            layouts = []
-            for i in range(batch_size):
-                layouts.append(
-                    build_packed_sequence(
-                        text_token_tags=text_tag_list[i].to("cpu"),
-                        num_latent_frames=t_lat,
-                        latent_height=h_lat,
-                        latent_width=w_lat,
-                        num_audio_latents=a_lat,
-                        keyframe_anchors=keyframe_anchors,
-                        ref_blocks=ref_blocks,
-                    )
-                )
-            (
-                position_ids,
-                token_tags,
-                video_indices,
-                audio_indices,
-                text_indices,
-                _,
-            ) = pad_layouts_to_batch(layouts)
-            num_cond = layouts[0].num_condition_video_rows
-            num_cond_audio = layouts[0].num_condition_audio_rows
+            geometry = self._packing_geometry(
+                tuple(t.shape[0] for t in text_tag_list), (t_lat, h_lat, w_lat), a_lat,
+                tuple(keyframe_anchors), tuple(tuple(r) for r in ref_blocks), t_v.device,
+            )
+            token_tags = geometry.token_tags(text_tag_list)
+            video_indices, audio_indices = geometry.video_indices, geometry.audio_indices
+            num_cond = geometry.num_condition_video_rows
+            num_cond_audio = geometry.num_condition_audio_rows
 
             # per-row timesteps: text/video rows at t_v, audio rows at t_a,
             # condition rows pinned at max(t_v, 0.999); ref soundtracks clean
@@ -995,7 +983,7 @@ class MinimaxH3Model(BaseModel):
                 )
 
             # pad text embeds to the batch max length
-            max_text = int(text_indices.shape[0])
+            max_text = geometry.text_indices.numel()
             text_batch = torch.zeros(
                 batch_size,
                 max_text,
@@ -1016,12 +1004,13 @@ class MinimaxH3Model(BaseModel):
             hidden_states=video_rows,
             audio_hidden_states=audio_rows.to(dtype),
             encoder_hidden_states=text_batch,
-            row_timesteps=row_t.to(device),
-            token_tags=token_tags.to(device),
-            position_ids=position_ids.to(device),
-            video_indices=video_indices.to(device),
-            audio_indices=audio_indices.to(device),
-            text_indices=text_indices.to(device),
+            row_timesteps=row_t,
+            token_tags=token_tags,
+            position_ids=geometry.position_ids,
+            video_indices=video_indices,
+            audio_indices=audio_indices,
+            text_indices=geometry.text_indices,
+            has_padding=geometry.has_padding,
             # target-video token grid (patch 1x2x2); consumed only by VSA models
             vsa_video_grid=(t_lat, h_lat // 2, w_lat // 2),
             pdd_weights=self._pdd_weights(sigma_v),

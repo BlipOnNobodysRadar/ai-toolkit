@@ -186,6 +186,9 @@ def quantize(
             bf16 layer at a time — never the whole unquantized remainder at once —
             for models whose final home is that device.
     """
+    if weights == "dynamic_fp8":
+        weights = get_qtype(weights)
+    dynamic_fp8 = isinstance(weights, ostristype) and weights.name == "dynamic_fp8"
     if include is not None:
         include = [include] if isinstance(include, str) else include
     if exclude is not None:
@@ -196,6 +199,8 @@ def quantize(
         ):
             continue
         if exclude is not None and any(fnmatch(name, pattern) for pattern in exclude):
+            continue
+        if dynamic_fp8 and (not isinstance(m, torch.nn.Linear) or not weights.quantizer.can_quantize(m)):
             continue
         try:
             # check if m is QLinear or QConv2d
@@ -246,7 +251,14 @@ def quantize(
             try:
                 if isinstance(weights, ostristype):
                     if isinstance(m, torch.nn.Linear):
-                        convert_linear_to_ostris(m, weights.quantizer)
+                        converted = convert_linear_to_ostris(m, weights.quantizer)
+                        if converted and dynamic_fp8:
+                            # A pre-attached toolkit adapter captured the original
+                            # bound nn.Linear.forward before the in-place class swap.
+                            adapter = getattr(m.forward, "__self__", None)
+                            original = getattr(adapter, "org_forward", None)
+                            if getattr(original, "__func__", None) is torch.nn.Linear.forward:
+                                adapter.org_forward = OstrisLinear.forward.__get__(m)
                 elif isinstance(weights, aotype):
                     torchao_quantize_(m, weights.config)
                 else:
@@ -271,6 +283,8 @@ def quantize(
                     # quanto replaces the module in its parent, so re-fetch by name
                     model.get_submodule(name).to(orig_device)
         except Exception as e:
+            if dynamic_fp8:
+                raise  # do not silently benchmark a partly converted model
             print(f"Failed to quantize {name}: {e}")
             # raise e
 
@@ -369,6 +383,18 @@ def quantize_module(
     exclude = list(exclude or [])
     quantize_kwargs = quantize_kwargs or {}
     keep_on_device = keep_on_device and device is not None
+
+    if qtype == "dynamic_fp8":
+        # Stream leaves by fully-qualified name. A block-relative pass would
+        # miss exclusions like blocks.0.attn.* and cast protected FP32 islands.
+        options = dict(quantize_kwargs)
+        extra_exclude = options.pop("exclude", []) or []
+        exclude.extend([extra_exclude] if isinstance(extra_exclude, str) else extra_exclude)
+        quantize(module, weights=quantization_type, exclude=exclude, quantize_device=device,
+                 keep_on_quantize_device=keep_on_device, **options)
+        if keep_on_device:
+            module.to(device)
+        return module
 
     all_blocks: List[torch.nn.Module] = []
     for name in block_names or []:
@@ -470,6 +496,9 @@ def quantize_model(
     exclude_modules = base_model.get_quantization_exclude_modules() or []
 
     mc = base_model.model_config
+    if mc.qtype == "dynamic_fp8":
+        # At load time base Parameters still have nn.Linear's trainable default.
+        model_to_quantize.requires_grad_(False)
     device = base_model.device_torch
     keep_on_device = (
         not mc.low_vram
@@ -642,9 +671,15 @@ def attach_ara_and_quantize(
     keep_on_device = keep_on_device and device is not None
     lora_exclude_modules = []
     quantization_type = get_qtype(base_model.model_config.qtype)
+    dynamic_paths = (
+        {module: name for name, module in model_to_quantize.named_modules()}
+        if base_model.model_config.qtype == "dynamic_fp8" else {}
+    )
     for lora_module in tqdm(network.unet_loras, desc="Attaching quantization"):
         # the lora has already hijacked the original module
         orig_module = lora_module.org_module[0]
+        if dynamic_paths and any(fnmatch(dynamic_paths[orig_module], pattern) for pattern in exclude_modules):
+            continue
         orig_device = None
         if device is not None:
             param = next(orig_module.parameters(), None)
@@ -657,7 +692,7 @@ def attach_ara_and_quantize(
             param.requires_grad = False
         quantize(orig_module, weights=quantization_type)
         freeze(orig_module)
-        module_name = lora_module.lora_name.replace('$$', '.').replace('transformer.', '')
+        module_name = dynamic_paths.get(orig_module) or lora_module.lora_name.replace('$$', '.').replace('transformer.', '')
         lora_exclude_modules.append(module_name)
         if not keep_on_device and orig_device is not None:
             orig_module.to(orig_device)

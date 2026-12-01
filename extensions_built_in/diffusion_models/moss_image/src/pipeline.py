@@ -49,20 +49,22 @@ def moss_sigmas(
     return torch.cat([sigmas, sigmas.new_zeros(1)])
 
 
-def stack_text_embeds(
+def pad_text_embeds(
     embeds: List[torch.Tensor], device: torch.device, dtype: torch.dtype
 ):
-    """Per-item (L_i, D) prompt states -> right-padded (B, S, D) + (B, S) mask."""
-    length = max(e.shape[0] for e in embeds)
+    """Right-pad prompt states, retaining the lengths already known on the host."""
+    lengths = tuple(e.shape[0] for e in embeds)
+    length = max(lengths)
     stacked = torch.stack(
         [F.pad(e.to(device, dtype), (0, 0, 0, length - e.shape[0])) for e in embeds]
     )
-    mask = torch.stack(
-        [
-            torch.arange(length, device=device) < e.shape[0]
-            for e in embeds
-        ]
-    )
+    return stacked, lengths
+
+
+def stack_text_embeds(embeds, device, dtype):
+    """Compatibility API returning the explicit boolean mask."""
+    stacked, lengths = pad_text_embeds(embeds, device, dtype)
+    mask = torch.arange(stacked.shape[1], device=device) < torch.tensor(lengths, device=device)[:, None]
     return stacked, mask
 
 
@@ -108,9 +110,9 @@ class MossImagePipeline:
         transformer = model.transformer
 
         do_cfg = unconditional_embeds is not None and guidance_scale != 1.0
-        cond, cond_mask = stack_text_embeds(conditional_embeds.text_embeds, device, dtype)
+        cond, cond_lengths = pad_text_embeds(conditional_embeds.text_embeds, device, dtype)
         if do_cfg:
-            uncond, uncond_mask = stack_text_embeds(
+            uncond, uncond_lengths = pad_text_embeds(
                 unconditional_embeds.text_embeds, device, dtype
             )
 
@@ -144,7 +146,7 @@ class MossImagePipeline:
             and len(unconditional_embeds.text_embeds) == 1
         )
         if batched:
-            both, both_mask = stack_text_embeds(
+            both, both_lengths = pad_text_embeds(
                 list(conditional_embeds.text_embeds) + list(unconditional_embeds.text_embeds),
                 device,
                 dtype,
@@ -164,21 +166,21 @@ class MossImagePipeline:
                     latents.expand(2, -1, -1, -1),
                     timestep,
                     both,
-                    both_mask,
+                    text_lengths=both_lengths,
                     skip_layers=uncond_skip_layers,
                     skip_layers_items=[1],
                 ).float()
                 pred = out[1:] + guidance_scale * (out[:1] - out[1:])
             else:
                 pred = transformer(
-                    latents, timestep, cond, cond_mask, ref_kv_cache=cond_cache, **ref_kwargs
+                    latents, timestep, cond, text_lengths=cond_lengths, ref_kv_cache=cond_cache, **ref_kwargs
                 ).float()
             if do_cfg and not batched:
                 pred_uncond = transformer(
                     latents,
                     timestep,
                     uncond,
-                    uncond_mask,
+                    text_lengths=uncond_lengths,
                     skip_layers=uncond_skip_layers,
                     ref_kv_cache=uncond_cache,
                     **ref_kwargs,

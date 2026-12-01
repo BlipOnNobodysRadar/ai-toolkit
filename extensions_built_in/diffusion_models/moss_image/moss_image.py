@@ -59,7 +59,7 @@ from .src.pipeline import (
     DEFAULT_SHIFT,
     DEFAULT_UNCOND_SKIP_LAYERS,
     MossImagePipeline,
-    stack_text_embeds,
+    pad_text_embeds,
 )
 from .src.transformer import CUDNN_FIRST, MossImageTransformer
 
@@ -540,7 +540,7 @@ class MossImageModel(BaseModel):
         if len(embeds_list) == 1 and batch_size > 1:
             embeds_list = embeds_list * batch_size
         with torch.no_grad():
-            embeds, mask = stack_text_embeds(embeds_list, device, dtype)
+            embeds, lengths = pad_text_embeds(embeds_list, device, dtype)
             t = timestep.to(device, dtype=torch.float32).reshape(-1)
             if t.shape[0] != batch_size:
                 t = t.expand(batch_size)
@@ -555,7 +555,7 @@ class MossImageModel(BaseModel):
             latent_model_input.to(device, dtype),
             t,
             embeds,
-            mask,
+            text_lengths=lengths,
             ref_latents=ref_latents,
             isolate_refs=self.kv_cache,
         )

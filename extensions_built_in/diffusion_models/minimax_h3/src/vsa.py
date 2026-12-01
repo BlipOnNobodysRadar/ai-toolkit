@@ -168,6 +168,7 @@ def build_vsa_context(
     token_tags: torch.Tensor,  # (B, S) long, -1 marks pad rows
     sparsity: float,
     device: torch.device,
+    has_padding: Optional[bool] = None,
 ) -> H3VSAContext:
     """Context for one forward. The video tokens are the sequence tail; the
     prefix splits as (text, everything between text and video) — for the t2v
@@ -181,10 +182,9 @@ def build_vsa_context(
         )
     prefix_segments = tuple(s for s in (num_text_rows, prefix_rest) if s > 0)
     geometry = _geometry_cached(prefix_segments, tuple(video_grid), str(device))
-    token_valid = None
-    is_pad = token_tags < 0
-    if bool(is_pad.any()):
-        token_valid = ~is_pad
+    if has_padding is None:
+        has_padding = bool((token_tags < 0).any())
+    token_valid = token_tags >= 0 if has_padding else None
     return H3VSAContext(geometry=geometry, sparsity=sparsity, token_valid=token_valid)
 
 

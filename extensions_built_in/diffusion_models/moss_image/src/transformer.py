@@ -464,7 +464,7 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
         image and text) with the image's frame coordinate and its own centered
         grid."""
         tokens, coords = [], []
-        for refs, length in zip(ref_latents, lengths.tolist()):
+        for refs, length in zip(ref_latents, lengths):
             sample_tokens, sample_coords = [], []
             for i, latent in enumerate(refs):
                 _, h, w = latent.shape
@@ -477,12 +477,13 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
                 tokens.append(torch.zeros(0, self.params.latent_channels, device=device, dtype=dtype))
                 coords.append(torch.zeros(0, 4, device=device))
         num_ref = max(t.shape[0] for t in tokens)
+        refs_padded = any(t.shape[0] != num_ref for t in tokens)
         valid = torch.stack(
             [torch.arange(num_ref, device=device) < t.shape[0] for t in tokens]
         )
         tokens = torch.stack([F.pad(t, (0, 0, 0, num_ref - t.shape[0])) for t in tokens])
         coords = torch.stack([F.pad(c, (0, 0, 0, num_ref - c.shape[0])) for c in coords])
-        return tokens, self._rope_from_coords(coords), valid
+        return tokens, self._rope_from_coords(coords), valid, refs_padded
 
     def _time_modulation(self, times, dtype):
         half = self.params.freq_dim // 2
@@ -506,6 +507,7 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
         isolate_refs: bool = False,
         ref_kv_cache: Optional[dict] = None,
         skip_layers_items: Optional[Sequence[int]] = None,
+        text_lengths: Optional[Sequence[int]] = None,  # host lengths of right-padded prompts
     ):
         """``ref_latents``: clean reference latents appended after the text at
         t=0 (edit LoRAs; the base model never saw them). ``isolate_refs``:
@@ -528,23 +530,33 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
         dtype = self.dtype
 
         context = encoder_hidden_states
-        mask = encoder_attention_mask
-        if mask is None:
-            mask = torch.ones(context.shape[:2], dtype=torch.bool, device=device)
-        mask = mask.to(device=device, dtype=torch.bool)
-        lengths = mask.sum(1)
-        if bool((lengths == 0).any()):
+        if encoder_attention_mask is not None:
+            if text_lengths is not None:
+                raise ValueError("pass either an attention mask or right-padded text_lengths")
+            mask = encoder_attention_mask.bool()
+            lengths = mask.sum(1)
+            # Arbitrary masks can have holes. One host read supplies both the
+            # trimmed shape and padding decision when no host metadata exists.
+            text_lengths = lengths.tolist()
+            if min(text_lengths) < context.shape[1]:
+                order = torch.argsort((~mask).to(torch.int8), dim=1, stable=True)
+                context = torch.gather(context, 1, order.to(device)[..., None].expand(-1, -1, context.shape[-1]))
+            lengths = lengths.to(device)
+        else:
+            if text_lengths is None:
+                text_lengths = (context.shape[1],) * batch
+        if len(text_lengths) != batch or max(text_lengths) > context.shape[1]:
+            raise ValueError("text lengths must match the batch and fit the supplied context")
+        if min(text_lengths) <= 0:
             raise ValueError("each sample needs at least one valid text token")
-        text_len = int(lengths.max())
-        padded = bool((lengths < text_len).any())
-        if padded or not bool(mask[:, :text_len].all()):
-            # valid tokens first, in order (the vendor selects them by mask)
-            order = torch.argsort((~mask).to(torch.int8), dim=1, stable=True)
-            context = torch.gather(
-                context, 1, order[..., None].expand(-1, -1, context.shape[-1])
-            )
+        text_len = max(text_lengths)
+        padded = min(text_lengths) < text_len
+        if encoder_attention_mask is None:
+            if padded:
+                lengths = torch.tensor(text_lengths, dtype=torch.long, device="cpu").to(device, non_blocking=True)
+            else:
+                lengths = torch.full((batch,), text_len, device=device, dtype=torch.long)
         context = context[:, :text_len]
-        valid = torch.arange(text_len, device=device)[None] < lengths[:, None]
 
         times = torch.as_tensor(timestep, device=device, dtype=torch.float32)
         times = times.reshape(-1).expand(batch)
@@ -555,42 +567,38 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
         num_live = num_image + text_len
 
         num_ref, ref_valid, modulation = 0, None, mod
+        refs_padded = False
         if reuse_refs:
             ref_valid = ref_kv_cache["mask"]
+            refs_padded = ref_kv_cache.get("padded", True)
         elif ref_latents is not None and any(len(r) > 0 for r in ref_latents):
-            ref_tokens, ref_rope, ref_valid = self._pack_refs(
-                ref_latents, lengths, device, dtype
+            ref_tokens, ref_rope, ref_valid, refs_padded = self._pack_refs(
+                ref_latents, text_lengths, device, dtype
             )
             num_ref = ref_tokens.shape[1]
             ref_mod, _ = self._time_modulation(torch.zeros_like(times), dtype)
             modulation = (mod, ref_mod, num_live)
             rope = torch.cat((rope, ref_rope.to(dtype)), 1)
 
-        text_mask = None
-        if padded:
-            text_mask = valid[:, None, None, :]
-        live_valid = torch.cat(
-            (torch.ones(batch, num_image, dtype=torch.bool, device=device), valid), 1
-        )
-        joint_mask = isolate_split = None
-        if num_ref and isolate_refs:
-            key_valid = torch.cat((live_valid, ref_valid), 1)
-            if bool(key_valid.all()):
-                # no padding anywhere: isolation as two unmasked flash calls
-                isolate_split = num_live
-            else:
+        text_mask = joint_mask = isolate_split = None
+        if padded or refs_padded:
+            valid = torch.arange(text_len, device=device)[None] < lengths[:, None]
+            if padded:
+                text_mask = valid[:, None, None, :]
+            segments = [torch.ones(batch, num_image, dtype=torch.bool, device=device), valid]
+            if ref_valid is not None:
+                segments.append(ref_valid)
+            key_valid = torch.cat(segments, 1)
+            if num_ref and isolate_refs:
                 is_ref = torch.arange(num_live + num_ref, device=device) >= num_live
                 allowed = key_valid[:, None, :] & (~is_ref[:, None] | is_ref[None, :])[None]
                 # every query keeps at least itself (padded rows would be all-masked)
                 allowed = allowed | torch.eye(num_live + num_ref, dtype=torch.bool, device=device)
                 joint_mask = allowed[:, None]
-        elif num_ref or reuse_refs:
-            # live queries see every real reference key (cached ones included)
-            key_valid = torch.cat((live_valid, ref_valid), 1)
-            if not bool(key_valid.all()):
+            else:
                 joint_mask = key_valid[:, None, None, :]
-        elif padded:
-            joint_mask = live_valid[:, None, None, :]
+        elif num_ref and isolate_refs:
+            isolate_split = num_live
 
         if skip_layers_items is not None:
             if num_ref or reuse_refs or ref_kv_cache is not None or isolate_split is not None:
@@ -642,6 +650,7 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
         if capture:
             ref_kv_cache["kv"] = captured
             ref_kv_cache["mask"] = ref_valid
+            ref_kv_cache["padded"] = refs_padded
 
         x = self.final_norm_video(x[:, :num_image])
         x = x * (1 + head[:, 1, None]) + head[:, 0, None]
