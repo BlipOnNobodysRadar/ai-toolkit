@@ -38,6 +38,45 @@ def _cfg(**overrides):
     return DatasetConfig(**values)
 
 
+def test_windows_size_cache_keys_preserve_relative_names_and_distinguish_volumes(monkeypatch):
+    import ntpath
+    from toolkit import size_database
+    from toolkit.data_transfer_object.data_loader import get_item_size
+
+    # Exercise Windows path semantics on every CI platform, without accessing either volume.
+    monkeypatch.setattr(size_database, "os", SimpleNamespace(path=ntpath))
+    root = r"C:\Manifests"
+    same = size_database.size_cache_key(r"C:\Manifests\Media\A.png", root)
+    assert same == r"\Media\A.png"
+    media = r"E:\Media\old\..\A.png"
+    key = size_database.size_cache_key(media, root)
+    assert key == r"e:\media\a.png"
+    cache = {"dpo:chosen:" + key: (64, 48, "digest")}
+    assert get_item_size(media, cache, root, False, False, False, "digest") == (64, 48, None, None)
+
+
+def test_manifest_scan_reuses_cross_volume_size_row(tmp_path, monkeypatch):
+    media = tmp_path / "clip.png"
+    Image.new("RGB", (64, 48)).save(media)
+    folder = tmp_path / "manifests"
+    folder.mkdir()
+    manifest = folder / "training.json"
+    manifest.write_text(json.dumps({str(media): {"caption": "fixture"}}))
+    original = os.path.relpath
+
+    def relpath(path, start=os.curdir):
+        if str(path) == str(media) and str(start) == str(folder):
+            raise ValueError("path is on a different drive")
+        return original(path, start)
+
+    monkeypatch.setattr(os.path, "relpath", relpath)
+    cfg = DatasetConfig(dataset_path=str(manifest), resolution=64)
+    item = dl.AiToolkitDataset(cfg, batch_size=1).file_list[0]
+    assert (item.width, item.height) == (64, 48)
+    monkeypatch.setattr(dl, "read_media_size", lambda *args: pytest.fail("reopened cached media"))
+    assert dl.AiToolkitDataset(cfg, batch_size=1).file_list[0].path == str(media)
+
+
 class LatentItem(dm.LatentCachingFileItemDTOMixin):
     def __init__(self, path, cfg, latent_space_version="latent-v1", encoder_identity=None):
         super().__init__()

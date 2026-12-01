@@ -31,7 +31,7 @@ from toolkit.dataloader_mixins import CaptionMixin, BucketsMixin, LatentCachingM
 from toolkit.data_transfer_object.data_loader import FileItemDTO, DataLoaderBatchDTO, read_media_size
 from toolkit.dataloader_mixins import compute_auto_frame_count
 from toolkit.lazy_file_list import LazyFileList, ItemSDView
-from toolkit.size_database import SizeDatabase
+from toolkit.size_database import SizeDatabase, size_cache_key
 from toolkit.print import print_acc
 from toolkit.accelerator import get_accelerator
 
@@ -744,7 +744,7 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
             bad[index] = True
 
         # database keys are paths with the dataset root removed
-        keys = [os.path.sep + os.path.relpath(file, dataset_folder) for file in file_list]
+        keys = [size_cache_key(file, dataset_folder) for file in file_list]
         pairs = {}
         if is_dpo:
             # Bind cached geometry to both source contents, including same-size replacements.

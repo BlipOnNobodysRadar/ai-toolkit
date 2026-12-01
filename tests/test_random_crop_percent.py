@@ -137,6 +137,64 @@ class BucketFake(BucketsMixin):
 SIZES = [(1024, 1024), (1365, 1024), (1024, 1365), (1200, 900), (768, 1024)]
 
 
+def lazy_dataset(cfg, sizes):
+    from toolkit.lazy_file_list import LazyFileList
+
+    ds = BucketFake(cfg, sizes)
+    ds.file_list = LazyFileList()
+    widths, heights = zip(*sizes)
+    n = len(sizes)
+    ds.file_list.add_source({"dataset_config": cfg}, [f"{i}.png" for i in range(n)], widths, heights,
+                            [0] * n, [float("nan")] * n, [1] * n, [False] * n, [False] * n)
+    return ds
+
+
+@pytest.mark.parametrize("pct,square,expected", [
+    (0, False, [11, 8, 7, 10, 6, 9, 0, 1, 5, 3, 2, 4]),
+    (.25, False, [6, 1, 2, 11, 3, 8, 10, 7, 0, 4, 9, 5]),
+    (.25, True, [6, 1, 2, 11, 3, 8, 10, 7, 0, 4, 9, 5]),
+])
+def test_lazy_seed_42_batch_order_matches_61471480(pct, square, expected):
+    cfg = DatasetConfig(folder_path="x", resolution=512, random_crop=True, random_crop_percent=pct, square_crop=square)
+    ds = lazy_dataset(cfg, [(512, 512)] * 12)
+    random.seed(42)
+    ds.setup_buckets(quiet=True)
+    assert ds.batch_indices == [[i] for i in expected]
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_legacy_recorded_jitter_does_not_compound_after_restore(pinned):
+    from training_extras.rawr_stochastic import ITEM_FIELDS, _dataset_state, _restore_dataset
+
+    cfg = DatasetConfig(folder_path="x", resolution=512, random_crop_percent=.25, scale=.75)
+    sizes = [(1024, 768)]
+    uninterrupted = BucketFake(cfg, sizes)
+    random.seed(42)
+    uninterrupted.setup_buckets(quiet=True)
+    old = uninterrupted.file_list[0]
+    old.flip_x = old.flip_y = False
+    uninterrupted.source_configs, uninterrupted.caption_dict = [cfg], None
+    # 61471480 recorded the realized geometry and omitted the pre-zoom dimensions.
+    saved = _dataset_state(uninterrupted)
+    assert "base_scale_to_width" not in saved["items"][0]
+    assert old.scale_to_width > old.base_scale_to_width
+    ds = lazy_dataset(cfg, sizes)
+    ds.source_configs, ds.caption_dict = [cfg], None
+    ds.setup_buckets(quiet=True)
+    if pinned:
+        ds.file_list.pin(0, ds.file_list[0])
+    _restore_dataset(ds, saved)
+    restored = ds.file_list.get_for_load(0)
+    assert restored.scale_to_width == old.scale_to_width
+    assert restored.base_scale_to_width == old.base_scale_to_width
+    for seed in (42, 97):
+        random.seed(seed)
+        uninterrupted.roll_random_crop(old)
+        random.seed(seed)
+        ds.roll_random_crop(restored)
+        assert all(getattr(restored, k) == getattr(old, k) for k in ITEM_FIELDS)
+
+
 @pytest.mark.parametrize("square", [False, True])
 def test_setup_buckets_plain_random_crop_matches_main(monkeypatch, square):
     cfg = DatasetConfig(folder_path="x", random_crop=True, square_crop=square, resolution=1024)

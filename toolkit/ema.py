@@ -135,11 +135,7 @@ class ExponentialMovingAverage:
                     sources.append(param)
                     continue
                 s_param_float = s_param.float()
-                if s_param.dtype != torch.float32:
-                    s_param_float = s_param_float.to(torch.float32)
-                param_float = param
-                if param.dtype != torch.float32:
-                    param_float = param_float.to(torch.float32)
+                param_float = param.to(device=s_param.device, dtype=torch.float32)
                 gap = (s_param_float - param_float)
                 s_param_float.sub_(gap * one_minus_decay)
                 
@@ -152,11 +148,17 @@ class ExponentialMovingAverage:
                     param_float.mul_(self.param_multiplier)
                     update_param = True
                 
-                if s_param.dtype !=  torch.float32:
-                    copy_stochastic(s_param, s_param_float)
+                if s_param.dtype != torch.float32:
+                    if s_param.device.type == "cpu":
+                        s_param.copy_(s_param_float)
+                    else:
+                        copy_stochastic(s_param, s_param_float)
                 
-                if update_param and param.dtype != torch.float32:
-                    copy_stochastic(param, param_float)
+                if update_param and param_float is not param:
+                    if param.dtype == torch.float32 or param.device.type == "cpu":
+                        param.copy_(param_float)
+                    else:
+                        copy_stochastic(param, param_float.to(param.device))
                 
 
             for shadows, sources in groups.values():

@@ -1,3 +1,5 @@
+import copy
+import gc
 from types import SimpleNamespace
 
 import pytest
@@ -26,8 +28,10 @@ def test_post_load_quantizer_receives_concrete_policy(monkeypatch, holder, trans
     assert calls[0]["block_names"] == ["blocks"]
 
 
-@pytest.mark.parametrize("target", ["blocks.0", "missing"])
-def test_h3_training_assistant_survives_real_linear_replacement(tmp_path, target):
+@pytest.mark.parametrize("target,pooled", [("blocks.0", False), ("missing", False), ("blocks.0", True)])
+def test_h3_training_assistant_survives_real_linear_replacement(tmp_path, monkeypatch, target, pooled):
+    from toolkit.models.v2.pool import ComponentPool
+
     model = MiniMaxH3Transformer.__new__(MiniMaxH3Transformer)
     nn.Module.__init__(model)
     shipped = nn.Linear(128, 128, bias=False)
@@ -38,6 +42,9 @@ def test_h3_training_assistant_survives_real_linear_replacement(tmp_path, target
     path = tmp_path / "assistant.safetensors"
     save_file({f"diffusion_model.{target}.lora_A.weight": torch.ones(1, 128),
                f"diffusion_model.{target}.lora_B.weight": torch.ones(128, 1)}, str(path))
+    if pooled:
+        monkeypatch.setattr(ComponentPool, "current", ComponentPool())
+        monkeypatch.setattr(MiniMaxH3Transformer, "_load_single_file", lambda *a, **kw: copy.deepcopy(model))
     class StopAfterTransformer(Exception):
         pass
 
@@ -53,7 +60,8 @@ def test_h3_training_assistant_survives_real_linear_replacement(tmp_path, target
         print_and_status_update = staticmethod(lambda msg: None)
 
         def _load_transformer(self):
-            return model
+            self.transformer = MiniMaxH3Transformer.load_model(str(path)) if pooled else model
+            return self.transformer
 
         def component_load_kwargs(self, kind):
             return dict(qtype=None, device=self.device_torch)
@@ -68,7 +76,7 @@ def test_h3_training_assistant_survives_real_linear_replacement(tmp_path, target
         return
     with pytest.raises(StopAfterTransformer):
         holder.load_model()
-    final = model.blocks[0]
+    final = holder.transformer.blocks[0]
     assert type(final) is nn.Linear and final is not shipped
     x = torch.ones(1, 128)
     active = final(x)
@@ -77,3 +85,12 @@ def test_h3_training_assistant_survives_real_linear_replacement(tmp_path, target
     torch.testing.assert_close(active - base, torch.full_like(base, 128.0))
     holder.assistant_lora.is_active = True
     torch.testing.assert_close(active, final(x))
+    if pooled:
+        del holder
+        gc.collect()
+        next_holder = Holder()
+        next_holder.model_config = SimpleNamespace(assistant_lora_path=None)
+        with pytest.raises(StopAfterTransformer):
+            next_holder.load_model()
+        torch.testing.assert_close(next_holder.transformer.blocks[0](x), base)
+        assert next_holder.transformer.blocks[0] is not final

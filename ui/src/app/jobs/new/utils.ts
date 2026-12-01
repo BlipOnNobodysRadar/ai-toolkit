@@ -210,7 +210,7 @@ const expandDatasetDefaults = (
 export function datasetPreset(arch: ModelArch | undefined, dataset: DatasetConfig, kind?: 'image' | 'video') {
   const presets = arch?.datasetPresets;
   if (!presets) return {};
-  const video = kind ? kind === 'video' : dataset.num_frames > 1;
+  const video = kind ? kind === 'video' : dataset.auto_frame_count || dataset.num_frames > 1;
   if (!video) return presets.image;
   const frames = presets.videoFrameCounts.includes(dataset.num_frames) ? dataset.num_frames : presets.video.num_frames;
   return { ...presets.video, num_frames: frames };

@@ -77,7 +77,8 @@ def compile_block(block, name, *, mode, dynamic, fullgraph):
             return compiled(*args, **kwargs)
         except torch._dynamo.exc.TorchDynamoException as error:
             disable(error)
-            return original(*args, **kwargs)
+            # A graph break may already have committed an earlier segment's mutations.
+            raise
 
     block.forward = forward
     return True

@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
 
+from toolkit.buckets import bucket_resize
+
 if TYPE_CHECKING:
     from toolkit.data_transfer_object.data_loader import FileItemDTO
 
@@ -178,6 +180,19 @@ class LazyFileList:
     def config(self, rid: int):
         return self.sources[self.src[rid]]['dataset_config']
 
+    def _apply_geometry(self, rid, item):
+        sw, sh, cx, cy, cw, ch = self.geometry[rid].tolist()
+        item.scale_to_width, item.scale_to_height = sw, sh
+        item.crop_x, item.crop_y, item.crop_width, item.crop_height = cx, cy, cw, ch
+        cfg = item.dataset_config
+        if cfg.random_crop_percent > 0 and cfg.buckets and not self.is_audio[rid]:
+            # Recorded geometry includes the previous zoom. Each new draw starts
+            # from the original source fitted to the recorded bucket.
+            width = int(item.width * cfg.scale)
+            height = int(item.height * cfg.scale)
+            sw, sh = bucket_resize(width, height, cw, ch)
+        item.base_scale_to_width, item.base_scale_to_height = sw, sh
+
     def build(self, rid: int) -> 'FileItemDTO':
         from toolkit.data_transfer_object.data_loader import FileItemDTO
         rid = int(rid)
@@ -202,15 +217,7 @@ class LazyFileList:
         if self.flip_y[rid]:
             item.flip_y = True
         if self.has_geometry is not None and self.has_geometry[rid]:
-            sw, sh, cx, cy, cw, ch = self.geometry[rid].tolist()
-            item.scale_to_width = sw
-            item.scale_to_height = sh
-            item.base_scale_to_width = sw
-            item.base_scale_to_height = sh
-            item.crop_x = cx
-            item.crop_y = cy
-            item.crop_width = cw
-            item.crop_height = ch
+            self._apply_geometry(rid, item)
         for k, v in self.shared.items():
             setattr(item, k, v)
         if pair:
@@ -277,8 +284,8 @@ class LazyFileList:
         self.flip_x[rid], self.flip_y[rid] = fields["flip_x"], fields["flip_y"]
         if rid in self.pinned:
             item = self.pinned[rid]
-            for key, value in fields.items():
-                setattr(item, key, value)
+            self._apply_geometry(rid, item)
+            item.flip_x, item.flip_y = fields["flip_x"], fields["flip_y"]
             BucketsMixin.sync_dpo_geometry(None, item)
 
     def get_rid(self, pos: int) -> int:

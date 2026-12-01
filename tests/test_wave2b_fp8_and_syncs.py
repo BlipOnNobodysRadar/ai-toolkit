@@ -88,6 +88,35 @@ def test_fallback_shapes_and_bf16_dx(shape):
     torch.testing.assert_close(torch.autograd.grad(y, x, grad)[0], grad @ layer.weight)
 
 
+@pytest.mark.parametrize("input_grad", [False, True])
+def test_frozen_fp8_trainable_bias(input_grad):
+    layer = nn.Linear(32, 16).requires_grad_(False)
+    quantize(layer, weights="dynamic_fp8")
+    assert isinstance(layer, OstrisLinear)
+    layer.bias.requires_grad_(True)
+    x = torch.randn(2, 3, 32, requires_grad=input_grad)
+    y = layer(x)
+    grad = torch.randn_like(y)
+    y.backward(grad)
+    torch.testing.assert_close(layer.bias.grad, grad.sum((0, 1)))
+    if input_grad:
+        torch.testing.assert_close(x.grad, grad @ layer.weight)
+
+
+@pytest.mark.parametrize("te", [False, True])
+def test_dynamic_fp8_rejects_only_training_the_quantized_component(te):
+    from toolkit.config_modules import ModelConfig, SaveConfig, TrainConfig, validate_configs
+
+    model = ModelConfig(name_or_path="fixture", quantize=not te, quantize_te=te,
+                        qtype="dynamic_fp8", qtype_te="dynamic_fp8")
+    train = TrainConfig(train_unet=not te, train_text_encoder=te)
+    with pytest.raises(ValueError, match="dynamic_fp8 stores frozen weights"):
+        validate_configs(train, model, SaveConfig(), [], is_fine_tuning=True)
+    validate_configs(train, model, SaveConfig(), [], is_fine_tuning=False)
+    train.train_unet, train.train_text_encoder = te, not te
+    validate_configs(train, model, SaveConfig(), [], is_fine_tuning=True)
+
+
 def test_scaled_mm_contract_and_fallback(monkeypatch):
     torch.manual_seed(4)
     layer = nn.Linear(32, 16).to(torch.bfloat16).requires_grad_(False)

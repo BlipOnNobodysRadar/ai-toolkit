@@ -359,7 +359,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
         self.snr_gos: Union[LearnableSNRGamma, None] = None
         self.ema: ExponentialMovingAverage = None
         
-        validate_configs(self.train_config, self.model_config, self.save_config, self.dataset_configs)
+        validate_configs(self.train_config, self.model_config, self.save_config, self.dataset_configs,
+                         is_fine_tuning=self.is_fine_tuning)
         
         do_profiler = self.get_conf('torch_profiler', False)
         self.torch_profiler = None if not do_profiler else torch.profiler.profile(
@@ -1048,6 +1049,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
     def _check_accumulation_support(self, optimizer):
         """Refuse accumulation the optimizer setup cannot do (before training starts)."""
         gas = self.train_config.gradient_accumulation_steps
+        scaler = getattr(getattr(self, 'accelerator', None), 'scaler', None)
+        if scaler is not None and scaler.is_enabled() and pending_grads.steps_in_backward(optimizer):
+            raise ValueError(f"Optimizer '{self.train_config.optimizer}' updates parameters inside backward, "
+                             "before GradScaler can unscale gradients or reject overflow. Use an unfused "
+                             "optimizer that leaves gradients available to GradScaler (for Adafactor, set "
+                             "fused to false and disable stochastic_accumulation for low-precision parameters).")
         if getattr(self.train_config, 'do_paramiter_swapping', False) and gas != 1:
             # swap_paramiters() reselects the trained parameters at the top of every loop step and clears their grads
             raise ValueError(

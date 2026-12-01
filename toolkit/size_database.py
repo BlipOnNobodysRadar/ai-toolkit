@@ -24,6 +24,14 @@ _COLUMNS = (
 )
 
 
+def size_cache_key(path: str, dataset_root: str) -> str:
+    try:
+        return os.path.sep + os.path.relpath(path, dataset_root)
+    except ValueError:
+        # Windows cannot express media on another volume relative to the manifest.
+        return os.path.normcase(os.path.abspath(path))
+
+
 def _encode_keys(keys: List[str]) -> bytes:
     return '\0'.join(keys).encode('utf-8', 'surrogatepass')
 

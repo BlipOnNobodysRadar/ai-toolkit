@@ -7,6 +7,11 @@ class BucketResolution(TypedDict):
     height: int
 
 
+def bucket_resize(width, height, crop_width, crop_height):
+    scale = max(crop_width / width, crop_height / height)
+    return math.ceil(width * scale), math.ceil(height * scale)
+
+
 def get_resolution(width, height):
     num_pixels = width * height
     # determine same number of pixels for square image

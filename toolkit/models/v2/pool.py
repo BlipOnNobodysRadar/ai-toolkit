@@ -150,6 +150,13 @@ class ComponentPool:
                     entry.touched_gen = self.generation
                     entry.last_used = time.time()
 
+    def forget_module(self, module: torch.nn.Module):
+        """Transfer ownership to the holder before it installs holder-specific hooks."""
+        with self._lock:
+            for key, entry in list(self.entries.items()):
+                if entry.module is module:
+                    del self.entries[key]
+
     def release_unused(self) -> int:
         """Free every entry not touched during the current request."""
         with self._lock:

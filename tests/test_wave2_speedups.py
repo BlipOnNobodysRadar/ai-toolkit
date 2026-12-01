@@ -98,6 +98,58 @@ def test_regional_compile_does_not_replay_mutating_partition(monkeypatch):
     assert x.item() == 1 and disabled
 
 
+def test_late_graph_break_failure_does_not_repeat_buffer_update(monkeypatch):
+    from torch._inductor import compile_fx
+
+    class Counter(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("count", torch.zeros(1))
+
+        def forward(self, x):
+            self.count.add_(1)
+            torch._dynamo.graph_break()
+            return x + self.count
+
+    segments = []
+    def backend(graph, inputs, **kwargs):
+        segments.append(graph)
+        if len(segments) == 2:
+            raise RuntimeError("second segment failed")
+        return graph.forward
+
+    monkeypatch.setattr(compile_fx, "compile_fx", backend)
+    block = Counter()
+    original = block.forward
+    assert compile_block(block, "counter", mode="default", dynamic=False, fullgraph=False)
+    with pytest.raises(torch._dynamo.exc.TorchDynamoException, match="second segment failed"):
+        block(torch.ones(1))
+    assert len(segments) == 2 and block.count.item() == 1
+    assert block.forward == original
+
+
+@pytest.mark.parametrize("feedback", [False, True])
+def test_ema_parked_shadow_moves_update_and_only_writes_back_feedback(feedback):
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+
+    # Fake devices enforce dispatch's device checks without allocating on a GPU.
+    with FakeTensorMode() as mode:
+        p = FakeTensor(mode, torch.empty(2, device="meta"), torch.device("cuda:0"))
+        ema = ExponentialMovingAverage([p], decay=.5, use_feedback=feedback, feedback_rate=.25)
+        ema.shadow_params = [torch.zeros(2)]
+        version = p._version
+        ema.update()
+        assert (p._version > version) == feedback
+        assert ema.shadow_params[0].device.type == "cpu"
+
+    # Real CPU arithmetic also checks low-precision shadow writeback.
+    p = nn.Parameter(torch.tensor([4.]))
+    ema = ExponentialMovingAverage([p], decay=.5, use_feedback=feedback, feedback_rate=.25)
+    ema.shadow_params = [torch.zeros(1, dtype=torch.bfloat16)]
+    ema.update()
+    assert ema.shadow_params[0].item() == 2 and p.item() == (3 if feedback else 4)
+
+
 @pytest.mark.parametrize("failure", ["none", "forward", "backward", "forward_kernel", "backward_kernel"])
 def test_in_place_compile_with_aot_fallback(monkeypatch, failure):
     from torch._inductor import compile_fx

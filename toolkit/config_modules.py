@@ -1696,8 +1696,18 @@ def validate_configs(
     train_config: TrainConfig,
     model_config: ModelConfig,
     save_config: SaveConfig,
-    dataset_configs: List[DatasetConfig]
+    dataset_configs: List[DatasetConfig],
+    *,
+    is_fine_tuning: bool = False,
 ):
+    if is_fine_tuning:
+        for component, training, quantize, qtype in (
+            ("transformer", train_config.train_unet, model_config.quantize, model_config.qtype),
+            ("text encoder", train_config.train_text_encoder, model_config.quantize_te, model_config.qtype_te),
+        ):
+            if training and quantize and (qtype or "").partition("|")[0] == "dynamic_fp8":
+                raise ValueError(f"dynamic_fp8 stores frozen weights and cannot train the full {component}. "
+                                 "Disable its quantization or train an adapter.")
     if model_config.is_flux:
         if save_config.save_format != 'diffusers':
             # make it diffusers

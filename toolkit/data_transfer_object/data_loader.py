@@ -10,6 +10,7 @@ import av
 from toolkit import image_utils
 from toolkit.basic import get_quick_signature_string
 from toolkit.dto import DTO
+from toolkit.size_database import size_cache_key
 from toolkit.dataloader_mixins import (
     _latent_from_uint8,
     CaptionProcessingDTOMixin,
@@ -96,8 +97,7 @@ def get_item_size(path, size_database, dataset_root, is_audio_model, is_video, f
     # dict-backed lookup for items built without a resolved size; the dataset scan uses SizeDatabase
     # returns (w, h, video_total_frames, video_fps); audio returns (length_ms, 1, None, None)
     if dataset_root is not None:
-        # remove dataset root from path
-        file_key = os.sep + os.path.relpath(path, dataset_root)
+        file_key = size_cache_key(path, dataset_root)
     else:
         file_key = os.path.basename(path)
 

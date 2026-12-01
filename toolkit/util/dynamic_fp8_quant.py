@@ -61,11 +61,14 @@ class _FrozenFP8Linear(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        weight, scale = ctx.saved_tensors
-        weight = weight.to(grad_output.device, non_blocking=True)
-        scale = scale.to(grad_output.device, non_blocking=True)
-        grad_input = grad_output @ _dequantize(weight, scale, grad_output.dtype)
-        return grad_input, None, None, None, None, None
+        grad_input = None
+        if ctx.needs_input_grad[0]:
+            weight, scale = ctx.saved_tensors
+            weight = weight.to(grad_output.device, non_blocking=True)
+            scale = scale.to(grad_output.device, non_blocking=True)
+            grad_input = grad_output @ _dequantize(weight, scale, grad_output.dtype)
+        grad_bias = grad_output.sum_to_size(grad_output.shape[-1]) if ctx.needs_input_grad[3] else None
+        return grad_input, None, None, grad_bias, None, None
 
 
 class DynamicFP8Quantizer(OstrisQuantizer):

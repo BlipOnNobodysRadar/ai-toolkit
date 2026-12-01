@@ -26,7 +26,7 @@ from toolkit.cache_identity import (
     cache_key_digest,
     ordered_reference_identity,
 )
-from toolkit.buckets import get_bucket_for_image_size, get_resolution
+from toolkit.buckets import bucket_resize, get_bucket_for_image_size, get_resolution
 from toolkit.config_modules import ControlTypes
 from toolkit.control_generator import ControlGenerator
 from toolkit.dto import DTO, DISK_PREFIX
@@ -253,9 +253,17 @@ def _base_crop(config, w, h):
         bucket = get_bucket_for_image_size(width, height, resolution=config.resolution,
                                            divisibility=config.bucket_tolerance)
         cw, ch = bucket["width"], bucket["height"]
-    scale = max(cw / width, ch / height)
-    sw, sh = math.ceil(width * scale), math.ceil(height * scale)
+    sw, sh = bucket_resize(width, height, cw, ch)
     return sw, sh, (sw - cw) // 2, (sh - ch) // 2, cw, ch
+
+
+def _roll_crop(base_w, base_h, crop_w, crop_h, pct):
+    if pct > 0:
+        zoom = 1.0 / (1.0 - random.uniform(0.0, pct))
+        base_w, base_h = math.ceil(base_w * zoom), math.ceil(base_h * zoom)
+    max_x, max_y = base_w - crop_w, base_h - crop_h
+    return (base_w, base_h, random.randint(0, max_x) if max_x > 0 else 0,
+            random.randint(0, max_y) if max_y > 0 else 0)
 
 
 class BucketsMixin:
@@ -297,17 +305,9 @@ class BucketsMixin:
             base_h = file_item.scale_to_height
             file_item.base_scale_to_width = base_w
             file_item.base_scale_to_height = base_h
-        if pct > 0:
-            zoom = 1.0 / (1.0 - random.uniform(0.0, pct))
-            file_item.scale_to_width = int(math.ceil(base_w * zoom))
-            file_item.scale_to_height = int(math.ceil(base_h * zoom))
-        else:
-            file_item.scale_to_width = base_w
-            file_item.scale_to_height = base_h
-        max_x = file_item.scale_to_width - file_item.crop_width
-        max_y = file_item.scale_to_height - file_item.crop_height
-        file_item.crop_x = random.randint(0, max_x) if max_x > 0 else 0
-        file_item.crop_y = random.randint(0, max_y) if max_y > 0 else 0
+        file_item.scale_to_width, file_item.scale_to_height, file_item.crop_x, file_item.crop_y = (
+            _roll_crop(base_w, base_h, file_item.crop_width, file_item.crop_height, pct)
+        )
 
     def sync_dpo_geometry(self: 'AiToolkitDataset', file_item: 'FileItemDTO'):
         """Mirror the chosen arm's final bucket geometry onto its rejected mate.
@@ -417,7 +417,8 @@ class BucketsMixin:
             else:
                 geom = _base_crop(item_config, w, h)
                 crop_width, crop_height = geom[-2:]
-                combo_random_crop[c] = item_config.random_crop and not item_config.square_crop
+                combo_random_crop[c] = (item_config.random_crop_percent > 0 or
+                                        (item_config.random_crop and not item_config.square_crop))
                 combo_geometry[c] = geom
                 combo_has_geometry[c] = True
                 bucket_key = f'{crop_width}x{crop_height}'
@@ -435,13 +436,15 @@ class BucketsMixin:
 
         item_geometry = combo_geometry[combo_of_item]
         random_crop_items = np.flatnonzero(combo_random_crop[combo_of_item])
-        if len(random_crop_items) > 0:
-            # seeded from python's random so seeded runs stay reproducible
-            rng = np.random.default_rng(random.getrandbits(64))
-            g = item_geometry[random_crop_items]
-            g[:, 2] = rng.integers(0, g[:, 0] - g[:, 4] + 1)
-            g[:, 3] = rng.integers(0, g[:, 1] - g[:, 5] + 1)
-            item_geometry[random_crop_items] = g
+        # Bucket shuffles share Python's RNG with crop setup. Draw in file-list
+        # order, including randint(0, 0) for ordinary random crops, as on resume.
+        for pos in random_crop_items:
+            sw, sh, _, _, cw, ch = item_geometry[pos].tolist()
+            pct = file_list.sources[src[pos]]['dataset_config'].random_crop_percent
+            if pct > 0:
+                item_geometry[pos, :4] = _roll_crop(sw, sh, cw, ch, pct)
+            else:
+                item_geometry[pos, 2:4] = random.randint(0, sw - cw), random.randint(0, sh - ch)
         if file_list.geometry is None:
             file_list.geometry = np.zeros((len(file_list.src), 6), dtype=np.int32)
             file_list.has_geometry = np.zeros(len(file_list.src), dtype=bool)

@@ -46,3 +46,12 @@ test('new E3 still and video rows have separate defaults', () => {
   assert.deepEqual(datasetPreset(e3, defaultDatasetConfig, 'video').resolution, [384]);
   assert.equal(datasetPreset(e3, defaultDatasetConfig, 'video').num_frames, 107);
 });
+
+test('selecting E3 treats an automatic frame count as video', () => {
+  let job = structuredClone(defaultJobConfig);
+  Object.assign(job.config.process[0].datasets[0], { num_frames: 1, auto_frame_count: true });
+  const set = (value, key) => { job = setNestedValue(job, value, key); };
+  handleModelArchChange(archs, 'minimax_h3', e3.name, job, set);
+  const [row] = job.config.process[0].datasets;
+  assert.deepEqual([row.resolution, row.num_frames, row.do_audio], [[384], 107, true]);
+});

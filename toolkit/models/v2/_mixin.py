@@ -439,6 +439,8 @@ class OstrisModelMixin:
         if before_placement is not None:
             # Adapters capture concrete forwards. Quantization may replace linears;
             # paging needs the final adapter references when it wraps those forwards.
+            if ComponentPool.current is not None:
+                ComponentPool.current.forget_module(self)
             before_placement(self)
 
         if offload and offload > 0:
