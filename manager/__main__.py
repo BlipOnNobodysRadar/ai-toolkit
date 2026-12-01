@@ -103,32 +103,35 @@ def cmd_check(args):
         ok("Dependencies are in sync.")
 
 
-def cmd_update(args):
-    """git pull (never destructive) + dependency sync.
+def _choose_dirty_update():
+    """Only ask at a real terminal; piped/desktop updates must not block."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return "skip"
+    print(
+        "\n[1] Keep local changes and skip the code update (default)\n"
+        "[2] Attempt the update while retaining local changes\n"
+        "[3] Replace tracked local changes with the update (keep a backup in git stash)"
+    )
+    while True:
+        try:
+            choice = input("Choice [1]: ").strip()
+        except EOFError:
+            return "skip"
+        if choice in ("", "1"):
+            return "skip"
+        if choice == "2":
+            return "keep"
+        if choice == "3":
+            return "stash"
+        warn("Enter 1, 2 or 3.")
 
-    Local work is sacred: a dirty tree either aborts (default), or with
-    --auto is skipped with a warning so run scripts can continue to launch.
-    We never reset/clean; even a forced pull is --ff-only, which git itself
-    aborts rather than overwriting local changes.
-    """
+
+def cmd_update(args):
+    """Fast-forward update + dependency sync; tracked edits are never lost."""
     auto = getattr(args, "auto", False)
     skip_pull = False
 
-    if gitops.is_dirty() and not args.force:
-        if auto:
-            warn(
-                "Local changes detected — skipping the code update to protect "
-                "your work. Commit or stash your changes to receive updates."
-            )
-            skip_pull = True
-        else:
-            die(
-                "You have local changes to tracked files. Commit or stash them, "
-                "or re-run with --force to attempt the update anyway (git will "
-                "still refuse rather than overwrite your changes)."
-            )
-
-    if not skip_pull and not gitops.fetch():
+    if not gitops.fetch():
         if auto:
             warn("Could not reach the git remote — skipping the update check.")
             skip_pull = True
@@ -142,15 +145,48 @@ def cmd_update(args):
         elif behind == 0:
             ok("Code already up to date.")
         else:
-            info("Pulling %d new commit(s)..." % behind)
-            gitops.pull_ff()
-            ok("Code updated to %s." % gitops.current_commit())
-            # Re-exec so the freshly pulled manager code runs its own dependency
-            # sync and migrations (the in-memory copy of this module is stale now).
-            cmd = [sys.executable, "-m", "manager", "sync"]
+            changes = gitops.tracked_changes()
+            if changes:
+                warn("Local changes to tracked files:")
+                for line in changes:
+                    print("    " + line)
+
             if args.dry_run:
-                cmd.append("--dry-run")
-            sys.exit(subprocess.call(cmd, cwd=util.REPO_ROOT))
+                info("Dry run: would consider %d incoming commit(s); no pull or stash performed." % behind)
+                skip_pull = True
+            elif changes and not args.force:
+                interactive = sys.stdin.isatty() and sys.stdout.isatty()
+                if not interactive and not auto:
+                    die("Commit or stash these changes, or use --force to attempt a non-destructive pull.")
+                choice = _choose_dirty_update()
+                if choice == "skip":
+                    warn("Keeping local changes — skipping the code update.")
+                    skip_pull = True
+                elif choice == "stash":
+                    if not gitops.can_fast_forward():
+                        warn("Branch cannot fast-forward; keeping local changes and commits. Resolve the branch divergence manually.")
+                        skip_pull = True
+                    elif not gitops.stash_tracked_changes():
+                        warn("Could not back up local changes; skipping the code update.")
+                        skip_pull = True
+                    else:
+                        info("Tracked edits backed up locally. Use git stash list to find the backup.")
+                        remaining = gitops.tracked_changes()
+                        if remaining:
+                            warn("Some changes remain (for example, inside a submodule). No further changes will be discarded:")
+                            for line in remaining:
+                                print("    " + line)
+                            skip_pull = True
+
+            if not skip_pull:
+                info("Pulling %d new commit(s)..." % behind)
+                gitops.pull_ff()
+                ok("Code updated to %s." % gitops.current_commit())
+                # Re-exec so the freshly pulled manager runs its own dependency sync.
+                cmd = [sys.executable, "-m", "manager", "sync"]
+                if getattr(args, "cpu", False):
+                    cmd.append("--cpu")
+                sys.exit(subprocess.call(cmd, cwd=util.REPO_ROOT))
     # nothing was pulled — safe to sync with the code already loaded
     detection, s = _resolve_spec(args)
     env.sync(s, detection, dry_run=args.dry_run)
@@ -215,13 +251,13 @@ def main(argv=None):
     p.add_argument("--cpu", action="store_true", help="allow CPU-only install")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument(
-        "--force", action="store_true", help="update even with local changes"
+        "--force", action="store_true", help="attempt a fast-forward pull without discarding local changes"
     )
     p.add_argument(
         "--auto",
         action="store_true",
-        help="unattended mode (run scripts): on local changes or an unreachable "
-        "remote, warn and skip the code update instead of failing; deps still sync",
+        help="run-script mode: ask about local changes at a terminal; otherwise "
+        "skip blocked code updates and still sync dependencies",
     )
 
     p = add("launch", cmd_launch, help="start the web UI")
