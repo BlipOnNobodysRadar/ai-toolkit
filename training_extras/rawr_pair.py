@@ -4,7 +4,9 @@ The active slot is never written. A manifest replacement commits the inactive
 slot only after both files are complete and flushed. This bounds internal
 storage to two generations without pruning user checkpoints.
 """
+from contextlib import contextmanager
 import glob
+import re
 import hashlib
 import json
 import os
@@ -81,7 +83,67 @@ def check_existing_pair(trainer):
     return previous
 
 
+# Rename a directory of complete, flushed files to commit. Recovery is idempotent:
+# every remaining entry still needs its public name. Optimizer is published last.
+COMMITTED = '.aitk-stage-committed'
+
+
+def recover_ordinary(root):
+    committed = windows_extended_path(os.path.join(root, COMMITTED))
+    if not os.path.isdir(committed):
+        return
+    names = os.listdir(committed)
+    if os.path.islink(committed) or getattr(os.path, 'isjunction', lambda _: False)(committed):
+        raise ValueError(f'Invalid checkpoint staging directory: {committed}')
+    if any(name != 'optimizer.pt' and not name.endswith('.safetensors') for name in names):
+        raise ValueError(f'Unexpected file in committed LoRA checkpoint: {committed}')
+    for name in sorted(names, key=lambda n: n == 'optimizer.pt'):
+        src = os.path.join(committed, name)
+        rc.durable_replace(src, os.path.join(root, name))
+    rc.sync_directory(root)
+    rc.sync_directory(committed)
+    os.rmdir(committed)
+    rc.sync_directory(root)
+
+
+@contextmanager
+def ordinary_stage(root):
+    stage = windows_extended_path(os.path.join(root, '.aitk-stage-' + uuid.uuid4().hex))
+    os.mkdir(stage)
+    try:
+        yield stage
+    finally:
+        if os.path.isdir(stage):
+            shutil.rmtree(stage)
+
+
+def commit_ordinary(root, stage, models):
+    names = os.listdir(stage)
+    if set(names) != {'optimizer.pt', *models}:
+        raise ValueError(f'Incomplete staged LoRA/optimizer checkpoint: expected {models} and optimizer.pt')
+    for name in names:
+        if name != 'optimizer.pt' and not name.endswith('.safetensors'):
+            raise ValueError(f'Unexpected staged LoRA file {name}')
+        with open(os.path.join(stage, name), 'r+b') as f:
+            os.fsync(f.fileno())
+    rc.sync_directory(stage)
+    rc.durable_replace(stage, os.path.join(root, COMMITTED))
+    rc.sync_directory(root)
+    recover_ordinary(root)
+
+
+def _reap_staging(root):
+    recover_ordinary(root)
+    for directory in (root, *(os.path.join(root, DIRECTORY, slot) for slot in ('a', 'b'))):
+        for path in glob.iglob(os.path.join(glob.escape(windows_extended_path(directory)), '.aitk-stage-*')):
+            if os.path.isfile(path):
+                os.unlink(path)
+            elif re.fullmatch(r'\.aitk-stage-[a-f0-9]{32}', os.path.basename(path)) and not os.path.islink(path):
+                shutil.rmtree(path)
+
+
 def begin(trainer):
+    _reap_staging(trainer.save_root)
     if getattr(trainer, '_rawr_checkpoint_config', None) is None:
         refuse_stale_manifest(trainer.save_root)
         return None
@@ -106,13 +168,13 @@ def begin(trainer):
 def _write_manifest(value, path):
     temp = None
     try:
-        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', prefix='.rawr.', suffix='.tmp',
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', prefix='.aitk-stage-', suffix='.tmp',
                                          dir=windows_extended_path(os.path.dirname(path)), delete=False) as f:
             temp = f.name
             json.dump(value, f, sort_keys=True)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(temp, path)
+        rc.durable_replace(temp, path)
         temp = None
         rc.sync_directory(os.path.dirname(path))
     finally:
@@ -133,12 +195,12 @@ def _hard_link(source, temp):
         return False
 
 
-def _publish(source, target, writer=None, link=False):
+def _publish(source, target, writer=None, link=False, *, trainer_owned=True, replace_owned=None):
     temp = None
     temp_is_link = False
     try:
-        # A standalone scalar CLI export can run alongside training. begin() only reaps RAWR-owned alias temps.
-        prefix = '.aitk-export.' if source is None else '.rawr-export.'
+        # Standalone CLI exports can overlap training and own a separate temporary namespace.
+        prefix = '.aitk-stage-' if trainer_owned else '.aitk-export.'
         with tempfile.NamedTemporaryFile(mode='wb', prefix=prefix, suffix=os.path.splitext(target)[1],
                                          dir=windows_extended_path(os.path.dirname(target)), delete=False) as f:
             temp = f.name
@@ -154,7 +216,22 @@ def _publish(source, target, writer=None, link=False):
             # A link is the committed slot itself, already flushed by atomic_save; don't open it for writing.
             with open(temp, 'r+b') as f:
                 os.fsync(f.fileno())
-        os.replace(temp, target)
+        if replace_owned is None:
+            rc.durable_replace(temp, target)
+        else:
+            # The optional export may race a standalone CLI. Claim an empty
+            # destination without replacement; re-check an occupied name after serialization.
+            target = windows_extended_path(target)
+            try:
+                if os.name == 'nt':
+                    os.rename(temp, target)  # Windows rename refuses an existing name
+                else:
+                    os.link(temp, target)
+                    os.unlink(temp)
+            except FileExistsError:
+                if not replace_owned():
+                    raise FileExistsError(f'Preserving scalar export with unverified ownership: {target}')
+                rc.durable_replace(temp, target)
         temp = None
         rc.sync_directory(os.path.dirname(target))
     finally:
@@ -166,9 +243,9 @@ def extras_path(pair):
     return os.path.join(os.path.dirname(pair['model']), 'training_extras.pt')
 
 
-def publish_file(target, writer):
+def publish_file(target, writer, *, trainer_owned=True, replace_owned=None):
     """Close the serializer and fsync its temporary file before replacing the destination."""
-    _publish(None, target, writer)
+    _publish(None, target, writer, trainer_owned=trainer_owned, replace_owned=replace_owned)
 
 
 def commit(root, pair, state, model_alias, name, step, export_model=None, extras=None, strict_aliases=False):

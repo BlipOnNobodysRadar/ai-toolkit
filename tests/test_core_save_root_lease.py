@@ -180,8 +180,8 @@ def test_the_lock_lives_outside_the_root_and_survives_its_deletion(tmp_path):
     me = object()
     lease = save_root_lease.acquire(str(root), me, me)
     save_root_lease.release(lease, me)
-    assert not os.path.exists(lock)
-    assert not os.path.exists(os.path.dirname(lock))
+    assert os.path.isfile(save_root_lease.windows_extended_path(lock))
+    assert os.path.isdir(save_root_lease.windows_extended_path(os.path.dirname(lock)))
 
 
 def test_the_lock_path_matches_the_ui_formula(tmp_path):

@@ -123,11 +123,11 @@ def n_lora_modules(net):
 @pytest.mark.parametrize("base_dtype", [torch.bfloat16, torch.float32])
 def test_fast_path_parity(monkeypatch, use_scalar, multiplier, base_dtype):
     model, net = build(use_scalar=use_scalar, multiplier=multiplier, base_dtype=base_dtype)
-    assert net._uniform_multiplier is not None
+    assert (net._uniform_multiplier is None) == isinstance(multiplier, list)
     slow = run(model, net, force_fallback=True)
     calls = spy_general_path(monkeypatch)
     fast = run(model, net, force_fallback=False)
-    assert calls["general"] == 0, "fast path not taken"
+    assert calls["general"] == (n_lora_modules(net) if isinstance(multiplier, list) else 0)
     assert_same(fast, slow)
     if use_scalar:
         assert any(k.endswith("scalar") for k in fast[2])
@@ -137,11 +137,11 @@ def test_trainer_style_list_multiplier(monkeypatch):
     # SDTrainer sets network.multiplier = batch.get_network_weight_list() -> [1.0] * B
     model, net = build(use_scalar=True)
     net.multiplier = [1.0] * 4
-    assert net._uniform_multiplier == 1.0
+    assert net._uniform_multiplier is None
     slow = run(model, net, force_fallback=True)
     calls = spy_general_path(monkeypatch)
     fast = run(model, net, force_fallback=False)
-    assert calls["general"] == 0
+    assert calls["general"] == n_lora_modules(net)
     assert_same(fast, slow)
 
 

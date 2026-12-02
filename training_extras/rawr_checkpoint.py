@@ -287,6 +287,21 @@ def sync_directory(directory):
             os.close(fd)
 
 
+def durable_replace(src, dst):
+    """Publish flushed bytes. On Windows include the rename in the write-through request."""
+    src, dst = windows_extended_path(src), windows_extended_path(dst)
+    if os.name != 'nt':
+        os.replace(src, dst)
+        return
+    import ctypes
+    from ctypes import wintypes
+    move = ctypes.WinDLL('kernel32', use_last_error=True).MoveFileExW
+    move.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD)
+    move.restype = wintypes.BOOL
+    if not move(src, dst, 0x1 | 0x8):  # MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 def atomic_save(optimizer_state, path):
     """Replace a complete optimizer file, preserving the previous one on error.
 
@@ -295,13 +310,13 @@ def atomic_save(optimizer_state, path):
     import torch
     tmp_path = None
     try:
-        with tempfile.NamedTemporaryFile(mode='wb', prefix='.optimizer.', suffix='.tmp',
+        with tempfile.NamedTemporaryFile(mode='wb', prefix='.aitk-stage-', suffix='.tmp',
                                          dir=windows_extended_path(os.path.dirname(os.path.abspath(path))), delete=False) as f:
             tmp_path = f.name
             torch.save(optimizer_state, f)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, path)
+        durable_replace(tmp_path, path)
         tmp_path = None
         sync_directory(os.path.dirname(path))
     finally:

@@ -99,6 +99,18 @@ def inverted_prior_mask_multiplier(mask: torch.Tensor, latent_shape, pred_shape)
     return _mean_one(prior_mask_multiplier, has_support)
 
 
+def _finite_gradients(groups):
+    flags_by_device = {}
+    for group in groups:
+        for param in group['params']:
+            grad = param.grad
+            if grad is not None:
+                if grad.is_sparse:
+                    grad = grad.coalesce().values()
+                flags_by_device.setdefault(grad.device, []).append(torch.isfinite(grad).all())
+    return all(torch.stack(flags).all() for flags in flags_by_device.values())
+
+
 class SDTrainer(BaseSDTrainProcess):
 
     def __init__(self, process_id: int, job, config: OrderedDict, **kwargs):
@@ -1555,13 +1567,7 @@ class SDTrainer(BaseSDTrainProcess):
             with self.timer('llm_loss'):
                 loss = self.sd.get_llm_loss(batch)
             self.additional_logs.update(getattr(self.sd, "additional_loss_logs", None) or {})
-            if not torch.isfinite(loss):
-                print_acc("loss is nan")
-                loss = torch.zeros_like(loss).requires_grad_(True)
-            with self.timer('backward'):
-                loss = loss * loss_multiplier.mean()
-                # backward stays inside the network context (see the note in the diffusion path)
-                self.accelerator.backward(loss * accum_scale if accum_scale != 1.0 else loss)
+            loss = SDTrainer.backward_weighted_loss(self, loss, loss_multiplier, accum_scale)
         return loss.detach()
 
     def train_single_accumulation(self, batch: DataLoaderBatchDTO, accum_scale: float = 1.0):
@@ -2423,22 +2429,18 @@ class SDTrainer(BaseSDTrainProcess):
         # flush()
 
     def backward_weighted_loss(self, loss, loss_multiplier, accum_scale):
-        """The one backward of a microbatch, for every loss path (mean flow included): a non-finite loss becomes a
-        zero, then the reg weight and the accumulation scale apply exactly once. Returns the weighted loss."""
-        # check if nan
-        if not torch.isfinite(loss):
-            print_acc("loss is nan")
-            loss = torch.zeros_like(loss).requires_grad_(True)
-
+        """Check the actual weighted objective before backward, including on the LLM path."""
         with self.timer('backward'):
-            # todo we have multiplier seperated. works for now as res are not in same batch, but need to change
-            loss = loss * loss_multiplier.mean()
-            # with fsdp_overlap_step_with_backward():
-            # if self.is_bfloat:
-            # loss.backward()
-            # else:
-            self.accelerator.backward(loss * accum_scale if accum_scale != 1.0 else loss)
-        return loss
+            weight = loss_multiplier.mean()
+            weighted = loss * weight
+            if not torch.isfinite(weighted.detach()):
+                if torch.isfinite(loss.detach()) or not torch.isfinite(weight):
+                    raise FloatingPointError('Non-finite weighted training loss')
+                # Preserve the historical zero contribution for an invalid raw loss.
+                print_acc("Non-finite training loss; using zero for this microbatch")
+                weighted = torch.zeros_like(weighted).requires_grad_(True)
+            self.accelerator.backward(weighted * accum_scale if accum_scale != 1.0 else weighted)
+        return weighted
 
     def hook_train_loop(self, batch: Union[DataLoaderBatchDTO, List[DataLoaderBatchDTO]]):
         if isinstance(batch, list):
@@ -2482,35 +2484,40 @@ class SDTrainer(BaseSDTrainProcess):
             # pinned tensors; join them before anything on the CPU reads .grad
             sync_grad_transfers()
             dpo_window = getattr(self, '_dpo_metric_totals', None) is not None
-            guard = False
-            if dpo_window and (self.train_config.dpo_anchor_weight or self.train_config.dpo_sft_weight):
-                scaler = getattr(self.optimizer, 'scaler', None)
-                guard = scaler is None or not scaler.is_enabled()
-            check_grads = guard
-            if self.train_config.optimizer != 'adafactor' and self.train_config.max_grad_norm > 0:
-                check_grads = False
-                pending_grads.materialize(self.optimizer)
-                groups = self.params if isinstance(self.params[0], dict) else [{'params': self.params}]
+            label = 'DPO gradient' if dpo_window else 'training gradient'
+            pending_grads.materialize(self.optimizer)
+            scaler = getattr(self.optimizer, 'scaler', None)
+            amp = scaler is not None and scaler.is_enabled()
+            clip = self.train_config.optimizer != 'adafactor' and self.train_config.max_grad_norm > 0
+            if amp:
+                # Unscale once, including hidden stochastic accumulators and all parameter groups.
+                # AcceleratedOptimizer.step uses this same scaler's recorded overflow decision.
+                scaler.unscale_(self.optimizer.optimizer)
+            extras = getattr(self, 'training_extras', None)
+            step_extras = extras is not None and not getattr(batch, '_feedback_pair_id', None)
+            aux = getattr(getattr(extras, 'edm', None), 'aux_optimizer', None) if step_extras else None
+            if aux is not None:
+                pending_grads.materialize(aux)
+                if amp:
+                    scaler.unscale_(aux)
+                if not _finite_gradients(aux.param_groups):
+                    raise FloatingPointError('Non-finite auxiliary training gradient')
+            if (amp or not clip) and not _finite_gradients(self.optimizer.param_groups):
+                if not amp:
+                    raise FloatingPointError(f'Non-finite {label}')
+                clip = False  # GradScaler skips this update.
+            if clip:
                 norms_by_device = {}
-                for group in groups:
-                    norm = self.accelerator.clip_grad_norm_(group['params'], self.train_config.max_grad_norm)
-                    if guard:
-                        if norm is None:  # Backend owns clipping and returned no norm.
-                            check_grads = True
-                        else:
-                            norms_by_device.setdefault(norm.device, []).append(norm.detach())
-                if any(not torch.isfinite(torch.stack(norms)).all() for norms in norms_by_device.values()):
-                    raise FloatingPointError('Non-finite DPO gradient norm')
-            if check_grads:
-                # Without clipping or AMP there is no existing overflow check to reuse.
-                finite_by_device = {}
+                clip_norm = torch.nn.utils.clip_grad_norm_ if amp else self.accelerator.clip_grad_norm_
                 for group in self.optimizer.param_groups:
-                    for param in group['params']:
-                        grad, _ = pending_grads.capture(param)
-                        if grad is not None:
-                            finite_by_device.setdefault(grad.device, []).append(torch.isfinite(grad).all())
-                if any(not torch.stack(flags).all() for flags in finite_by_device.values()):
-                    raise FloatingPointError('Non-finite DPO gradient')
+                    norm = clip_norm(group['params'], self.train_config.max_grad_norm)
+                    if norm is None:
+                        if not _finite_gradients([group]):
+                            raise FloatingPointError(f'Non-finite {label}')
+                    else:
+                        norms_by_device.setdefault(norm.device, []).append(norm.detach())
+                if any(not torch.isfinite(torch.stack(norms)).all() for norms in norms_by_device.values()):
+                    raise FloatingPointError(f'Non-finite {label} norm')
             # only step if we are not accumulating
             with self.timer('optimizer_step'):
                 mark_update_commit(self, 'optimizer.step()')
@@ -2518,8 +2525,11 @@ class SDTrainer(BaseSDTrainProcess):
                 if dpo_window:
                     from toolkit.diffusion_dpo import publish_dpo_metrics
                     publish_dpo_metrics(self, defer_host=True)
-                if getattr(self, 'training_extras', None) is not None and not getattr(batch, '_feedback_pair_id', None):
-                    self.training_extras.step()
+                if step_extras:
+                    if getattr(self.optimizer, 'step_was_skipped', False):
+                        extras.edm.zero_grad()
+                    else:
+                        extras.step()
 
                 self.optimizer.zero_grad(set_to_none=True)
                 if self.adapter and isinstance(self.adapter, CustomAdapter):

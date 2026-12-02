@@ -1,6 +1,7 @@
 """Regression coverage for the independent resume-correctness review."""
 import copy
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,7 +16,8 @@ from test_rawr_stochastic_pair import paired_trainer
 
 @pytest.mark.parametrize('variant', ['fp16-export', 'learnable-snr'])
 def test_actual_review_variant_restores_complete_observed_state(variant):
-    path = Path(__file__).resolve().parents[1] / 'testing/rawr_review/evidence/variants' / f'{variant}-comparison.json'
+    default = Path(__file__).resolve().parents[1] / 'testing/rawr_review/evidence/variants'
+    path = Path(os.environ.get('AITK_RAWR_VARIANT_EVIDENCE', default)) / f'{variant}-comparison.json'
     if not path.exists():
         pytest.skip('run the local actual-trainer review variants first')
     result = json.loads(path.read_text())

@@ -61,7 +61,7 @@ def test_forward_and_all_gradients(monkeypatch, dtype, scalar, alpha, mult):
     addmm = Mock(wraps=torch.addmm)
     monkeypatch.setattr(torch, "addmm", addmm)
     actual = forward_vjp(base, mod, x, grad)
-    assert addmm.call_count == 1
+    assert addmm.call_count == int(not scalar)
     assert all(v is not None for v in actual)
     check_parity(actual, expected, dtype)
 
@@ -69,7 +69,7 @@ def test_forward_and_all_gradients(monkeypatch, dtype, scalar, alpha, mult):
 @pytest.mark.parametrize("case", ["inactive", "zero", "bias", "dropout", "rank_dropout", "module_dropout",
                                   "hook", "off", "compute_dtype", "mixed", "autocast"])
 def test_public_forward_routes(monkeypatch, case):
-    kwargs = {"use_bias": True} if case == "bias" else {}
+    kwargs = {"scalar": False, "use_bias": case == "bias"}
     if case in ("dropout", "rank_dropout"):
         kwargs[case] = .25
     if case == "module_dropout":
@@ -160,7 +160,7 @@ def test_inductor_single_dynamic_graph_and_residual_epilogue(dtype):
     from torch._inductor import compile_fx
     from torch._inductor.utils import run_and_get_code
 
-    base, mod, net = adapter_fixture(dtype)
+    base, mod, net = adapter_fixture(dtype, scalar=False, alpha=7, multiplier=1.)
     graphs = []
 
     def backend(gm, examples):

@@ -3,10 +3,11 @@ import torch
 import torch.distributed as dist
 from torch.optim import Optimizer
 from toolkit.optimizers.optimizer_utils import copy_stochastic, Auto8bitTensor, stochastic_grad_accummulation
+from toolkit.optimizers.adam8bit import Auto8bitStateMixin
 from toolkit.optimizers.pending_grads import PendingGradZeroGradMixin
 
 
-class Prodigy8bit(PendingGradZeroGradMixin, Optimizer):
+class Prodigy8bit(Auto8bitStateMixin, PendingGradZeroGradMixin, Optimizer):
     r"""
     Implements Adam with Prodigy step-sizes.
     Handles stochastic rounding for various precisions as well as stochastic gradient accumulation.
@@ -280,7 +281,10 @@ class Prodigy8bit(PendingGradZeroGradMixin, Optimizer):
                 # Take step
                 p_fp32.data.addcdiv_(exp_avg, denom, value=-dlr)
                 # apply stochastic rounding
-                copy_stochastic(p.data, p_fp32.data)
+                if p.dtype == torch.float32:
+                    p.copy_(p_fp32)
+                else:
+                    copy_stochastic(p.data, p_fp32.data)
 
             group['k'] = k + 1
 
