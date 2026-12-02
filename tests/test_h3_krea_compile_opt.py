@@ -252,10 +252,11 @@ def test_paged_convrot_releases_slot_on_checkpoint_early_stop(monkeypatch):
     # for H2D and event spies standing in for CUDA streams.
     device = torch.device("cuda:0")
     manager.manager.process_device = device
-    transfer, compute, ready, free = (Mock() for _ in range(4))
-    state = dict(depth=1, forward_clk=0, transfer_stream=transfer, w_buffers=[None],
-                 b_buffers=[None], fwd_slot_free=[free], fwd_slot_ready=[ready])
-    monkeypatch.setattr(mm, "_get_device_state", lambda _: state)
+    transfer, compute = Mock(), Mock()
+    monkeypatch.setattr(torch.cuda, "Event", Mock)
+    manager.forward_ring = mm._WeightRing(4, transfer)
+    manager.stage_forward = manager.forward_ring.demand
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda _: True)
     monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
     monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: compute)
@@ -278,10 +279,12 @@ def test_paged_convrot_releases_slot_on_checkpoint_early_stop(monkeypatch):
         return out
 
     manager._original_forward = observe
-    free.record.side_effect = lambda: released.append(layer.cr8_qdata is host)
+    for event in manager.forward_ring.free:
+        event.record.side_effect = lambda stream: released.append(layer.cr8_qdata is host)
     x = torch.randn(7, 64, requires_grad=True)
     checkpoint(layer, x, use_reentrant=False).sum().backward()
     assert entered == [True, True] and returned == [True]  # real non-reentrant early stop
     assert released == [True, True]
-    assert ready.record.call_count == transfer.wait_event.call_count == compute.wait_event.call_count == 2
+    assert sum(e.record.call_count for e in manager.forward_ring.ready) == 2
+    assert transfer.wait_event.call_count == compute.wait_event.call_count == 2
     assert layer.cr8_qdata is host and not hasattr(manager, "staged_cpu_buffers")

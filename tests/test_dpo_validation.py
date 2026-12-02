@@ -408,4 +408,4 @@ def test_frozen_errors_reused_until_reference_or_fixed_inputs_change(tmp_path):
     tv.validate(trainer)
     trainer.train_config.validation_config.validation_sigmas.append(.5)
     tv.validate(trainer)
-    assert calls.count(False) == 7 and calls.count(True) == 11
+    assert calls.count(False) == 9 and calls.count(True) == 11

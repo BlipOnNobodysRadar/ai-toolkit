@@ -7,6 +7,10 @@ I simply modified it to work with a memory management model and with AI Toolkit'
 """
 
 import os
+import warnings
+from contextlib import contextmanager
+from functools import partial
+from types import SimpleNamespace
 
 import torch
 import torch.nn as nn
@@ -19,11 +23,9 @@ if TYPE_CHECKING:
 
 # --- Per-device global state registry ---
 _DEVICE_STATE = {}
+PREFETCH_MIN_BYTES = 4 * 1024 * 1024
 
-# How many layers deep to prefetch weights. The old ping-pong used 2 slots, which
-# only lets one transfer overlap one compute (1-deep). A deeper ring lets Python
-# enqueue several layers ahead so the H2D stream stays saturated instead of
-# stalling on a per-layer sync. Override with AI_TOOLKIT_OFFLOAD_DEPTH.
+# Depth of the original on-demand staging rings.
 PIPELINE_DEPTH = int(os.environ.get("AI_TOOLKIT_OFFLOAD_DEPTH", "4"))
 
 
@@ -39,25 +41,16 @@ def _get_device_state(device: torch.device):
         return _DEVICE_STATE[device]
 
     if device not in _DEVICE_STATE:
-        d = max(2, PIPELINE_DEPTH)
+        d = max(4, PIPELINE_DEPTH)
         with torch.cuda.device(device):
+            transfer = torch.cuda.Stream(device=device)
             _DEVICE_STATE[device] = {
                 "depth": d,
                 # streams
-                "transfer_stream": torch.cuda.Stream(device=device),
+                "transfer_stream": transfer,
                 "transfer_grad_stream": torch.cuda.Stream(device=device),
-                # forward weight ring: slot_ready = H2D done, slot_free = compute
-                # that consumed the slot done (so it can be overwritten).
-                "w_buffers": [None] * d,
-                "b_buffers": [None] * d,
-                "fwd_slot_ready": [torch.cuda.Event() for _ in range(d)],
-                "fwd_slot_free": [torch.cuda.Event() for _ in range(d)],
-                "forward_clk": 0,
-                # backward weight ring (re-fetch for grad-input).
-                "w_bwd_buffers": [None] * d,
-                "bwd_slot_ready": [torch.cuda.Event() for _ in range(d)],
-                "bwd_slot_free": [torch.cuda.Event() for _ in range(d)],
-                "backward_clk": 0,
+                "forward": _WeightRing(d, transfer),
+                "backward": _WeightRing(d, transfer),
                 # backward grad-staging ring (device-side grads -> CPU).
                 "w_grad_buffers": [None] * d,
                 "b_grad_buffers": [None] * d,
@@ -67,55 +60,197 @@ def _get_device_state(device: torch.device):
     return _DEVICE_STATE[device]
 
 
-# ---- ring-buffer staging helpers -----------------------------------------
-#
-# Each transfer waits only on the event for the *specific slot* it is about to
-# overwrite (the compute that used that slot D layers ago), not on a single
-# global "compute started" event. With D slots that prior compute is long done,
-# so the transfer stream never actually stalls and stays D layers ahead of
-# compute. This is the deeper-pipeline + relaxed-dependency change in one.
+def _compute_dtype(x):
+    return x.dtype if x.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
 
 
-def _stage_forward_weight(state, device, materialize, weight_cpu, bias_cpu):
-    """H2D the next forward weight (+bias) into its ring slot; return (idx, w, b).
-    Caller runs compute, then calls _release_forward_slot(state, idx)."""
-    d = state["depth"]
-    idx = state["forward_clk"]
-    state["forward_clk"] = (idx + 1) % d
-    ts = state["transfer_stream"]
-    with torch.cuda.stream(ts):
-        ts.wait_event(state["fwd_slot_free"][idx])
-        state["w_buffers"][idx] = materialize(weight_cpu, device)
-        state["b_buffers"][idx] = (
-            bias_cpu.to(device, non_blocking=True) if bias_cpu is not None else None
-        )
-        state["fwd_slot_ready"][idx].record()
-    torch.cuda.current_stream().wait_event(state["fwd_slot_ready"][idx])
-    return idx, state["w_buffers"][idx], state["b_buffers"][idx]
+def _linear_weight(cpu, device, dtype):
+    weight = cpu.to(device, non_blocking=True)
+    if _is_quantized_tensor(cpu):
+        try:
+            weight = weight.dequantize()
+        except torch.OutOfMemoryError:
+            raise
+        except Exception:
+            weight = weight.to(torch.float32)
+        weight = weight.to(dtype)
+    return weight
 
 
-def _release_forward_slot(state, idx):
-    # Slot is reusable once the compute stream finishes the op that read it.
-    state["fwd_slot_free"][idx].record()
+class _WeightRing:
+    """One directional FIFO on the copy stream. A prediction occupies an ordinary evictable slot."""
+
+    __slots__ = ("depth", "stream", "ready", "free", "values", "cursor", "pending", "pending_slot")
+
+    def __init__(self, depth, stream):
+        self.depth = depth
+        self.stream = stream
+        self.ready = [torch.cuda.Event() for _ in range(depth)]
+        self.free = [torch.cuda.Event() for _ in range(depth)]
+        self.values = [None] * depth
+        self.cursor = 0
+        self.pending = None
+        self.pending_slot = -1
+
+    def discard(self):
+        if self.pending is not None:
+            # No consumer has seen this copy. Reuse on its allocating stream is safe.
+            self.values[self.pending_slot] = None
+            self.pending_slot = -1
+            self.pending = None
+
+    def put(self, copy, sources, dtype, backward):
+        i = self.cursor
+        self.cursor = (i + 1) % self.depth
+        if self.pending_slot == i:
+            self.discard()
+        with torch.cuda.stream(self.stream), torch.no_grad():
+            self.stream.wait_event(self.free[i])
+            self.values[i] = None
+            self.values[i] = copy(sources, dtype, backward)
+            self.ready[i].record(self.stream)
+        return i
+
+    @contextmanager
+    def demand(self, copy, sources, dtype, backward, compute):
+        try:
+            i = self.put(copy, sources, dtype, backward)
+        except torch.OutOfMemoryError:
+            if self.pending is None:
+                raise
+            # A branch may skip a large prediction and visit demand-only layers.
+            # Release that allocation before retrying this required transfer.
+            self.discard()
+            i = self.put(copy, sources, dtype, backward)
+        compute.wait_event(self.ready[i])
+        try:
+            yield i, self.values[i]
+        except BaseException:
+            self.discard()
+            raise
+        finally:
+            self.free[i].record(compute)
+
+    @contextmanager
+    def lookahead(self, copy, sources, dtype, backward, compute, entry):
+        if self.pending is entry and entry.matches(sources):
+            i = self.pending_slot
+            self.pending_slot = -1
+            self.pending = None
+        else:
+            self.discard()
+            i = self.put(copy, sources, dtype, backward)
+        try:
+            compute.wait_event(self.ready[i])
+            successor = entry.plan[entry.index + 1]
+            if successor is not None and successor.enabled:
+                # Stamp before enqueue so changes while the copy is in flight miss.
+                successor.versions = (successor.slab._version if successor.slab is not None else
+                                      tuple(t._version for t in successor.tensors))
+                try:
+                    slot = self.put(successor.copy, successor.sources, dtype, backward)
+                except torch.OutOfMemoryError:
+                    # Required work still fits. The successor can stage on demand.
+                    pass
+                else:
+                    self.pending, self.pending_slot = successor, slot
+            yield i, self.values[i]
+        except BaseException:
+            self.discard()
+            raise
+        finally:
+            self.free[i].record(compute)
 
 
-def _stage_backward_weight(state, device, materialize, weight_cpu):
-    """H2D the next backward weight into its ring slot; return (idx, w).
-    Caller runs grad-input compute, then _release_backward_weight_slot."""
-    d = state["depth"]
-    idx = state["backward_clk"]
-    state["backward_clk"] = (idx + 1) % d
-    ts = state["transfer_stream"]
-    with torch.cuda.stream(ts):
-        ts.wait_event(state["bwd_slot_free"][idx])
-        state["w_bwd_buffers"][idx] = materialize(weight_cpu)
-        state["bwd_slot_ready"][idx].record()
-    torch.cuda.current_stream().wait_event(state["bwd_slot_ready"][idx])
-    return idx, state["w_bwd_buffers"][idx]
+class _AheadEntry:
+    """Attach-time index into a flat forward or reverse plan of large frozen transfers."""
+
+    __slots__ = ("plan", "index", "copy", "sources", "tensors", "versions", "enabled", "slab")
+
+    def __init__(self, plan, layer, sources):
+        self.plan = plan
+        self.index = len(plan)
+        self.slab = getattr(layer, "packed", None)
+        self.copy = layer.materialize if self.slab is None else layer.copy_slab
+        # Detached aliases retain the bound storage even if a registration's .data
+        # is replaced. In-place writes share their version counters.
+        self.sources = ((self.slab,) if self.slab is not None else
+                        tuple(t.detach() if t is not None else None for t in sources))
+        self.tensors = tuple(t for t in self.sources if t is not None)
+        self.versions = ()
+        self.enabled = True
+
+    def retire(self):
+        self.enabled = False
+        self.slab = None
+        self.sources = self.tensors = ()
+
+    def matches(self, live):
+        # Only a predicted large frozen layer pays this guard. Checkpoint-saved
+        # aliases may be different Python objects over exactly the same storage.
+        if self.slab is not None:
+            return live[0] is self.slab and self.slab._version == self.versions
+        if len(live) != len(self.sources):
+            self.retire()
+            return False
+        for actual, bound in zip(live, self.sources):
+            if actual is None or bound is None:
+                if actual is bound:
+                    continue
+            elif (not actual.requires_grad and actual.data_ptr() == bound.data_ptr()
+                  and actual.dtype == bound.dtype and actual.shape == bound.shape and actual.is_contiguous()):
+                continue
+            self.retire()
+            return False
+        return all(t._version == v for t, v in zip(self.tensors, self.versions))
 
 
-def _release_backward_weight_slot(state, idx):
-    state["bwd_slot_free"][idx].record()
+def _bind_lookahead(layers):
+    # Registration order is a hint. Branches, skipped layers and replay can evict
+    # any prediction. Neither a root hook nor a graph-task callback is required.
+    for backward in (False, True):
+        plan = []
+        for layer in (reversed(layers) if backward else layers):
+            if backward and not layer.backward_transfer:
+                continue
+            sources = layer.sources(backward)
+            weights = sources if backward else sources[:-1]
+            if not any(t is not None and t.nbytes >= PREFETCH_MIN_BYTES for t in weights):
+                continue
+            if any(t is not None and (type(t) not in (torch.Tensor, nn.Parameter) or t.requires_grad
+                   or t.device.type != "cpu" or not t.is_contiguous() or torch.is_inference(t)
+                   or not t.is_pinned()) for t in sources):
+                continue
+            entry = _AheadEntry(plan, layer, sources)
+            if backward:
+                layer.ahead_backward = entry
+                layer.stage_backward = partial(layer.backward_ring.lookahead, entry=entry)
+            else:
+                layer.ahead_forward = entry
+                layer.stage_forward = partial(layer.forward_ring.lookahead, entry=entry)
+            plan.append(entry)
+        plan.append(None)  # no prediction across the end of a pass
+
+
+def _dense_slot(state, device, layer, dtype, weight, bias, backward, compute):
+    sources = (weight,) if backward else (weight, bias)
+    if layer is not None:
+        stage = layer.stage_backward if backward else layer.stage_forward
+        return stage(layer.materialize, sources, dtype, backward, compute)
+    # Also support direct calls to the bouncing autograd Functions.
+    def copy(tensors, dt, bwd):
+        return _dense_values(tensors, dt, bwd, device)
+
+    ring = state["backward" if backward else "forward"]
+    return ring.demand(copy, sources, dtype, backward, compute)
+
+
+def _dense_values(sources, dtype, backward, device):
+    weight = _linear_weight(sources[0], device, dtype)
+    if backward:
+        return (weight,)
+    bias = sources[1]
+    return weight, bias.to(device, non_blocking=True) if bias is not None else None
 
 
 def _match_param_layout(grad, param):
@@ -137,7 +272,7 @@ def _reads_grad_on_return(param):
     )
 
 
-def _stage_grads_to_cpu(state, idx, grad_w_gpu, grad_b_gpu, weight_param, bias_param):
+def _stage_grads_to_cpu(state, idx, grad_w_gpu, grad_b_gpu, weight_param, bias_param, compute):
     """Copy freshly-computed device grads (in staging slot idx) to CPU on the
     grad stream, overlapping the next H2D. Returns (grad_w_cpu, grad_b_cpu).
 
@@ -164,7 +299,7 @@ def _stage_grads_to_cpu(state, idx, grad_w_gpu, grad_b_gpu, weight_param, bias_p
         grad_w_gpu = state["w_grad_buffers"][idx] = _match_param_layout(grad_w_gpu, weight_param)
     if grad_b_gpu is not None:
         grad_b_gpu = state["b_grad_buffers"][idx] = _match_param_layout(grad_b_gpu, bias_param)
-    state["grad_compute_done"][idx].record()  # on the compute stream
+    state["grad_compute_done"][idx].record(compute)  # on the compute stream
     grad_w_cpu = grad_b_cpu = None
     with torch.cuda.stream(gs):
         gs.wait_event(state["grad_compute_done"][idx])
@@ -172,7 +307,7 @@ def _stage_grads_to_cpu(state, idx, grad_w_gpu, grad_b_gpu, weight_param, bias_p
             grad_w_cpu = grad_w_gpu.to("cpu", non_blocking=True)
         if grad_b_gpu is not None:
             grad_b_cpu = grad_b_gpu.to("cpu", non_blocking=True)
-        state["grad_xfer_done"][idx].record()
+        state["grad_xfer_done"][idx].record(gs)
     if (grad_w_cpu is not None and (weight_param.grad is not None or _reads_grad_on_return(weight_param))) or (
         grad_b_cpu is not None and (bias_param.grad is not None or _reads_grad_on_return(bias_param))
     ):
@@ -189,6 +324,9 @@ def sync_grad_transfers():
     memory-managed parameter (grad clipping, optimizer step). No-op when no
     offloading is active."""
     for state in _DEVICE_STATE.values():
+        if "forward" in state:
+            state["forward"].discard()
+            state["backward"].discard()
         stream = state.get("transfer_grad_stream")
         if stream is not None:
             stream.synchronize()
@@ -255,31 +393,41 @@ def _pin_inner_tensors(t: torch.Tensor) -> None:
             and inner.device.type == "cpu"
             and not inner.is_pinned()
         ):
-            try:
-                setattr(t, name, inner.pin_memory())
-            except Exception:
-                pass
+            setattr(t, name, _pin_leaf(inner))
+
+
+def _pin_leaf(t):
+    if t.is_pinned() or not t.numel():
+        return t
+    try:
+        return t.pin_memory()
+    except RuntimeError as exc:
+        warnings.warn(f"Layer offloading is using pageable CPU storage: {exc}", RuntimeWarning)
+        return t
+
+
+def _pinned_ostris_source(t):
+    """An Ostris DMA must either have a pinned source or surface the allocation error."""
+    if t.device.type != "cpu":
+        t = t.to("cpu")
+    if t.numel() and not t.is_pinned():
+        t = t.pin_memory()
+        if not t.is_pinned():
+            raise RuntimeError("Ostris H2D staging requires pinned CPU memory")
+    return t
 
 
 def _ensure_cpu_pinned(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
     if t is None:
         return None
     if t.device.type != "cpu":
-        try:
-            t = t.to("cpu", copy=True)
-        except Exception:
-            t = t.to("cpu")
-    # Quantized wrappers can't be pin_memory()'d directly, but pinning their
-    # inner storage gives the same async-transfer benefit.
-    if _is_quantized_tensor(t):
-        if torch.cuda.is_available():
-            _pin_inner_tensors(t)
-        return t
+        t = t.to("cpu")
     if torch.cuda.is_available():
-        try:
-            t = t.pin_memory()
-        except RuntimeError:
-            pass
+        if hasattr(t, "__tensor_flatten__"):
+            _pin_inner_tensors(t)
+        else:
+            # Packed int8/uint8 codes are ordinary pinnable storage too.
+            t = _pin_leaf(t)
     return t
 
 
@@ -340,34 +488,15 @@ def _move_params_to_cpu_and_pin(module: nn.Module):
 
 class _BouncingLinearFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight_cpu, bias_cpu, device: torch.device):
+    def forward(ctx, x, weight_cpu, bias_cpu, device: torch.device, layer=None):
         # choose compute dtype to match activations
-        target_dtype = (
-            x.dtype
-            if x.dtype in (torch.bfloat16, torch.float16, torch.float32)
-            else torch.bfloat16
-        )
-
-        # GPU-side dequant/cast for quantized; float path unchanged
-        def _materialize_linear_weight(cpu_w, dev):
-            if _is_quantized_tensor(cpu_w):
-                # move quantized wrapper to GPU -> dequantize on GPU -> cast on GPU
-                w_q_gpu = cpu_w.to(dev, non_blocking=True)
-                try:
-                    w_fp_gpu = w_q_gpu.dequantize()
-                except Exception:
-                    w_fp_gpu = w_q_gpu.to(dtype=torch.float32, non_blocking=True)
-                if w_fp_gpu.dtype != target_dtype:
-                    w_fp_gpu = w_fp_gpu.to(target_dtype, non_blocking=True)
-                return w_fp_gpu
-            # float path (preserve original behavior: NO dtype cast)
-            w_gpu = cpu_w.to(dev, non_blocking=True)
-            return w_gpu
+        target_dtype = _compute_dtype(x)
+        ctx.layer = layer
 
         if device.type != "cuda":
             out = F.linear(
                 x.to("cpu"),
-                _materialize_linear_weight(weight_cpu, torch.device("cpu")),
+                _linear_weight(weight_cpu, torch.device("cpu"), target_dtype),
                 bias_cpu,
             )
             # same frozen-base rule as the CUDA branch below: x is only read for grad_weight
@@ -382,17 +511,15 @@ class _BouncingLinearFn(torch.autograd.Function):
             # compute happens on the staged device and the output stays there
             x = x.to(device, non_blocking=True)
 
-        state = _get_device_state(device)
+        state = layer.state if layer is not None else _get_device_state(device)
         # the guard makes current_stream() (used by the staging helpers' event
         # waits/records) resolve to the process device; without it they hit
         # device 0's streams when training on another gpu and nothing orders
         # the H2D against the compute
         with torch.cuda.device(device):
-            idx, w_gpu, b_gpu = _stage_forward_weight(
-                state, device, _materialize_linear_weight, weight_cpu, bias_cpu
-            )
-            out = F.linear(x, w_gpu, b_gpu)
-            _release_forward_slot(state, idx)
+            with _dense_slot(state, device, layer, target_dtype, weight_cpu, bias_cpu,
+                             False, torch.cuda.current_stream()) as (_, (w_gpu, b_gpu)):
+                out = F.linear(x, w_gpu, b_gpu)
 
         # x is read in backward only for grad_weight, which a frozen or quantized base skips (backward's need_w);
         # saving it anyway kept every frozen base input alive until its backward, as native linear does not.
@@ -440,35 +567,19 @@ class _BouncingLinearFn(torch.autograd.Function):
                 if (bias_cpu is not None and getattr(bias_cpu, "requires_grad", False))
                 else None
             )
-            return grad_input.to(grad_out.device), grad_weight, grad_bias, None
+            return (grad_input.to(grad_out.device), grad_weight, grad_bias, None, None)[:len(ctx.needs_input_grad)]
 
-        state = _get_device_state(device)
+        state = ctx.layer.state if ctx.layer is not None else _get_device_state(device)
 
-        # GPU-side dequant/cast for quantized; float path unchanged
-        def _materialize_for_bwd(cpu_w):
-            if _is_quantized_tensor(cpu_w):
-                w_q_gpu = cpu_w.to(device, non_blocking=True)
-                try:
-                    w_fp_gpu = w_q_gpu.dequantize()
-                except Exception:
-                    w_fp_gpu = w_q_gpu.to(dtype=torch.float32, non_blocking=True)
-                if w_fp_gpu.dtype != target_dtype:
-                    w_fp_gpu = w_fp_gpu.to(target_dtype, non_blocking=True)
-                return w_fp_gpu
-            # float path (preserve original behavior: NO dtype cast)
-            w = cpu_w.to(device, non_blocking=True)
-            return w
-
-        idx, w_bwd = _stage_backward_weight(
-            state, device, _materialize_for_bwd, weight_cpu
-        )
-
-        # grad wrt input (GPU). Explicit casts: under autocast the forward computed in bf16 (grad_out is bf16) while
-        # backward runs without autocast and the float path stages the weight uncast, so grad_out, w_bwd and x can
-        # differ in dtype. Every cast is a no-op when nothing is autocast.
-        go = grad_out.to(dtype=target_dtype)
-        grad_input = go @ w_bwd.to(go.dtype)
-        _release_backward_weight_slot(state, idx)
+        compute = torch.cuda.current_stream(device)
+        with torch.cuda.device(device), _dense_slot(
+            state, device, ctx.layer, target_dtype, weight_cpu, None, True, compute
+        ) as (idx, (w_bwd,)):
+            # grad wrt input (GPU). Explicit casts: under autocast the forward computed in bf16 (grad_out is bf16) while
+            # backward runs without autocast and the float path stages the weight uncast, so grad_out, w_bwd and x can
+            # differ in dtype. Every cast is a no-op when nothing is autocast.
+            go = grad_out.to(dtype=target_dtype)
+            grad_input = go @ w_bwd.to(go.dtype)
 
         # compute grads if float masters exist (frozen/quantized bases skip this)
         grad_weight = None
@@ -480,19 +591,20 @@ class _BouncingLinearFn(torch.autograd.Function):
         need_b = bias_cpu is not None and getattr(bias_cpu, "requires_grad", False)
         if need_w or need_b:
             # ensure the prior grad D2H using this staging slot finished
-            torch.cuda.current_stream().wait_event(state["grad_xfer_done"][idx])
-            w_grad_gpu = b_grad_gpu = None
-            if need_w:
-                w_grad_gpu = grad_out.flatten(0, -2).T @ x.flatten(0, -2).to(grad_out.dtype)
-                state["w_grad_buffers"][idx] = w_grad_gpu
-            if need_b:
-                b_grad_gpu = grad_out.sum(dim=tuple(range(grad_out.ndim - 1)))
-                state["b_grad_buffers"][idx] = b_grad_gpu
-            grad_weight, grad_bias = _stage_grads_to_cpu(
-                state, idx, w_grad_gpu, b_grad_gpu, *ctx.params
-            )
+            with torch.cuda.device(device):
+                compute.wait_event(state["grad_xfer_done"][idx])
+                w_grad_gpu = b_grad_gpu = None
+                if need_w:
+                    w_grad_gpu = grad_out.flatten(0, -2).T @ x.flatten(0, -2).to(grad_out.dtype)
+                    state["w_grad_buffers"][idx] = w_grad_gpu
+                if need_b:
+                    b_grad_gpu = grad_out.sum(dim=tuple(range(grad_out.ndim - 1)))
+                    state["b_grad_buffers"][idx] = b_grad_gpu
+                grad_weight, grad_bias = _stage_grads_to_cpu(
+                    state, idx, w_grad_gpu, b_grad_gpu, *ctx.params, compute
+                )
 
-        return grad_input.to(dtype=grad_out.dtype), grad_weight, grad_bias, None
+        return (grad_input.to(dtype=grad_out.dtype), grad_weight, grad_bias, None, None)[:len(ctx.needs_input_grad)]
 
 
 class _BouncingConv2dFn(torch.autograd.Function):
@@ -507,32 +619,15 @@ class _BouncingConv2dFn(torch.autograd.Function):
         padding: Tuple[int, int],
         dilation: Tuple[int, int],
         groups: int,
+        layer=None,
     ):
-        target_dtype = (
-            x.dtype
-            if x.dtype in (torch.bfloat16, torch.float16, torch.float32)
-            else torch.bfloat16
-        )
-
-        # GPU-side dequant/cast for quantized; float path unchanged
-        def _materialize_conv_weight(cpu_w, dev):
-            if _is_quantized_tensor(cpu_w):
-                w_q_gpu = cpu_w.to(dev, non_blocking=True)
-                try:
-                    w_fp_gpu = w_q_gpu.dequantize()
-                except Exception:
-                    w_fp_gpu = w_q_gpu.to(dtype=torch.float32, non_blocking=True)
-                if w_fp_gpu.dtype != target_dtype:
-                    w_fp_gpu = w_fp_gpu.to(target_dtype, non_blocking=True)
-                return w_fp_gpu
-            # float path (preserve original behavior: NO dtype cast)
-            w_gpu = cpu_w.to(dev, non_blocking=True)
-            return w_gpu
+        target_dtype = _compute_dtype(x)
+        ctx.layer = layer
 
         if device.type != "cuda":
             out = F.conv2d(
                 x.to("cpu"),
-                _materialize_conv_weight(weight_cpu, torch.device("cpu")),
+                _linear_weight(weight_cpu, torch.device("cpu"), target_dtype),
                 bias_cpu,
                 stride,
                 padding,
@@ -551,14 +646,12 @@ class _BouncingConv2dFn(torch.autograd.Function):
             # _BouncingLinearFn.forward
             x = x.to(device, non_blocking=True)
 
-        state = _get_device_state(device)
+        state = layer.state if layer is not None else _get_device_state(device)
         # device guard: see _BouncingLinearFn.forward
         with torch.cuda.device(device):
-            idx, w_gpu, b_gpu = _stage_forward_weight(
-                state, device, _materialize_conv_weight, weight_cpu, bias_cpu
-            )
-            out = F.conv2d(x, w_gpu, b_gpu, stride, padding, dilation, groups)
-            _release_forward_slot(state, idx)
+            with _dense_slot(state, device, layer, target_dtype, weight_cpu, bias_cpu,
+                             False, torch.cuda.current_stream()) as (_, (w_gpu, b_gpu)):
+                out = F.conv2d(x, w_gpu, b_gpu, stride, padding, dilation, groups)
 
         # frozen/quantized bases never read x in backward: see _BouncingLinearFn.forward (conv2d_input needs only
         # its shape)
@@ -630,43 +723,28 @@ class _BouncingConv2dFn(torch.autograd.Function):
                 None,
                 None,
                 None,
+                None,
+            )[:len(ctx.needs_input_grad)]
+
+        state = ctx.layer.state if ctx.layer is not None else _get_device_state(device)
+
+        compute = torch.cuda.current_stream(device)
+        with torch.cuda.device(device), _dense_slot(
+            state, device, ctx.layer, target_dtype, weight_cpu, None, True, compute
+        ) as (idx, (w_bwd,)):
+            from torch.nn.grad import conv2d_input, conv2d_weight  # type: ignore
+
+            # explicit casts, see _BouncingLinearFn.backward (autocast does not cover convolution_backward)
+            go = grad_out.to(dtype=target_dtype)
+            grad_input = conv2d_input(
+                ctx.x_shape,
+                w_bwd.to(go.dtype),
+                go,
+                stride=stride,
+                padding=padding,
+                dilation=dilation,
+                groups=groups,
             )
-
-        state = _get_device_state(device)
-
-        # GPU-side dequant/cast for quantized; float path unchanged
-        def _materialize_for_bwd(cpu_w):
-            if _is_quantized_tensor(cpu_w):
-                w_q_gpu = cpu_w.to(device, non_blocking=True)
-                try:
-                    w_fp_gpu = w_q_gpu.dequantize()
-                except Exception:
-                    w_fp_gpu = w_q_gpu.to(dtype=torch.float32, non_blocking=True)
-                if w_fp_gpu.dtype != target_dtype:
-                    w_fp_gpu = w_fp_gpu.to(target_dtype, non_blocking=True)
-                return w_fp_gpu
-            # float path (preserve original behavior: NO dtype cast)
-            w = cpu_w.to(device, non_blocking=True)
-            return w
-
-        idx, w_bwd = _stage_backward_weight(
-            state, device, _materialize_for_bwd, weight_cpu
-        )
-
-        from torch.nn.grad import conv2d_input, conv2d_weight  # type: ignore
-
-        # explicit casts, see _BouncingLinearFn.backward (autocast does not cover convolution_backward)
-        go = grad_out.to(dtype=target_dtype)
-        grad_input = conv2d_input(
-            ctx.x_shape,
-            w_bwd.to(go.dtype),
-            go,
-            stride=stride,
-            padding=padding,
-            dilation=dilation,
-            groups=groups,
-        )
-        _release_backward_weight_slot(state, idx)
 
         # Compute heavy grads on GPU into staging buffers (frozen bases skip this)
         grad_weight = None
@@ -677,25 +755,26 @@ class _BouncingConv2dFn(torch.autograd.Function):
         )
         need_b = bias_cpu is not None and getattr(bias_cpu, "requires_grad", False)
         if need_w or need_b:
-            torch.cuda.current_stream().wait_event(state["grad_xfer_done"][idx])
-            w_grad_gpu = b_grad_gpu = None
-            if need_w:
-                w_grad_gpu = conv2d_weight(
-                    x.to(grad_out.dtype),
-                    weight_cpu.shape,
-                    grad_out,
-                    stride=stride,
-                    padding=padding,
-                    dilation=dilation,
-                    groups=groups,
+            with torch.cuda.device(device):
+                compute.wait_event(state["grad_xfer_done"][idx])
+                w_grad_gpu = b_grad_gpu = None
+                if need_w:
+                    w_grad_gpu = conv2d_weight(
+                        x.to(grad_out.dtype),
+                        weight_cpu.shape,
+                        grad_out,
+                        stride=stride,
+                        padding=padding,
+                        dilation=dilation,
+                        groups=groups,
+                    )
+                    state["w_grad_buffers"][idx] = w_grad_gpu
+                if need_b:
+                    b_grad_gpu = grad_out.sum(dim=(0, 2, 3))
+                    state["b_grad_buffers"][idx] = b_grad_gpu
+                grad_weight, grad_bias = _stage_grads_to_cpu(
+                    state, idx, w_grad_gpu, b_grad_gpu, *ctx.params, compute
                 )
-                state["w_grad_buffers"][idx] = w_grad_gpu
-            if need_b:
-                b_grad_gpu = grad_out.sum(dim=(0, 2, 3))
-                state["b_grad_buffers"][idx] = b_grad_gpu
-            grad_weight, grad_bias = _stage_grads_to_cpu(
-                state, idx, w_grad_gpu, b_grad_gpu, *ctx.params
-            )
 
         return (
             grad_input.to(dtype=grad_out.dtype),
@@ -706,10 +785,13 @@ class _BouncingConv2dFn(torch.autograd.Function):
             None,
             None,
             None,
-        )
+            None,
+        )[:len(ctx.needs_input_grad)]
 
 
 class BaseLayerMemoryManager:
+    backward_transfer = True
+
     def __init__(
         self,
         module: nn.Module,
@@ -717,6 +799,21 @@ class BaseLayerMemoryManager:
     ):
         self.module: nn.Module = module
         self.manager: "MemoryManager" = manager
+
+        self.state = manager.state
+        self.forward_ring = self.state["forward"] if self.state else None
+        self.backward_ring = self.state["backward"] if self.state else None
+        self.ahead_forward = self.ahead_backward = None
+        self.stage_forward = self.forward_ring.demand if self.state else None
+        self.stage_backward = self.backward_ring.demand if self.state else None
+
+    def sources(self, backward):
+        if backward:
+            return (self.module.weight,)
+        return self.module.weight, self.module.bias
+
+    def materialize(self, sources, dtype, backward):
+        return _dense_values(sources, dtype, backward, self.manager.process_device)
 
     @classmethod
     def attach(cls, module: nn.Module, manager: "MemoryManager"):
@@ -792,7 +889,7 @@ class LinearLayerMemoryManager(BaseLayerMemoryManager):
             device = self.manager.process_device
 
             # NOTE: do NOT move params to device here; autograd fn streams & bounces them
-            return _BouncingLinearFn.apply(x, weight_cpu, bias_cpu, device)
+            return _BouncingLinearFn.apply(x, weight_cpu, bias_cpu, device, self)
 
         if hasattr(self.module, "ara_lora_ref"):
             self.module.ara_lora_ref().org_forward = _mm_forward
@@ -800,6 +897,32 @@ class LinearLayerMemoryManager(BaseLayerMemoryManager):
             self.module.forward = _mm_forward
         
         self.module._memory_management_device = self.manager.process_device
+
+
+class _BouncingFP8Fn(torch.autograd.Function):
+    """Use the native dynamic-FP8 forward and VJP, staging its two saved CPU tensors together."""
+
+    @staticmethod
+    def forward(ctx, x, host_bias, staged_bias, weight, scale, host_weight, host_scale, layer):
+        from toolkit.util.dynamic_fp8_quant import _FrozenFP8Linear
+        ctx.layer, ctx.dtype = layer, x.dtype
+        ctx.bias_device = host_bias.device if host_bias is not None else None
+        return _FrozenFP8Linear.forward(ctx, x, weight, scale, staged_bias, host_weight, host_scale)
+
+    @staticmethod
+    def backward(ctx, grad):
+        from toolkit.util.dynamic_fp8_quant import _FrozenFP8Linear
+        dx = db = None
+        if ctx.needs_input_grad[0]:
+            layer = ctx.layer
+            with torch.cuda.device(layer.manager.process_device), layer.stage(
+                ctx.saved_tensors, ctx.dtype, True, torch.cuda.current_stream()
+            ) as (staged, _):
+                native = SimpleNamespace(saved_tensors=staged, needs_input_grad=(True, False, False, False))
+                dx = _FrozenFP8Linear.backward(native, grad)[0]
+        if ctx.needs_input_grad[1]:
+            db = grad.sum_to_size(grad.shape[-1]).to(ctx.bias_device)
+        return dx, db, None, None, None, None, None, None
 
 
 class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
@@ -822,22 +945,20 @@ class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
     ):
         super().__init__(module, manager)
 
-        # 1) Move quantized buffers + bias to CPU and pin for fast async H2D
-        with torch.no_grad():
-            for name, buf in list(module._buffers.items()):
-                if buf is None:
-                    continue
-                if buf.device.type != "cpu":
-                    buf = buf.to("cpu")
-                if torch.cuda.is_available() and not buf.is_pinned():
-                    try:
-                        buf = buf.pin_memory()
-                    except RuntimeError:
-                        pass
-                module._buffers[name] = buf
-            bias = module._parameters.get("bias", None)
-            if bias is not None:
-                bias.data = _ensure_cpu_pinned(bias.data).detach()
+        # Allocate packed pinned storage directly, avoiding a second full set of
+        # individually pinned weights in the host caching allocator.
+        self.packed = None
+        if module in manager.packable:
+            self.pack()
+        if self.packed is None:
+            pin = _pinned_ostris_source if manager.process_device.type == "cuda" else _ensure_cpu_pinned
+            with torch.no_grad():
+                for name, buf in module._buffers.items():
+                    if buf is not None:
+                        module._buffers[name] = pin(buf)
+                bias = module._parameters.get("bias")
+                if bias is not None:
+                    bias.data = pin(bias.data).detach()
 
         # 2) Hijack forward
         if hasattr(self.module, "ara_lora_ref"):
@@ -845,6 +966,9 @@ class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
             self._original_forward = getattr(self.module.ara_lora_ref(), "org_forward")
         else:
             self._original_forward = getattr(self.module, "forward")
+
+        from toolkit.util.ostris_quant import OstrisLinear
+        self._native_forward = OstrisLinear.forward
 
         def _mm_forward(x, *args, **kwargs):
             # ensure we only use expected signature (Linear: x)
@@ -856,17 +980,28 @@ class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
             if device.type != "cuda":
                 return self._original_forward(x)
 
+            # Native dynamic FP8 needs only these two named buffers and bias.
+            # Avoid building the dictionaries used to swap ConvRot registrations.
+            if self.backward_transfer:
+                weight, scale, bias = module.weight_fp8, module.weight_scale, module.bias
+                if (weight.device.type == scale.device.type == "cpu"
+                        and (bias is None or bias.device.type == "cpu")):
+                    if x.device != device:
+                        x = x.to(device, non_blocking=True)
+                    with torch.cuda.device(device), self.stage(
+                        (weight, scale, bias), x.dtype, False, torch.cuda.current_stream()
+                    ) as ((gpu_weight, gpu_scale, gpu_bias), _):
+                        return _BouncingFP8Fn.apply(
+                            x, bias, gpu_bias, gpu_weight, gpu_scale, weight, scale, self
+                        )
+
             cpu_bufs = {
                 n: b
                 for n, b in module._buffers.items()
                 if b is not None and b.device.type == "cpu"
             }
             bias = module._parameters.get("bias", None)
-            bias_cpu = (
-                bias.data
-                if bias is not None and bias.data.device.type == "cpu"
-                else None
-            )
+            bias_cpu = bias if bias is not None and bias.device.type == "cpu" else None
             if not cpu_bufs and bias_cpu is None:
                 # already resident on device
                 return self._original_forward(x)
@@ -876,61 +1011,41 @@ class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
                 # _BouncingLinearFn.forward
                 x = x.to(device, non_blocking=True)
 
-            state = _get_device_state(device)
-            d = state["depth"]
-            idx = state["forward_clk"]
-            state["forward_clk"] = (idx + 1) % d
-            ts = state["transfer_stream"]
-            # the guard makes current_stream() resolve to the process device and
-            # keeps that device's context active for the quantizer's triton
-            # kernels (nothing sets the global current device, so it is 0 even
-            # when training on another gpu)
+            sources = (*cpu_bufs.values(), bias if bias_cpu is not None else None)
             with torch.cuda.device(device):
-                with torch.cuda.stream(ts):
-                    ts.wait_event(state["fwd_slot_free"][idx])
-                    gpu_bufs = {
-                        n: b.to(device, non_blocking=True) for n, b in cpu_bufs.items()
-                    }
-                    gpu_bias = (
-                        bias_cpu.to(device, non_blocking=True)
-                        if bias_cpu is not None
-                        else None
-                    )
-                    state["w_buffers"][idx] = gpu_bufs
-                    state["b_buffers"][idx] = gpu_bias
-                    state["fwd_slot_ready"][idx].record()
                 compute_stream = torch.cuda.current_stream()
-                compute_stream.wait_event(state["fwd_slot_ready"][idx])
+                with self.stage(sources, x.dtype, False, compute_stream) as (staged, single_storage):
+                    gpu_bufs = dict(zip(cpu_bufs, staged[:-1]))
+                    gpu_bias = staged[-1]
+                    # These buffers are allocated on the transfer stream but consumed
+                    # on the compute stream. ConvRot's training operators also save the
+                    # quantized buffers for their custom autograd backward, which can
+                    # outlive the forward-only fwd_slot_free event below. Register the
+                    # consuming stream so the caching allocator cannot recycle their
+                    # storage while either forward or backward kernels still use it.
+                    if single_storage:
+                        staged[0].record_stream(compute_stream)
+                    else:
+                        for tensor in staged:
+                            if tensor is not None:
+                                tensor.record_stream(compute_stream)
 
-                # These buffers are allocated on the transfer stream but consumed
-                # on the compute stream. ConvRot's training operators also save the
-                # quantized buffers for their custom autograd backward, which can
-                # outlive the forward-only fwd_slot_free event below. Register the
-                # consuming stream so the caching allocator cannot recycle their
-                # storage while either forward or backward kernels still use it.
-                for tensor in gpu_bufs.values():
-                    tensor.record_stream(compute_stream)
-                if gpu_bias is not None:
-                    gpu_bias.record_stream(compute_stream)
-
-                # swap the quantized state onto the device, run the quantizer's own
-                # forward, then swap the pinned CPU state back
-                for n, t in gpu_bufs.items():
-                    module._buffers[n] = t
-                if gpu_bias is not None:
-                    bias.data = gpu_bias
-                self.staged_cpu_buffers = cpu_bufs
-                try:
-                    out = self._original_forward(x)
-                finally:
-                    del self.staged_cpu_buffers
-                    for n, t in cpu_bufs.items():
+                    # swap the quantized state onto the device, run the quantizer's own
+                    # forward, then swap the pinned CPU state back
+                    for n, t in gpu_bufs.items():
                         module._buffers[n] = t
-                    if bias_cpu is not None:
-                        bias.data = bias_cpu
-                    # Non-reentrant checkpointing can stop inside the quantizer
-                    # once its last saved tensor has been rebuilt.
-                    _release_forward_slot(state, idx)
+                    if gpu_bias is not None:
+                        bias_cpu = bias.data  # staging may have pinned a replacement bias
+                        bias.data = gpu_bias
+                    self.staged_cpu_buffers = cpu_bufs
+                    try:
+                        out = self._original_forward(x)
+                    finally:
+                        del self.staged_cpu_buffers
+                        for n, t in cpu_bufs.items():
+                            module._buffers[n] = t
+                        if bias_cpu is not None:
+                            bias.data = bias_cpu
             return out
 
         if hasattr(self.module, "ara_lora_ref"):
@@ -939,6 +1054,119 @@ class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
             self.module.forward = _mm_forward
 
         self.module._memory_management_device = self.manager.process_device
+
+    @property
+    def backward_transfer(self):
+        return (getattr(self.module.ostris_quantizer, "qtype", None) == "dynamic_fp8"
+                and getattr(self._original_forward, "__func__", None) is self._native_forward)
+
+    def sources(self, backward):
+        if backward:
+            return self.module.weight_fp8, self.module.weight_scale
+        return (*(b for b in self.module._buffers.values() if b is not None and b.device.type == "cpu"),
+                self.module.bias)
+
+    def pack(self):
+        """Re-home independent frozen contiguous buffers once, preserving their typed registrations."""
+        module = self.module
+        buffers = [(name, t) for name, t in module._buffers.items() if t is not None]
+        bias = module.bias
+        live = [t for _, t in buffers] + ([] if bias is None else [bias])
+        if len(live) < 2 or any(t.requires_grad or not t.numel() or not t.is_contiguous() or
+                                type(t) not in (torch.Tensor, nn.Parameter) for t in live):
+            return
+        offsets, end = [], 0
+        for t in live:
+            offset = (end + 255) // 256 * 256
+            offsets.append(offset)
+            end = offset + t.nbytes
+        try:
+            slab = torch.empty(end, dtype=torch.uint8, pin_memory=True)
+        except RuntimeError as exc:
+            warnings.warn(f"Could not pack offloaded buffers; using individual pinned copies: {exc}", RuntimeWarning)
+            return
+        if not slab.is_pinned():
+            raise RuntimeError("Ostris packed staging requires pinned CPU memory")
+        with torch.no_grad():
+            if bias is not None:
+                view = slab.narrow(0, offsets[-1], bias.nbytes).view(bias.dtype).view(bias.shape)
+                view.copy_(bias)
+                bias.data = view
+                # Keep the Parameter object and use its version counter for the whole
+                # slab. Writes through any registered view now invalidate one stamp.
+                slab = bias.detach().reshape(-1).view(torch.uint8).as_strided((end,), (1,), 0)
+            for (name, buf), offset in zip(buffers, offsets):
+                view = slab.narrow(0, offset, buf.nbytes).view(buf.dtype).view(buf.shape)
+                view.copy_(buf)
+                module._buffers[name] = view
+        self.packed = slab
+        self.packed_forward = self.sources(False)
+        if getattr(module.ostris_quantizer, "qtype", None) == "dynamic_fp8":
+            self.packed_backward = self.sources(True)
+
+    def copy_slab(self, sources, dtype, backward):
+        return sources[0].to(self.manager.process_device, non_blocking=True)
+
+    def _pin_replacement(self, t):
+        # Requantization, a dtype change, or a load can install pageable storage.
+        # Re-home an independent registration once. Keep externally supplied views
+        # and shared registrations intact and stage those through a pinned copy.
+        pinned = _pinned_ostris_source(t)
+        if t._base is not None or not any(t is obj for obj in (*self.module._buffers.values(), self.module.bias)):
+            return pinned
+        storage = t.untyped_storage()
+        if t.nbytes != storage.nbytes():
+            return pinned
+        for child in self.manager.module.modules():
+            for other in (*child._buffers.values(), *child._parameters.values()):
+                if (other is not t and type(other) in (torch.Tensor, nn.Parameter)
+                        and other.layout == torch.strided and other.untyped_storage()._cdata == storage._cdata):
+                    return pinned
+        t.data = pinned
+        return t
+
+    def materialize(self, sources, dtype, backward):
+        device = self.manager.process_device
+        staged = []
+        for t in sources:
+            if t is not None:
+                if not t.is_pinned():
+                    t = self._pin_replacement(t)
+                t = t.to(device, non_blocking=True)
+            staged.append(t)
+        return tuple(staged)
+
+    @contextmanager
+    def stage(self, sources, dtype, backward, compute):
+        ring = self.backward_ring if backward else self.forward_ring
+        entry = self.ahead_backward if backward else self.ahead_forward
+        stage = self.stage_backward if backward else self.stage_forward
+        slab = self.packed
+        if slab is not None:
+            storage = slab.untyped_storage()._cdata
+            if all(t is None or (t.is_contiguous() and t.untyped_storage()._cdata == storage) for t in sources):
+                bound = self.packed_backward if backward else self.packed_forward
+                # Equivalent replacement views can still coalesce. Only known views
+                # share the authoritative counter used by the speculative bulk copy.
+                if entry is not None and not all(t is b for t, b in zip(sources, bound)):
+                    stage = ring.demand
+                with stage(self.copy_slab, (slab,), dtype, backward, compute) as (_, gpu):
+                    views = tuple(None if t is None else gpu.narrow(0, t.storage_offset() * t.element_size(),
+                                  t.nbytes).view(t.dtype).view(t.shape) for t in sources)
+                    yield views, True
+                return
+            if not backward:
+                # Requantization or a dtype move installed a different allocation.
+                self.packed = self.packed_forward = self.packed_backward = None
+                for old in (self.ahead_forward, self.ahead_backward):
+                    if old is not None:
+                        old.retire()
+                self.ahead_forward = self.ahead_backward = None
+                self.stage_forward = self.forward_ring.demand
+                self.stage_backward = self.backward_ring.demand
+            stage = ring.demand
+        with stage(self.materialize, sources, dtype, backward, compute) as (_, values):
+            yield values, False
 
 
 class ConvLayerMemoryManager(BaseLayerMemoryManager):
@@ -987,7 +1215,7 @@ class ConvLayerMemoryManager(BaseLayerMemoryManager):
             device = self.manager.process_device
 
             return _BouncingConv2dFn.apply(
-                x, weight_cpu, bias_cpu, device, stride, padding, dilation, groups
+                x, weight_cpu, bias_cpu, device, stride, padding, dilation, groups, self
             )
 
         if hasattr(self.module, "ara_lora_ref"):
