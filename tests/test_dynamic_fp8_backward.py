@@ -277,6 +277,8 @@ def test_fused_fp8_preparation_and_dequant(dtype):
 
 def test_auto_vs_forced_modes(monkeypatch):
     monkeypatch.delenv("AITK_DYNAMIC_FP8_BWD_MODE", raising=False)
+    assert fp._prefer_fp8_dx(1, 128, 256)
+    monkeypatch.setenv("AITK_DYNAMIC_FP8_BWD_MODE", "auto")
     assert not fp._prefer_fp8_dx(8192, 3072, 16384)
     assert not fp._prefer_fp8_dx(16384, 128, 3072)
     assert not fp._prefer_fp8_dx(16384, 3072, 3072)

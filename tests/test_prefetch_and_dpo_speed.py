@@ -282,12 +282,25 @@ def test_default_is_single_pinned_dma_without_lookahead(transport, monkeypatch):
     model = nn.Sequential(nn.Linear(32, 32).requires_grad_(False))
     convert_linear_to_ostris(model[0], get_ostris_quantizer("dynamic_fp8"))
     monkeypatch.setattr(mm, "PREFETCH_MIN_BYTES", 1)
+    # Default enables large-weight lookahead (proven faster on 350W H3 & Krea);
+    # explicit AITK_OFFLOAD_PREFETCH=0 restores single-layer demand staging.
+    monkeypatch.setenv("AITK_OFFLOAD_PREFETCH", "0")
     MemoryManager.attach(model, transport.device)
     layer = model[0]._layer_memory_manager
     assert layer.packed.is_pinned() and layer.ahead_forward is layer.ahead_backward is None
     model(torch.ones(1, 32, requires_grad=True)).sum().backward()
     xfer = mm._DEVICE_STATE[transport.device]["transfer_stream"]
     assert [pinned for stream, pinned, _ in transport.reads if stream is xfer] == [True, True]
+
+
+def test_default_enables_large_weight_prefetch(transport, monkeypatch):
+    model = nn.Sequential(nn.Linear(32, 32).requires_grad_(False))
+    convert_linear_to_ostris(model[0], get_ostris_quantizer("dynamic_fp8"))
+    monkeypatch.setattr(mm, "PREFETCH_MIN_BYTES", 1)
+    monkeypatch.delenv("AITK_OFFLOAD_PREFETCH", raising=False)
+    MemoryManager.attach(model, transport.device)
+    layer = model[0]._layer_memory_manager
+    assert layer.packed.is_pinned() and layer.ahead_forward is not None and layer.ahead_backward is not None
 
 
 def test_pageable_replacement_fails_before_dma_when_pin_unavailable(transport, monkeypatch):

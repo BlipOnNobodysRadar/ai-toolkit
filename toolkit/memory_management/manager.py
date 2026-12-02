@@ -299,7 +299,7 @@ class MemoryManager:
 
         if device.type == "cuda":
             cls._cuda_managers[device].add(manager)
-        if manager.state and os.environ.get("AITK_OFFLOAD_PREFETCH", "0") == "1":
+        if manager.state and os.environ.get("AITK_OFFLOAD_PREFETCH", "1") == "1":
             _bind_lookahead([child._layer_memory_manager for child in plan
                              if plan[child] is not EmbeddingLayerMemoryManager])
 

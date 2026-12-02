@@ -290,7 +290,7 @@ def _frozen_fp8_linear_fake(x, weight, scale, bias, host_weight, host_scale):
 
 
 def _prefer_fp8_dx(m, k, n):
-    mode = os.getenv("AITK_DYNAMIC_FP8_BWD_MODE", "auto").lower()
+    mode = os.getenv("AITK_DYNAMIC_FP8_BWD_MODE", "fp8").lower()
     if mode in ("bf16", "fp8"):
         return mode == "fp8"
     if mode != "auto":
