@@ -91,7 +91,7 @@ def test_multilayer_lora_fp8_vjp(monkeypatch):
     assert gemms == [(96, 128), (128, 64)] * 2 + [(64, 128), (128, 96)]
     for name, got, ref in zip(("dX", "dA1", "dB1", "dA2", "dB2"), actual, exact):
         cos, rel, _ = metrics("FP8 " + name, got, ref)
-        assert cos > .998 and rel < .06
+        assert cos > .999 and rel < .06
     w, _ = weights[0]
     assert torch.equal(fp._triton_transpose_bytes(w).view(torch.uint8), w.view(torch.uint8).t())
 
@@ -210,7 +210,78 @@ def test_cuda_quant_backward_oracle(kind, monkeypatch):
         return value
 
     monkeypatch.setattr(torch, op, record)
-    monkeypatch.delenv(var)
-    got, = torch.autograd.grad(y, x, grad)
+    monkeypatch.setenv(var, "fp8" if kind == "fp8" else "1")
+    monkeypatch.setenv("AITK_CONVROT_INT8_BWD_IMPL", "vendor")
+    got, = torch.autograd.grad(y, x, grad, retain_graph=kind == "int8")
     assert calls == [((144 if kind == "fp8" else 160, 1536), (1536, 1024))]
-    assert metrics(f"CUDA {kind}", got, exact)[0] > .998
+    assert metrics(f"CUDA {kind}", got, exact)[0] > .999
+    if kind == "int8":
+        from toolkit.util import convrot_quant as cr
+        grouped_calls = []
+        grouped_dx = cr._grouped_int8_dx
+
+        def record_grouped(*args):
+            result = grouped_dx(*args)
+            grouped_calls.append(result.shape)
+            return result
+
+        calls.clear()
+        monkeypatch.setattr(cr, "_grouped_int8_dx", record_grouped)
+        monkeypatch.setenv("AITK_CONVROT_INT8_BWD_IMPL", "grouped")
+        grouped, = torch.autograd.grad(y, x, grad)
+        assert grouped_calls == [x.shape] and not calls
+        assert metrics("CUDA grouped INT8", grouped, exact)[0] > .999
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires physical SM89+ CUDA")
+def test_cuda_fused_boundaries():
+    if torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("requires SM89+")
+    from toolkit.util import convrot_quant as cr
+    torch.manual_seed(767)
+    codes = torch.arange(256, device="cuda", dtype=torch.uint8).repeat(17).view(fp.FP8)
+    s = torch.tensor(1.21539e-8, device="cuda")
+    torch.testing.assert_close(fp.dequant_fp8_to_bf16(codes, s), (codes.float() * s).bfloat16(),
+                               atol=0, rtol=0, equal_nan=True)
+    for rot in (16, 64, 256):
+        x = torch.randint(-128, 128, (37, 3072), device="cuda").bfloat16()
+        q, scales = cr._rot_quant(x, rot, 127)
+        q_ref, s_ref = cr._int8_act_quant_padded(cr.rotate(x, rot), 127)
+        assert torch.equal(q, q_ref) and torch.equal(scales, s_ref)
+        acc = torch.randint(-65536, 65536, x.shape, device=x.device, dtype=torch.int32)
+        s2 = torch.full_like(scales, 1 / 1024)
+        old = cr._launch_int8_epilogue(acc, s2, None, None, x.dtype)
+        assert torch.equal(cr._rot_rescale(acc, s2, x.dtype, rot), cr.rotate(old, rot))
+
+
+@interpreter
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fused_fp8_preparation_and_dequant(dtype):
+    pytest.importorskip("triton")
+    torch.manual_seed(185)
+    # All encodings (including signed zero, both NaNs and subnormals),
+    # a full vector-load tile and a masked tail.
+    w = torch.arange(256, dtype=torch.uint8).repeat(18)[:-3].reshape(307, 15).view(fp.FP8)
+    for scale in (torch.tensor(.1234567), torch.tensor(1.e-8), torch.tensor(64.125)):
+        got = fp.dequant_fp8_to_bf16(w, scale, dtype)
+        ref = (w.float() * scale).to(dtype)
+        torch.testing.assert_close(got, ref, rtol=0, atol=0, equal_nan=True)
+        assert torch.equal(got[ref == 0].signbit(), ref[ref == 0].signbit())
+    x = torch.randn(307, 49).t().to(dtype)
+    q, s, wt = fp._triton_prepare(x, (64, 307), 3, w)
+    qr, sr = fp._quantize_tensor(x)
+    assert torch.equal(wt.view(torch.uint8), w.view(torch.uint8).t()) and wt.is_contiguous()
+    assert torch.equal(q[:49].view(torch.uint8), qr.view(torch.uint8)) and torch.equal(s, sr)
+    assert q[49:].view(torch.uint8).count_nonzero() == 0
+
+
+def test_auto_vs_forced_modes(monkeypatch):
+    monkeypatch.delenv("AITK_DYNAMIC_FP8_BWD_MODE", raising=False)
+    assert not fp._prefer_fp8_dx(8192, 3072, 16384)
+    assert not fp._prefer_fp8_dx(16384, 128, 3072)
+    assert not fp._prefer_fp8_dx(16384, 3072, 3072)
+    assert fp._prefer_fp8_dx(16384, 3072, 8192)
+    monkeypatch.setenv("AITK_DYNAMIC_FP8_BWD_MODE", "bf16")
+    assert not fp._prefer_fp8_dx(32768, 3072, 16384)
+    monkeypatch.setenv("AITK_DYNAMIC_FP8_BWD_MODE", "fp8")
+    assert fp._prefer_fp8_dx(1, 128, 256)
