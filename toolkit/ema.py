@@ -361,21 +361,18 @@ class ExponentialMovingAverage:
         if self._is_train_mode:
             with torch.no_grad():
                 self.store()
+                self._is_train_mode = False  # train() can restore from the first shadow copy onward.
                 try:
                     self.copy_to()
                 except BaseException as primary:
                     try:
-                        self.restore()
+                        self.train()
                     except BaseException as rollback:
-                        # weights are mixed and the raw copies are still stored: claim evaluation mode so that
-                        # train() retries the restore instead of treating the mixed weights as raw
-                        self._is_train_mode = False
+                        # Raw copies are still stored and train() can retry the restore.
                         primary.add_note(f"restoring the raw weights also failed: {rollback!r}; call train() to "
                                          f"retry")
                         raise primary
-                    self.collected_params = None
                     raise
-                self._is_train_mode = False
 
     def train(self):
         if not self._is_train_mode:
@@ -383,5 +380,5 @@ class ExponentialMovingAverage:
                 # a restore that fails part way keeps evaluation mode and the stored raw weights, so it can be retried
                 self.restore()
                 # The stored raw weights are back in the params; don't keep a full clone alive for the whole run.
-                self.collected_params = None
                 self._is_train_mode = True
+                self.collected_params = None

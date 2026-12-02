@@ -92,6 +92,15 @@ class UnsupportedSnapshot(TypeError):
     """An extension's serializer needs its original state on the training thread."""
 
 
+def is_host_allocation_error(error):
+    if isinstance(error, MemoryError):
+        return True
+    message = str(error).lower()
+    return isinstance(error, RuntimeError) and ('defaultcpuallocator' in message or 'alloc_cpu.cpp' in message) and any(
+        marker in message for marker in ("can't allocate", 'cannot allocate', 'not enough memory', 'out of memory',
+                                         'failed to allocate', 'you tried to allocate'))
+
+
 def cpu_snapshot(tree):
     """Optimizer state_dict tensors can still alias parameters, moments and group metadata."""
     if type(tree) in (torch.Tensor, torch.nn.Parameter):
@@ -124,6 +133,7 @@ class CheckpointSnapshot:
     optimizer: dict | None
     pair: dict | None
     resume_weights: dict | None
+    extras: dict | None = None
 
     def write(self):
         from toolkit.metadata import add_model_hash_to_meta
@@ -137,7 +147,11 @@ class CheckpointSnapshot:
                 with rawr_pair.ordinary_stage(self.root) as stage:
                     export(os.path.join(stage, os.path.basename(self.path)))
                     rawr_checkpoint.atomic_save(self.optimizer, os.path.join(stage, 'optimizer.pt'))
-                    rawr_pair.commit_ordinary(self.root, stage, [os.path.basename(self.path)])
+                    files = [os.path.basename(self.path)]
+                    if self.extras is not None:
+                        files.append('training_extras.pt')
+                        torch.save(self.extras, os.path.join(stage, 'training_extras.pt'))
+                    rawr_pair.commit_ordinary(self.root, stage, files)
         else:
             raw_meta = add_model_hash_to_meta(self.resume_weights, self.metadata.copy())
             rawr_pair.publish_file(self.pair['model'], partial(save_file, self.resume_weights, metadata=raw_meta))

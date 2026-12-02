@@ -63,7 +63,7 @@ class BaseTrainProcess(BaseProcess):
         self.save_training_config()
 
     def _refuse_distributed(self):
-        # Data loaders are not sharded by default and resume metadata is read on the main rank.
+        # Data loaders are not sharded by default.
         # Warn by default rather than hard-blocking multi-GPU / multi-process experiments; set
         # AITK_STRICT_INVARIANTS=1 to restore the hard refusal.
         import warnings

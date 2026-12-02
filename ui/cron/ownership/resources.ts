@@ -78,15 +78,23 @@ const physicalPath = (abs: string): string => {
 // The folder a job runs in, normalized so that two names Windows (or default macOS) would map to one directory
 // compare equal: physical path (above), case-folded, and on Windows trailing dots/spaces of each component dropped
 // as the OS does.
-export const canonicalFolder = (trainingRoot: string, name: string, platform: string = process.platform): string => {
-  const lexical = path.resolve(trainingRoot, name);
-  const abs = platform === process.platform ? physicalPath(lexical) : lexical;
+export const canonicalFolderKey = (abs: string, platform: string): string => {
   if (platform === 'win32') {
-    const parts = abs.split(/[\\/]+/).map((p, i) => (i === 0 ? p : p.replace(/[. ]+$/, '')));
-    return parts.join('\\').toLowerCase();
+    const plain = abs.replace(/\//g, '\\').replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '');
+    // Node adds a trailing slash to a bare UNC share. ntpath keeps the input anchor.
+    if (/^\\\\[^\\]+\\[^\\]+$/.test(plain)) return plain.toLowerCase();
+    const native = path.win32.normalize(plain);
+    const root = path.win32.parse(native).root;
+    const tail = native.slice(root.length).replace(/\\$/, '').split('\\').map(part => part.replace(/[. ]+$/, '')).join('\\');
+    return (root + tail).toLowerCase();
   }
   if (platform === 'darwin') return abs.normalize('NFC').toLowerCase();
   return abs;
+};
+
+export const canonicalFolder = (trainingRoot: string, name: string, platform: string = process.platform): string => {
+  const lexical = (platform === 'win32' ? path.win32 : path.posix).resolve(trainingRoot, name);
+  return canonicalFolderKey(platform === process.platform ? physicalPath(lexical) : lexical, platform);
 };
 
 // A job folder must be a direct child of the training root (a name such as '..' or 'a/b' must never make start or

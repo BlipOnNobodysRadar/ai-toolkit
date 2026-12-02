@@ -213,12 +213,14 @@ class FullModule(ToolkitModuleMixin, torch.nn.Module):
 
     def forward(self, x, *args, **kwargs):
         network: 'LoRASpecialNetwork' = self.network_ref()
-        skip = (not network.is_active) or network.is_merged_in or network._multiplier == 0 or network.is_lorm
-        if skip:
+        zero = getattr(network, '_zero_multiplier', None)
+        if zero is None:
+            zero = network._multiplier == 0
+        if not network.is_active or network.is_merged_in or zero or network.is_lorm:
             return self.org_forward(x, *args, **kwargs)
 
         om = self.org_module[0]
-        multiplier = network.torch_multiplier
+        multiplier = getattr(network, self._strength_attr)
         # weight space application can't be done per sample, so use the mean (same as the DoRA path)
         mult = multiplier.mean() if isinstance(multiplier, torch.Tensor) else multiplier
 

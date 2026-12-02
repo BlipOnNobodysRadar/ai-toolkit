@@ -88,18 +88,57 @@ def check_existing_pair(trainer):
 COMMITTED = '.aitk-stage-committed'
 
 
+def _directory_link(path):
+    return os.path.islink(path) or getattr(os.path, 'isjunction', lambda _: False)(path)
+
+
+def _checkpoint_entry(directory, name):
+    path = os.path.join(directory, name)
+    return (not _directory_link(path) and (name.endswith(('.pt', '.safetensors')) or name == 'learnable_snr.json'
+            or (not name.startswith('.') and os.path.isdir(path))))
+
+
+def _sync_staged_entry(path):
+    if _directory_link(path):
+        raise ValueError(f'Unexpected link in checkpoint staging directory: {path}')
+    if os.path.isdir(path):
+        for name in os.listdir(path):
+            _sync_staged_entry(os.path.join(path, name))
+        rc.sync_directory(path)
+    else:
+        with open(path, 'r+b') as f:
+            os.fsync(f.fileno())
+
+
+def _publish_staged_entry(source, target):
+    # Folder-format savers update their own files and leave unrelated files in place.
+    # The committed directory remains the recovery journal until its last entry moves.
+    if _directory_link(source):
+        raise ValueError(f'Unexpected link in committed checkpoint: {source}')
+    if os.path.isdir(source) and os.path.isdir(target):
+        if _directory_link(target):
+            raise ValueError(f'Invalid checkpoint destination directory: {target}')
+        for name in os.listdir(source):
+            _publish_staged_entry(os.path.join(source, name), os.path.join(target, name))
+        rc.sync_directory(target)
+        rc.sync_directory(source)
+        os.rmdir(source)
+    else:
+        rc.durable_replace(source, target)
+
+
 def recover_ordinary(root):
     committed = windows_extended_path(os.path.join(root, COMMITTED))
     if not os.path.isdir(committed):
         return
-    names = os.listdir(committed)
-    if os.path.islink(committed) or getattr(os.path, 'isjunction', lambda _: False)(committed):
+    if _directory_link(committed):
         raise ValueError(f'Invalid checkpoint staging directory: {committed}')
-    if any(name != 'optimizer.pt' and not name.endswith('.safetensors') for name in names):
+    names = os.listdir(committed)
+    if any(not _checkpoint_entry(committed, name) for name in names):
         raise ValueError(f'Unexpected file in committed LoRA checkpoint: {committed}')
     for name in sorted(names, key=lambda n: n == 'optimizer.pt'):
         src = os.path.join(committed, name)
-        rc.durable_replace(src, os.path.join(root, name))
+        _publish_staged_entry(src, os.path.join(root, name))
     rc.sync_directory(root)
     rc.sync_directory(committed)
     os.rmdir(committed)
@@ -117,16 +156,13 @@ def ordinary_stage(root):
             shutil.rmtree(stage)
 
 
-def commit_ordinary(root, stage, models):
+def commit_ordinary(root, stage, artifacts):
     names = os.listdir(stage)
-    if set(names) != {'optimizer.pt', *models}:
-        raise ValueError(f'Incomplete staged LoRA/optimizer checkpoint: expected {models} and optimizer.pt')
-    for name in names:
-        if name != 'optimizer.pt' and not name.endswith('.safetensors'):
-            raise ValueError(f'Unexpected staged LoRA file {name}')
-        with open(os.path.join(stage, name), 'r+b') as f:
-            os.fsync(f.fileno())
-    rc.sync_directory(stage)
+    if set(names) != {'optimizer.pt', *artifacts}:
+        raise ValueError(f'Incomplete staged checkpoint: expected {artifacts} and optimizer.pt')
+    if any(not _checkpoint_entry(stage, name) for name in names):
+        raise ValueError(f'Unexpected staged checkpoint entry in {stage}')
+    _sync_staged_entry(stage)
     rc.durable_replace(stage, os.path.join(root, COMMITTED))
     rc.sync_directory(root)
     recover_ordinary(root)
@@ -195,6 +231,38 @@ def _hard_link(source, temp):
         return False
 
 
+def _move_no_clobber(source, target):
+    if os.name == 'nt':
+        os.rename(source, target)  # Windows rename refuses an occupied destination.
+    else:
+        os.link(source, target, follow_symlinks=False)
+        os.unlink(source)
+
+
+@contextmanager
+def claim_owned(target, owns):
+    """Inspect the entry we actually moved. A concurrent arrival always keeps its public name."""
+    target = windows_extended_path(target)
+    claimed = os.path.join(os.path.dirname(target), '.aitk-claimed-' + uuid.uuid4().hex)
+    try:
+        os.rename(target, claimed)
+    except FileNotFoundError:
+        yield
+        return
+    try:
+        if not owns(claimed):
+            raise FileExistsError(f'Preserving scalar export with unverified ownership: {target}')
+        yield
+        os.unlink(claimed)
+    except BaseException:
+        try:
+            _move_no_clobber(claimed, target)
+        except OSError as exc:
+            warnings.warn(f'Preserved claimed scalar export at {claimed}; could not restore {target}: {exc}',
+                          RuntimeWarning)
+        raise
+
+
 def _publish(source, target, writer=None, link=False, *, trainer_owned=True, replace_owned=None):
     temp = None
     temp_is_link = False
@@ -219,19 +287,12 @@ def _publish(source, target, writer=None, link=False, *, trainer_owned=True, rep
         if replace_owned is None:
             rc.durable_replace(temp, target)
         else:
-            # The optional export may race a standalone CLI. Claim an empty
-            # destination without replacement; re-check an occupied name after serialization.
             target = windows_extended_path(target)
             try:
-                if os.name == 'nt':
-                    os.rename(temp, target)  # Windows rename refuses an existing name
-                else:
-                    os.link(temp, target)
-                    os.unlink(temp)
+                _move_no_clobber(temp, target)
             except FileExistsError:
-                if not replace_owned():
-                    raise FileExistsError(f'Preserving scalar export with unverified ownership: {target}')
-                rc.durable_replace(temp, target)
+                with claim_owned(target, replace_owned):
+                    _move_no_clobber(temp, target)
         temp = None
         rc.sync_directory(os.path.dirname(target))
     finally:

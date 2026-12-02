@@ -3,6 +3,7 @@ import json
 import math
 import os
 from collections import OrderedDict
+from functools import partial
 from typing import Optional, Union, List, Type, TYPE_CHECKING, Dict, Any, Literal
 
 import torch
@@ -235,6 +236,7 @@ class ToolkitModuleMixin:
             **kwargs
     ):
         self.network_ref: weakref.ref = weakref.ref(network)
+        self._strength_attr = '_live_multiplier' if isinstance(network, ToolkitNetworkMixin) else 'torch_multiplier'
         self.is_checkpointing = False
         self._multiplier: Union[float, list, torch.Tensor] = None
 
@@ -258,7 +260,7 @@ class ToolkitModuleMixin:
         # Do the float decisions on configuration changes. Branching on a
         # SymFloat in a dynamic block can restart AOTAutograd on a cold cache.
         factor = self.scale * uniform if uniform is not None else 0.
-        self._fold_rank_scale = math.isfinite(factor) and factor != 0.
+        self._fold_rank_scale = self._strength_attr == '_live_multiplier' and math.isfinite(factor) and factor != 0.
         self._unit_rank_scale = factor == 1.
         self._unit_multiplier = uniform == 1.
 
@@ -349,7 +351,7 @@ class ToolkitModuleMixin:
             return None
         if self.__class__.__name__ != 'LoRAModule':
             return None  # DoRA, LoKr, LyCORIS and full-weight modules keep their own math
-        if not self._fold_rank_scale or getattr(network, '_uniform_multiplier_src', None) is not network.torch_multiplier:
+        if not self._fold_rank_scale or network._uniform_multiplier_src is None:
             return None
         if getattr(self.lora_up, 'bias', None) is not None:
             return None  # a lora_up bias must stay inside the scaled output
@@ -382,14 +384,14 @@ class ToolkitModuleMixin:
             if hasattr(self, 'scalar'):
                 lx = lx * self.scalar.to(device=lx.device, dtype=lx.dtype, non_blocking=True)
             lx = lx * self._runtime_scale
-            lx = lx * network.torch_multiplier[0].to(lx.device)
+            lx = lx * network._uniform_multiplier_src[0].to(lx.device)
             return org_forwarded + lx.to(org_forwarded.dtype)
         if not self._unit_rank_scale:
             scale = self._runtime_scale
             if not self._unit_multiplier:
                 # Consume the existing device value. A Python float in this
                 # multiplication makes dynamic Dynamo tensorify it and retrace.
-                scale = scale * network.torch_multiplier[0].to(lx.device)
+                scale = scale * network._uniform_multiplier_src[0].to(lx.device)
             lx = lx * scale
         if isinstance(up, nn.Linear):
             weight = up.weight if compute_dtype is None else up.weight.to(compute_dtype)
@@ -477,7 +479,7 @@ class ToolkitModuleMixin:
             lora_output = self._call_forward(lora_input, compute_dtype=compute_dtype)
         if not torch.is_tensor(lora_output):  # module dropout skipped the adapter
             return org_forwarded
-        multiplier = self.network_ref().torch_multiplier.to(device=lora_output.device)
+        multiplier = getattr(network, self._strength_attr).to(device=lora_output.device)
         if compute_dtype is not None:
             # the fp32 multiplier would otherwise promote the output back to fp32
             multiplier = multiplier.to(dtype=lora_output.dtype)
@@ -1025,6 +1027,21 @@ class ToolkitNetworkMixin:
             extra_dict = None
         return extra_dict
 
+    @property
+    def torch_multiplier(self):
+        # A caller taking a mutable reference may subsequently change it through any view.
+        # Invalidate once at this boundary, keeping tensor version/data reads out of compiled forwards.
+        if getattr(self, '_uniform_multiplier', None) is not None:
+            self._uniform_multiplier_src = None
+        self._zero_multiplier = False
+        return self._live_multiplier
+
+    @torch_multiplier.setter
+    def torch_multiplier(self, tensor):
+        self._live_multiplier = tensor
+        self._uniform_multiplier_src = None
+        self._zero_multiplier = False
+
     @torch.no_grad()
     def _update_torch_multiplier(self: Network):
         # builds a tensor for fast usage in the forward pass of the network modules
@@ -1071,7 +1088,8 @@ class ToolkitNetworkMixin:
             elif isinstance(multiplier, torch.Tensor):
                 tensor_multiplier = multiplier.clone().detach().to(device, dtype=dtype)
 
-            self.torch_multiplier = tensor_multiplier.clone().detach()
+            live_multiplier = tensor_multiplier.clone().detach()
+            self.torch_multiplier = live_multiplier
             # A multi-element device tensor remains independently mutable by sample.
             uniform = None
             if isinstance(multiplier, (int, float)) and not isinstance(multiplier, bool):
@@ -1079,7 +1097,7 @@ class ToolkitNetworkMixin:
             elif isinstance(multiplier, list) and len(multiplier) == 1 and isinstance(multiplier[0], (int, float)):
                 uniform = float(multiplier[0])
             self._uniform_multiplier = uniform if uniform and math.isfinite(uniform) else None
-            self._uniform_multiplier_src = self.torch_multiplier
+            self._uniform_multiplier_src = live_multiplier
             self._zero_multiplier = False if isinstance(multiplier, torch.Tensor) else multiplier == 0
             for module in modules:
                 if module.__class__.__name__ == 'LoRAModule' and isinstance(module, ToolkitModuleMixin):
@@ -1089,32 +1107,40 @@ class ToolkitNetworkMixin:
     def multiplier(self) -> Union[float, List[float], List[List[float]]]:
         return self._multiplier
 
-    @multiplier.setter
-    def multiplier(self, value: Union[float, List[float], List[List[float]]]):
-        # it takes time to update all the multipliers, so we only do it if the value has changed
-        if not isinstance(value, torch.Tensor) and not isinstance(self._multiplier, torch.Tensor) and self._multiplier == value:
-            return
+    def _capture_multiplier(self):
         # Keep the exact previous device object and cached flags. Rebuilding them
         # in a rollback could hit the same allocation/conversion failure again.
         missing = object()
         previous = {key: getattr(self, key, missing) for key in
-                    ('_multiplier', 'torch_multiplier', '_uniform_multiplier', '_uniform_multiplier_src', '_zero_multiplier')}
+                    ('_multiplier', '_live_multiplier', '_uniform_multiplier', '_uniform_multiplier_src', '_zero_multiplier')}
         flags = [(module, {key: getattr(module, key, missing) for key in
                            ('_fold_rank_scale', '_unit_rank_scale', '_unit_multiplier')})
                  for module in self.get_all_modules() if isinstance(module, ToolkitModuleMixin)]
+        def restore_attr(owner, key, old):
+            if old is not missing:
+                setattr(owner, key, old)
+            elif hasattr(owner, key):
+                delattr(owner, key)
+
+        def restore():
+            from toolkit.sampling_state import settle
+            settle(partial(restore_attr, owner, key, old)
+                   for owner, attrs in [(self, previous), *flags] for key, old in attrs.items())
+        return restore
+
+    @multiplier.setter
+    def multiplier(self, value: Union[float, List[float], List[List[float]]]):
+        if not isinstance(value, torch.Tensor) and not isinstance(self._multiplier, torch.Tensor) and self._multiplier == value:
+            return
+        restore = self._capture_multiplier()
         try:
             self._multiplier = copy.deepcopy(value) if isinstance(value, list) else value
             self._update_torch_multiplier()
         except BaseException as primary:
-            for owner, attrs in [(self, previous), *flags]:
-                for key, old in attrs.items():
-                    try:
-                        if old is not missing:
-                            setattr(owner, key, old)
-                        elif hasattr(owner, key):
-                            delattr(owner, key)
-                    except BaseException as rollback:
-                        primary.add_note(f'Could not restore multiplier cache {key}: {rollback!r}')
+            try:
+                restore()
+            except BaseException as rollback:
+                primary.add_note(f'Could not restore multiplier cache: {rollback!r}')
             raise
 
     # called when the context manager is entered

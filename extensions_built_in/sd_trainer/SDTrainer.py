@@ -2502,10 +2502,13 @@ class SDTrainer(BaseSDTrainProcess):
                     scaler.unscale_(aux)
                 if not _finite_gradients(aux.param_groups):
                     raise FloatingPointError('Non-finite auxiliary training gradient')
-            if (amp or not clip) and not _finite_gradients(self.optimizer.param_groups):
-                if not amp:
-                    raise FloatingPointError(f'Non-finite {label}')
-                clip = False  # GradScaler skips this update.
+            # unscale_ already reduced overflow per device. Reuse those flags instead of
+            # scanning every gradient again. Fused optimizers can enter step() and skip inside it.
+            skipped = amp and any(scaler._found_inf_per_device(self.optimizer.optimizer).values())
+            if skipped:
+                clip = False
+            elif not amp and not clip and not _finite_gradients(self.optimizer.param_groups):
+                raise FloatingPointError(f'Non-finite {label}')
             if clip:
                 norms_by_device = {}
                 clip_norm = torch.nn.utils.clip_grad_norm_ if amp else self.accelerator.clip_grad_norm_
@@ -2526,31 +2529,32 @@ class SDTrainer(BaseSDTrainProcess):
                     from toolkit.diffusion_dpo import publish_dpo_metrics
                     publish_dpo_metrics(self, defer_host=True)
                 if step_extras:
-                    if getattr(self.optimizer, 'step_was_skipped', False):
+                    if skipped:
                         extras.edm.zero_grad()
                     else:
                         extras.step()
 
                 self.optimizer.zero_grad(set_to_none=True)
-                if self.adapter and isinstance(self.adapter, CustomAdapter):
+                if not skipped and self.adapter and isinstance(self.adapter, CustomAdapter):
                     self.adapter.post_weight_update()
-            if self.ema is not None:
+            if not skipped and self.ema is not None:
                 with self.timer('ema_update'):
                     self.ema.update()
         else:
             # gradient accumulation. Just a place for breakpoint
-            pass
+            skipped = False
 
         # TODO Should we only step scheduler on grad step? If so, need to recalculate last step
-        with self.timer('scheduler_step'):
-            mark_update_commit(self, 'the scheduler step')
-            self.lr_scheduler.step()
+        if not skipped:
+            with self.timer('scheduler_step'):
+                mark_update_commit(self, 'the scheduler step')
+                self.lr_scheduler.step()
 
-        if self.embedding is not None:
+        if not skipped and self.embedding is not None:
             with self.timer('restore_embeddings'):
                 # Let's make sure we don't update any embedding weights besides the newly added token
                 self.embedding.restore_embeddings()
-        if self.adapter is not None and isinstance(self.adapter, ClipVisionAdapter):
+        if not skipped and self.adapter is not None and isinstance(self.adapter, ClipVisionAdapter):
             with self.timer('restore_adapter'):
                 # Let's make sure we don't update any embedding weights besides the newly added token
                 self.adapter.restore_embeddings()

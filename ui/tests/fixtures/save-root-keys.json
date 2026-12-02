@@ -1,0 +1,9 @@
+[
+  ["win32", "\\\\Server\\Share\\Mixed Case\\Run. ", "\\\\server\\share\\mixed case\\run"],
+  ["win32", "\\\\?\\UNC\\Server\\Share\\Nested\\Job", "\\\\server\\share\\nested\\job"],
+  ["win32", "\\\\Server\\Share", "\\\\server\\share"],
+  ["win32", "\\\\Server\\Share\\Dir\\", "\\\\server\\share\\dir"],
+  ["win32", "C:\\Training\\Group. \\Job", "c:\\training\\group\\job"],
+  ["win32", "\\\\?\\C:\\Training\\Job", "c:\\training\\job"],
+  ["linux", "/mnt/Training/Mixed Case/Job", "/mnt/Training/Mixed Case/Job"]
+]

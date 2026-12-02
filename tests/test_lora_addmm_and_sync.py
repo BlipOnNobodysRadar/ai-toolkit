@@ -13,7 +13,7 @@ from toolkit.lora_special import LoRAModule
 from toolkit.network_mixins import ToolkitNetworkMixin
 
 
-class Network(SimpleNamespace):
+class Network(SimpleNamespace, ToolkitNetworkMixin):
     """LoRAModule holds a weak reference to its network."""
 
 

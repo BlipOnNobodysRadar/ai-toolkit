@@ -833,6 +833,14 @@ class BaseSDTrainProcess(BaseTrainProcess):
         self.additional_logs = {}
         if getattr(self, 'training_extras', None) is not None:
             self.training_extras.edm.zero_grad()
+        scaler = getattr(self.optimizer, 'scaler', None)
+        if scaler is not None and scaler.is_enabled():
+            # GradScaler has no public abort operation. Drop only the unscale decisions for
+            # this discarded window; update() would also change the scale/growth tracker.
+            scaler._per_optimizer_states.pop(id(self.optimizer.optimizer), None)
+            aux = getattr(getattr(getattr(self, 'training_extras', None), 'edm', None), 'aux_optimizer', None)
+            if aux is not None:
+                scaler._per_optimizer_states.pop(id(aux), None)
         if self.train_config.gradient_accumulation_steps == -1:
             print_acc("OOM discarded the gradients accumulated so far this epoch; the next update covers only the "
                       "batches after it")
@@ -913,8 +921,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
     def _load_optimizer_state(self, optimizer, rawr_resume_enabled):
         """Load optimizer.pt (RAWR: the one paired with the selected model). Returns the RAWR capture or None."""
-        from training_extras import rawr_checkpoint, rawr_pair
-        rawr_pair.recover_ordinary(self.save_root)
+        from training_extras import rawr_checkpoint
         rawr_resume = None
         # check if it exists
         optimizer_state_filename = f'optimizer.pt'
@@ -954,7 +961,10 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     print_acc(f"Loading optimizer state from {optimizer_state_file_path}")
                     # A UI job may resume on a different GPU or on the CPU. Let the
                     # optimizer place its state alongside the current parameters.
-                    optimizer_state_dict = torch.load(optimizer_state_file_path, weights_only=True, map_location='cpu')
+                    from toolkit.optimizers.prodigy_8bit import Prodigy8bit
+                    optimizer_state_dict = checkpoint_identity.load_optimizer_file(
+                        optimizer_state_file_path, legacy_prodigy=isinstance(getattr(optimizer, 'optimizer', optimizer),
+                                                                            Prodigy8bit))
                 except Exception as e:
                     if rawr_resume_enabled:
                         raise RuntimeError('Could not load RAWR optimizer/scheduler checkpoint; refusing a partial resume') from e
@@ -1190,9 +1200,9 @@ class BaseSDTrainProcess(BaseTrainProcess):
     def _optimizer_state_for_save(self):
         try:
             return unwrap_model(self.optimizer).state_dict()
-        except MemoryError:
-            raise
-        except Exception:
+        except Exception as error:
+            if async_saver.is_host_allocation_error(error):
+                raise
             return self.optimizer.state_dict()
 
     def _optimizer_checkpoint(self, checkpoint_step, resume_generation, unstamped, state_dict=None):
@@ -1221,8 +1231,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
     @contextmanager
     def _save_multiplier(network):
         previous = network.multiplier
-        restore = [lambda: setattr(network, 'multiplier', previous)]
+        managed = isinstance(network, ToolkitNetworkMixin)
+        restore = [network._capture_multiplier() if managed else lambda: setattr(network, 'multiplier', previous)]
         try:
+            if managed and getattr(network, '_live_multiplier', None) is not None:
+                # Even a configured 1.0 may have an externally edited live tensor.
+                network._multiplier = None
             network.multiplier = 1.0
             yield previous
         except BaseException as primary:
@@ -1236,7 +1250,9 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 or getattr(self.save_config, 'push_to_hub', False)
                 or self.embedding is not None or self.decorator is not None
                 or (self.adapter is not None and self.adapter_config.train)
-                or self.snr_gos is not None or getattr(self, 'training_extras', None) is not None
+                or self.snr_gos is not None
+                or (getattr(self, 'training_extras', None) is not None and
+                    (pair is not None or self.optimizer is None or not hasattr(self.training_extras, 'checkpoint_payload')))
                 or (getattr(self, '_rawr_checkpoint_config', None) is not None and pair is None)
                 or (pair is not None and self.optimizer is None)):
             return False
@@ -1250,12 +1266,16 @@ class BaseSDTrainProcess(BaseTrainProcess):
             return False
         try:
             snapshot = BaseSDTrainProcess._snapshot_periodic_lora(self, pair, path, name, metadata, checkpoint_step, generation)
-        except MemoryError as error:
+        except (MemoryError, RuntimeError) as error:
+            if not async_saver.is_host_allocation_error(error):
+                raise
             print_acc(f'Saving synchronously after host snapshot allocation failed: {error}')
             # Leave the exception scope before retrying so its traceback releases partial copies.
             snapshot = None
         if snapshot is None:
             return False
+        if snapshot.extras is not None:
+            self.training_extras.write_curve(self.save_root)
         prune = partial(BaseSDTrainProcess._prune_saves, self.save_root, self.save_config.max_step_saves_to_keep,
                         BaseSDTrainProcess._save_artifact_kinds(self), path)
         writer = getattr(self, '_async_saver', None)
@@ -1267,6 +1287,9 @@ class BaseSDTrainProcess(BaseTrainProcess):
     def _snapshot_periodic_lora(self, pair, path, name, metadata, checkpoint_step, generation):
         dtype = get_torch_dtype(self.save_config.dtype)
         state = BaseSDTrainProcess._optimizer_state_for_save(self) if self.optimizer is not None else None
+        extras = getattr(self, 'training_extras', None)
+        if extras is not None:
+            extras = extras.checkpoint_payload(self.meta['training_info']['completed_steps'])
         params = list(self.network.parameters()) + list(self.network.buffers())
         export_size = sum(p.numel() for p in params) * dtype.itemsize
         model = self.network.base_model_ref() if self.network.base_model_ref is not None else None
@@ -1276,7 +1299,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
         shared_params = [v for k, v in self.network.state_dict().items() if k.endswith(shared)] if shared else []
         converted_size = export_size + 2 * sum(v.numel() for v in shared_params) * dtype.itemsize
         # Conversion source, owned converted export and serialization/hash workspace.
-        required = export_size + 3 * converted_size + async_saver.tensor_bytes(state)
+        required = export_size + 3 * converted_size + async_saver.tensor_bytes(state) + async_saver.tensor_bytes(extras)
         if pair is not None:
             native_size = async_saver.tensor_bytes(params)
             converted_native = native_size + 2 * async_saver.tensor_bytes(shared_params)
@@ -1303,7 +1326,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
             weights = self.network.get_state_dict(dtype=dtype)
         if self.network.base_model_ref is not None:
             # External hooks can inject or expand tensors beyond the parameter-based estimate.
-            remaining = async_saver.tensor_bytes(weights) + async_saver.tensor_bytes(state)
+            remaining = async_saver.tensor_bytes(weights) + async_saver.tensor_bytes(state) + async_saver.tensor_bytes(extras)
             if resume_weights is not weights:
                 remaining += async_saver.tensor_bytes(resume_weights)
             if remaining > async_saver.available_ram():
@@ -1318,11 +1341,13 @@ class BaseSDTrainProcess(BaseTrainProcess):
             try:
                 state = async_saver.cpu_snapshot(BaseSDTrainProcess._optimizer_checkpoint(
                     self, checkpoint_step, generation, {}, state))
+                if extras is not None:
+                    extras = async_saver.cpu_snapshot(extras)
             except async_saver.UnsupportedSnapshot as error:
                 print_acc(f"Saving synchronously: {error}")
                 return None
         return async_saver.CheckpointSnapshot(self.save_root, name, path, checkpoint_step, metadata,
-                                                  weights, state, pair, resume_weights)
+                                              weights, state, pair, resume_weights, extras)
 
     def _save_checkpoint(self, step, rawr_pair_save):
         with ExitStack() as cleanup:
@@ -1378,7 +1403,15 @@ class BaseSDTrainProcess(BaseTrainProcess):
         resume_generation = checkpoint_identity.new_generation()
         save_meta[checkpoint_identity.META_GENERATION] = json.dumps(resume_generation)
         unstamped = {}
-        if not self.is_fine_tuning and not self.train_config.merge_network_on_save:
+        extras = getattr(self, 'training_extras', None)
+        stage_extras = extras is not None and self.optimizer is not None and rawr_pair_save is None
+        saving_adapter_weights = not self.is_fine_tuning and not self.train_config.merge_network_on_save
+        if stage_extras and not (saving_adapter_weights and self.network is not None):
+            stage = cleanup.enter_context(rawr_pair.ordinary_stage(self.save_root))
+            file_path = os.path.join(stage, filename)
+        output_root = stage or self.save_root
+        required = set()
+        if saving_adapter_weights:
             if self.network is not None:
                 lora_name = BaseSDTrainProcess._lora_save_name(self)
 
@@ -1396,9 +1429,10 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 if rawr_pair_save is not None:
                     rawr_model_alias = file_path
                     file_path = rawr_pair_save['model']
-                elif (self.optimizer is not None and self.embedding is None and self.decorator is None
-                      and not (self.adapter is not None and self.adapter_config.train) and not self.snr_gos):
-                    stage = cleanup.enter_context(rawr_pair.ordinary_stage(self.save_root))
+                elif stage_extras or (self.optimizer is not None and self.embedding is None and self.decorator is None
+                               and not (self.adapter is not None and self.adapter_config.train) and not self.snr_gos):
+                    stage = output_root = cleanup.enter_context(rawr_pair.ordinary_stage(self.save_root))
+                    required.update(os.path.basename(path) for path in raw_paths)
                     file_path = os.path.join(stage, os.path.basename(file_path))
                 with BaseSDTrainProcess._save_multiplier(self.network):
                     embedding_dict = self.embedding.state_dict() if self.embedding else None
@@ -1419,7 +1453,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
             # even if added to lora, still save the trigger version
             if self.embedding is not None:
                 emb_filename = f'{self.embed_config.trigger}{step_num}.safetensors'
-                emb_file_path = os.path.join(self.save_root, emb_filename)
+                emb_file_path = os.path.join(output_root, emb_filename)
                 # for combo, above will get it
                 # set current step: the completed count, which run() resumes from (see completed_steps above)
                 self.embedding.step = self.meta['training_info']['completed_steps']
@@ -1427,17 +1461,18 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 if self.embed_config.save_format == "pt":
                     # replace extension
                     emb_file_path = os.path.splitext(emb_file_path)[0] + ".pt"
-                if os.path.basename(emb_file_path) == 'optimizer.pt':
+                if os.path.basename(emb_file_path).lower() in _NOT_CHECKPOINTS:
                     # it would clobber the optimizer, and optimizer.pt may be a hard link to a committed RAWR slot
-                    raise ValueError("An embedding trigger named 'optimizer' saved as .pt would overwrite "
-                                     "optimizer.pt; rename the trigger")
+                    raise ValueError(f"An embedding would overwrite {os.path.basename(emb_file_path)}; rename the trigger")
                 self.embedding.save(emb_file_path)
+                required.add(os.path.basename(emb_file_path))
                 # the embedding format has no room for the generation: optimizer.pt records its hash instead (small)
                 unstamped[os.path.basename(emb_file_path)] = checkpoint_identity.sha256(emb_file_path)
             
             if self.decorator is not None:
                 dec_filename = f'{BaseSDTrainProcess._decorator_save_name(self)}{step_num}.safetensors'
-                dec_file_path = os.path.join(self.save_root, dec_filename)
+                dec_file_path = os.path.join(output_root, dec_filename)
+                required.add(dec_filename)
                 decorator_state_dict = self.decorator.state_dict()
                 for key, value in decorator_state_dict.items():
                     if isinstance(value, torch.Tensor):
@@ -1452,10 +1487,11 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 adapter_name = BaseSDTrainProcess._adapter_save_name(self)
 
                 filename = f'{adapter_name}{step_num}.safetensors'
-                file_path = os.path.join(self.save_root, filename)
+                file_path = os.path.join(output_root, filename)
                 # save adapter
                 state_dict = self.adapter.state_dict()
                 if self.adapter_config.type == 't2i':
+                    required.add(filename)
                     save_t2i_from_diffusers(
                         state_dict,
                         output_file=file_path,
@@ -1465,6 +1501,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 elif self.adapter_config.type == 'control_net':
                     # save in diffusers format
                     name_or_path = file_path.replace('.safetensors', '')
+                    required.add(os.path.basename(name_or_path))
                     # move it to the new dtype and cpu
                     orig_device = self.adapter.device
                     orig_dtype = self.adapter.dtype
@@ -1488,6 +1525,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     adapter_back()
                 else:
                     direct_save = False
+                    required.add(filename)
                     if self.adapter_config.train_only_image_encoder:
                         direct_save = True
                     elif isinstance(self.adapter, CustomAdapter):
@@ -1534,13 +1572,15 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 # save refiner
                 refiner_name = self.job.name + '_refiner'
                 filename = f'{refiner_name}{step_num}.safetensors'
-                file_path = os.path.join(self.save_root, filename)
+                file_path = os.path.join(output_root, filename)
+                required.add(filename)
                 self.sd.save_refiner(
                     file_path,
                     save_meta,
                     get_torch_dtype(self.save_config.dtype)
                 )
             if self.train_config.train_unet or self.train_config.train_text_encoder:
+                required.add(os.path.basename(file_path))
                 self.sd.save(
                     file_path,
                     save_meta,
@@ -1555,7 +1595,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 'scale': self.snr_gos.scale.item(),
                 'gamma': self.snr_gos.gamma.item(),
             }
-            path_to_save = file_path = os.path.join(self.save_root, 'learnable_snr.json')
+            path_to_save = file_path = os.path.join(output_root, 'learnable_snr.json')
+            required.add('learnable_snr.json')
             with open(path_to_save, 'w') as f:
                 json.dump(json_data, f, indent=4)
         
@@ -1587,9 +1628,13 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     # Write a new file and swap the name, never rewrite in place: an interrupted save keeps the
                     # previous optimizer.pt, and in a folder that once held RAWR pairs optimizer.pt may be a hard
                     # link to a committed slot (rawr_pair._hard_link), which an in-place write would corrupt.
+                    if stage_extras:
+                        extras.checkpoint(os.path.join(stage, 'training_extras.pt'), curve_dir=self.save_root,
+                                          step=self.meta['training_info']['completed_steps'])
+                        required.add('training_extras.pt')
                     rawr_checkpoint.atomic_save(state_dict, os.path.join(stage, filename) if stage else file_path)
                     if stage:
-                        rawr_pair.commit_ordinary(self.save_root, stage, [os.path.basename(path) for path in raw_paths])
+                        rawr_pair.commit_ordinary(self.save_root, stage, required)
                         print_acc(f'Saved checkpoint to {self.save_root}')
                 print_acc(f"Saved optimizer to {file_path}")
             except Exception as e:
@@ -1599,7 +1644,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 print_acc("Could not save optimizer")
                 optimizer_failed = True
 
-        if getattr(self, 'training_extras', None) is not None and (rawr_pair_save is None or self.optimizer is None):
+        if extras is not None and self.optimizer is None:
             # A committed pair already wrote (and aliased) its own copy above.
             # Stamped with completed_steps: the value a resume restores into step_num (checked on restore).
             self.training_extras.checkpoint(os.path.join(self.save_root, 'training_extras.pt'),
@@ -1731,13 +1776,29 @@ class BaseSDTrainProcess(BaseTrainProcess):
     def hook_after_sd_init_before_load(self):
         pass
 
+    def _recover_before_resume(self):
+        if getattr(self, '_resume_recovery_done', False):
+            return
+        from training_extras import rawr_pair
+        distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
+        main = getattr(getattr(self, 'accelerator', None), 'is_main_process', True)
+        try:
+            if main:
+                rawr_pair.recover_ordinary(self.save_root)
+        finally:
+            if distributed:
+                torch.distributed.barrier()
+        if not main and os.path.isdir(os.path.join(self.save_root, rawr_pair.COMMITTED)):
+            raise RuntimeError('Main rank did not finish recovering the committed checkpoint')
+        self._resume_recovery_done = True
+
     def get_latest_save_path(self, name=None, post='', include_pretrained_lora=True, suffixes=('',)):
         if name == None:
             name = self.job.name
         from training_extras import rawr_checkpoint, rawr_pair
         if getattr(getattr(self, 'accelerator', None), 'is_main_process', True):
             BaseSDTrainProcess.flush_async_saves(self)
-            rawr_pair.recover_ordinary(self.save_root)
+        BaseSDTrainProcess._recover_before_resume(self)
         if rawr_checkpoint.is_rawr_name(getattr(self.train_config, 'lr_scheduler', None)) and not post:
             selected = rawr_pair.select(self.save_root, name)
             if selected is not None:
@@ -1792,7 +1853,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
         cache = getattr(self, '_optimizer_identity_cache', None)
         key = (stat.st_mtime_ns, stat.st_size)
         if cache is None or cache[0] != key:
-            cache = (key, checkpoint_identity.read_optimizer_identity(optimizer_path))
+            cache = (key, checkpoint_identity.read_optimizer_identity(
+                optimizer_path, legacy_prodigy=getattr(self.train_config, 'optimizer', '').lower().startswith('prodigy8bit')))
             self._optimizer_identity_cache = cache
         committed = cache[1]
 
@@ -1819,8 +1881,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
         record['artifacts'].append((path, generation if isinstance(generation, str) else None))
 
     def load_training_state_from_metadata(self, path):
-        if not self.accelerator.is_main_process:
-            return
+        # Each rank independently loads its optimizer and needs the same step and generation.
         if path is not None and self.network_config is not None and path == self.network_config.pretrained_lora_path:
             # dont load metadata from pretrained lora
             return
@@ -2827,6 +2888,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
         # torch.autograd.set_detect_anomaly(True)
         # run base process run
         BaseTrainProcess.run(self)
+        BaseSDTrainProcess._recover_before_resume(self)
         self._check_trainer_accumulation_capability()
         # process-wide, so set it both ways: run.py runs several jobs in one process
         torch.set_float32_matmul_precision('high' if self.train_config.allow_tf32 else 'highest')

@@ -388,6 +388,7 @@ def test_exm_stream_policy_and_numerical_updates(monkeypatch, param_on_host, mom
 def test_cuda_scaled_mm_and_exm_offload(monkeypatch):
     if torch.cuda.get_device_capability() < (8, 9):
         pytest.skip("requires SM89 or newer")
+    torch.manual_seed(89)
     layer = nn.Linear(64, 64, device="cuda", dtype=torch.bfloat16).requires_grad_(False)
     quantize(layer, weights="dynamic_fp8")
     scaled_mm = torch._scaled_mm
@@ -397,11 +398,21 @@ def test_cuda_scaled_mm_and_exm_offload(monkeypatch):
         successes.append(True)
         return result
     monkeypatch.setattr(torch, "_scaled_mm", record)
+    monkeypatch.delenv("AITK_DYNAMIC_FP8_BWD_MODE", raising=False)
     x = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     y = layer(x)
     assert successes and (y.float() - F.linear(x, layer.weight, layer.bias)).norm() / y.float().norm() < .08
     grad = torch.randn_like(y)
-    torch.testing.assert_close(torch.autograd.grad(y, x, grad)[0], grad @ layer.weight)
+    forward_calls = len(successes)
+    expected = grad @ layer.weight
+    grad_x = torch.autograd.grad(y, x, grad)[0].float()
+    assert len(successes) > forward_calls
+    reference = expected.float()
+    assert F.cosine_similarity(grad_x.flatten(), reference.flatten(), dim=0) > .999
+    assert (grad_x - reference).norm() / reference.norm() < .05
+
+    monkeypatch.setenv("AITK_DYNAMIC_FP8_BWD_MODE", "bf16")
+    torch.testing.assert_close(torch.autograd.grad(layer(x), x, grad)[0], expected)
 
     opts = dict(torch_compile=False, state_storage_dtype=torch.float32, use_stable_spam_clipping=False)
     p = nn.Parameter(torch.randn(8, 8, device="cuda"))

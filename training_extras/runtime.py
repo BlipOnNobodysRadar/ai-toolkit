@@ -37,15 +37,21 @@ class TrainingExtras(torch.nn.Module):
 
     def step(self): self.edm.step()
 
-    def checkpoint(self, path, curve_dir=None, step=None):
+    def checkpoint_payload(self, step):
         # step: completed training steps this state belongs to (what a resume restores into step_num);
         # restore refuses state from another checkpoint (a stale or mismatched resume).
         payload = {'config':self.config, 'module':self.state_dict(), 'dynamic':self.dynamic.state_dict(),
                    'step':None if step is None else int(step)}
         if self.edm.enabled:
             payload.update(optimizer=self.edm.aux_optimizer.state_dict(), scheduler=self.edm.aux_scheduler.state_dict())
-        torch.save(payload, str(path)+'.tmp')
+        return payload
+
+    def checkpoint(self, path, curve_dir=None, step=None):
+        torch.save(self.checkpoint_payload(step), str(path)+'.tmp')
         os.replace(str(path)+'.tmp', path)
+        self.write_curve(curve_dir if curve_dir is not None else os.path.dirname(path))
+
+    def write_curve(self, directory):
         if self.edm.enabled:
             import csv
             model=self.edm.model;training=model.training
@@ -56,7 +62,7 @@ class TrainingExtras(torch.nn.Module):
                     logvar=model._forward(t).detach()
                     weight=model.lambda_weights/torch.exp(logvar)
                 # The curve is a report for the save folder, even when the state lives in a RAWR pair slot.
-                curve=os.path.join(curve_dir if curve_dir is not None else os.path.dirname(path),'edm2-weighting.csv')
+                curve=os.path.join(directory,'edm2-weighting.csv')
                 with open(curve+'.tmp','w',newline='',encoding='utf-8') as f:
                     writer=csv.writer(f);writer.writerow(['timestep','sigma','log_variance','prediction_weight'])
                     writer.writerows(zip(t.cpu().tolist(),(t/model.num_train_timesteps).cpu().tolist(),logvar.cpu().tolist(),weight.cpu().tolist()))

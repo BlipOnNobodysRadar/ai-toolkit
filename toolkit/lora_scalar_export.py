@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+import json
 import os
 import warnings
 import sys
@@ -95,16 +96,54 @@ def _source_id(path, meta):
     return (GENERATION, meta[GENERATION]) if meta.get(GENERATION) else (SOURCE_DIGEST, sha256(path))
 
 
-def previous_source(path):
-    """Capture the raw generation before replacing the parent of an existing sibling."""
+def _raw_source(path):
     from safetensors import safe_open
-    if os.path.isfile(_sibling(path)) and os.path.isfile(path):
+    with safe_open(path, framework='pt') as f:
+        return _source_id(path, f.metadata() or {})
+
+
+def _recorded_source(path):
+    try:
+        with open(_retry_record(path), encoding='utf-8') as f:
+            prior = json.load(f)
+    except (FileNotFoundError, ValueError):
+        return None
+    if (isinstance(prior, list) and len(prior) == 2 and prior[0] in (GENERATION, SOURCE_DIGEST)
+            and isinstance(prior[1], str)):
+        return tuple(prior)
+
+
+def previous_source(path):
+    """Capture the last corroborated generation, including a sibling that survived a failed fold."""
+    from training_extras.rawr_pair import _write_manifest
+    dst = _sibling(path)
+    if os.path.isfile(dst) and os.path.isfile(path):
         try:
-            with safe_open(path, framework='pt') as f:
-                return _source_id(path, f.metadata() or {})
+            current = _raw_source(path)
+            if _owned(dst, path, [current]):
+                # Persist the proof before the raw checkpoint can advance.
+                try:
+                    _write_manifest(current, _retry_record(path))
+                except OSError as exc:
+                    warnings.warn(f'Could not retain scalar export retry information for {dst}: {exc}', RuntimeWarning)
+                return current
+            prior = _recorded_source(path)
+            if prior and _owned(dst, path, [prior]):
+                return prior
         except Exception:
-            pass  # An unreadable raw file cannot establish ownership.
+            pass
     return None
+
+
+def _retry_record(path):
+    return os.path.join(os.path.dirname(path), '.' + os.path.basename(path) + '.fold-retry.json')
+
+
+def _forget_retry(path):
+    try:
+        os.unlink(_retry_record(path))
+    except FileNotFoundError:
+        pass
 
 
 def _owned(dst, path, identities):
@@ -118,10 +157,16 @@ def _owned(dst, path, identities):
 
 
 def remove_owned_sibling(path):
+    from training_extras.rawr_pair import claim_owned
     dst = _sibling(path)
     try:
-        if os.path.isfile(dst) and _owned(dst, path, [previous_source(path)]):
-            os.unlink(dst)
+        def owns(claimed):
+            return _owned(claimed, path, [_raw_source(path), _recorded_source(path)])
+        with claim_owned(dst, owns):
+            pass
+        _forget_retry(path)
+    except FileExistsError as exc:
+        warnings.warn(str(exc), RuntimeWarning)
     except FileNotFoundError:
         pass
     except OSError as exc:
@@ -145,6 +190,7 @@ def _write_folded(dst, state, metadata, trainer_owned=False, replace_owned=None)
 
 
 def write_folded_sibling(path, state, metadata, previous=None):
+    from training_extras.rawr_pair import claim_owned
     if _deferred.get() or not isinstance(state, Mapping):
         return
     dst = _sibling(path)
@@ -152,18 +198,20 @@ def write_folded_sibling(path, state, metadata, previous=None):
         fold = os.environ.get('AITK_AUTO_FOLD_SCALAR', '1') != '0' and any(k.endswith(SCALAR_SUFFIX) for k in state)
         occupied = os.path.lexists(dst)
         if not occupied and not fold:
+            _forget_retry(path)
             return
         meta = dict(metadata or {})
         source = _source_id(path, meta)
-        if occupied and not _owned(dst, path, [source, previous]):
-            warnings.warn(f'Preserving scalar export with unverified ownership: {dst}', RuntimeWarning)
-            return
+        def owns(candidate):
+            return _owned(candidate, path, [source, previous])
         if fold:
             meta[SOURCE_STEM] = os.path.splitext(os.path.basename(path))[0]
             meta[source[0]] = source[1]
-            _write_folded(dst, state, meta, True, lambda: _owned(dst, path, [source, previous]))
+            _write_folded(dst, state, meta, True, owns)
         elif occupied:
-            os.unlink(dst)
+            with claim_owned(dst, owns):
+                pass
+        _forget_retry(path)
     except Exception as exc:
         warnings.warn(f'Raw checkpoint saved; could not update scalar export {dst}: {exc}', RuntimeWarning)
 
@@ -196,10 +244,10 @@ def export_file(src: str, dst: str | None = None) -> tuple:
         for k in f.keys():
             state[k] = f.get_tensor(k)
     replace_owned = None
-    if os.path.basename(dst).endswith('-comfy.safetensors'):
+    if os.path.normcase(os.path.basename(dst)).endswith('-comfy.safetensors'):
         source = _source_id(src, meta)
-        replace_owned = lambda: _owned(dst, src, [source])
-        if os.path.lexists(dst) and not replace_owned():
+        replace_owned = lambda candidate: _owned(candidate, src, [source])
+        if os.path.lexists(dst) and not replace_owned(dst):
             raise FileExistsError(f'Unverified scalar export ownership: {dst}')
         meta[SOURCE_STEM] = os.path.splitext(os.path.basename(src))[0]
         meta[source[0]] = source[1]

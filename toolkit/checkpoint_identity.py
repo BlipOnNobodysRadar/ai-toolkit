@@ -12,6 +12,7 @@ EMA weights.
 import hashlib
 import json
 import os
+import pickle
 import uuid
 import warnings
 
@@ -251,12 +252,24 @@ def check(identity, current, artifacts, step, check_step, path, optimizer_path):
                       f'cannot be certified as an exact continuation', RuntimeWarning, stacklevel=2)
 
 
-def read_optimizer_identity(path):
+def load_optimizer_file(path, *, legacy_prodigy=False, mmap=None):
+    options = dict(map_location='cpu', weights_only=True, mmap=mmap)
+    try:
+        return torch.load(path, **options)
+    except pickle.UnpicklingError as exc:
+        if not legacy_prodigy or 'Unsupported global: GLOBAL toolkit.optimizers.optimizer_utils.Auto8bitTensor' not in str(exc):
+            raise
+    from toolkit.optimizers.optimizer_utils import Auto8bitTensor
+    with torch.serialization.safe_globals([Auto8bitTensor]):
+        return torch.load(path, **options)
+
+
+def read_optimizer_identity(path, *, legacy_prodigy=False):
     """optimizer.pt's save record, without reading its tensors; None if absent, legacy, unreadable or malformed."""
     if not os.path.exists(path):
         return None
     try:
-        state = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
+        state = load_optimizer_file(path, mmap=True, legacy_prodigy=legacy_prodigy)
     except Exception:
         return None
     try:

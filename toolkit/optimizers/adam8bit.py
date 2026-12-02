@@ -22,7 +22,9 @@ class Auto8bitStateMixin:
         for pid, entry in state_dict['state'].items():
             ordinary[pid] = {}
             for key, value in entry.items():
-                if isinstance(value, dict) and value.get('_type') == 'Auto8bitTensor':
+                if isinstance(value, Auto8bitTensor):  # legacy Prodigy8 pickle
+                    moments.setdefault(pid, {})[key] = value.state_dict()
+                elif isinstance(value, dict) and value.get('_type') == 'Auto8bitTensor':
                     moments.setdefault(pid, {})[key] = value['state']
                 else:
                     ordinary[pid][key] = value

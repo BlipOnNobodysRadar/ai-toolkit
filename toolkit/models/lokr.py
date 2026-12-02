@@ -400,7 +400,7 @@ class LokrModule(ToolkitModuleMixin, nn.Module):
             drop = torch.rand(delta.size(-1), device=delta.device) < self.rank_dropout
             delta = delta * drop.to(delta.dtype)
 
-        multiplier = torch.mean(self.network_ref().torch_multiplier).to(compute_dtype)
+        multiplier = torch.mean(getattr(self.network_ref(), self._strength_attr)).to(compute_dtype)
         delta = delta * multiplier
 
         return (base_out + delta).to(orig_dtype)
@@ -418,7 +418,7 @@ class LokrModule(ToolkitModuleMixin, nn.Module):
 
         orig_weight = self.get_orig_weight(x.device)
         lokr_weight = self.get_weight(orig_weight).to(dtype=orig_weight.dtype)
-        multiplier = self.network_ref().torch_multiplier
+        multiplier = getattr(self.network_ref(), self._strength_attr)
 
         if x.dtype != orig_weight.dtype:
             x = x.to(dtype=orig_weight.dtype)
