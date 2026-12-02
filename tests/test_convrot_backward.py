@@ -117,3 +117,86 @@ def test_grouped_tail_and_weight_strides():
         q, s = cr.quantize_int8_rows(g[:, sl].float() * scales[sl])
         ref += (q.int() @ w[sl].int()).float() * s[:, None]
     torch.testing.assert_close(dx, cr.rotate(ref.half(), 16), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("rot", [16, 64, 256])
+def test_rot_quant_integer_boundary_matches_both_paths(rot):
+    torch.manual_seed(767)
+    x = torch.randint(-128, 128, (37, 3072)).bfloat16()
+    x[0].zero_()
+    rotated = cr.rotate(x, rot).contiguous()
+    q, s = cr._rot_quant(x, rot, 127)
+    qr, sr = cr._int8_act_quant_padded(rotated)
+    assert torch.equal(q, qr) and torch.equal(s, sr)
+    qr, sr = torch.zeros_like(q), torch.ones_like(s)
+    cr._get_int8_kernels()[0][(len(x),)](rotated, qr, sr, 3072, QMAX=127, BLOCK_K=2048)
+    assert torch.equal(q, qr) and torch.equal(s, sr)
+
+
+def test_two_region_prep_and_frozen_cache():
+    torch.manual_seed(89)
+    g = torch.randn(131, 35).bfloat16().t()
+    g[0].zero_()
+    scales = torch.rand(131)
+    w = torch.randint(-128, 128, (269, 131), dtype=torch.int8).t()
+    expected_q, expected_s = cr._int8_act_quant_padded(g.float() * scales)
+    for cache in (False, True):
+        q, gs, wt = cr._vendor_backward_prepare(g, scales, w, cache)
+        assert torch.equal(q, expected_q) and torch.equal(gs, expected_s)
+        assert wt.is_contiguous() and torch.equal(wt, w.t())
+        assert (w in cr._wt_cache) == cache
+    q, gs, hit = cr._vendor_backward_prepare(g * 2, scales, w, True)
+    assert hit is wt and torch.equal(q, expected_q)
+    assert torch.equal(gs[:35], cr.quantize_int8_rows(g.float() * 2 * scales)[1])
+    w[0].add_(1)
+    _, _, miss = cr._vendor_backward_prepare(g, scales, w, True)
+    assert miss is not hit and torch.equal(miss, w.t())
+
+
+def test_streamed_wide_prep():
+    torch.manual_seed(73)
+    k = 28672
+    g = torch.randn(k, 3).bfloat16().t()
+    scales = torch.rand(k)
+    w = torch.randint(-128, 128, (k, 7), dtype=torch.int8)
+    codes, row_scales = cr._int8_act_quant_padded(g.float() * scales)
+    q, s, wt = cr._vendor_backward_prepare(g, scales, w, False)
+    assert torch.equal(q, codes) and torch.equal(s, row_scales) and torch.equal(wt, w.t())
+
+
+@pytest.mark.parametrize("codes_only", [False, True])
+def test_requantization_releases_resident_transpose(codes_only):
+    quant = cr.ConvRotInt8Quantizer(16)
+    module = torch.nn.Linear(32, 32)
+    w = module.weight.detach()
+    quant.quantize_(module, w)
+    old = module.cr8_qdata
+    cr._vendor_backward_prepare(torch.ones(2, 32), quant._scales(module), old, True)
+    assert old in cr._wt_cache
+    (quant.requantize_codes_ if codes_only else quant.requantize_)(module, -w)
+    assert old not in cr._wt_cache and module.cr8_qdata not in cr._wt_cache
+
+
+def test_resident_cache_through_compiled_backward(monkeypatch):
+    from toolkit.util.ostris_quant import convert_linear_to_ostris, get_ostris_quantizer
+    monkeypatch.setattr(cr, "_int8_gemm_supported", lambda device: True)
+    # Exercise the vendor preparation on CPU with the same arguments the
+    # registered backward supplies on CUDA.
+    seen = []
+    def interpreted_dx(g, w, scales, rot, cache_wt):
+        q, gs, wt = cr._vendor_backward_prepare(g, scales, w, cache_wt)
+        seen.append(wt)
+        acc = torch._int_mm(q, wt.t())[:len(g)]
+        return cr.rotate((acc.float() * gs[:len(g), None]).to(g.dtype), rot)
+    monkeypatch.setattr(cr, "_int8_dx", interpreted_dx)
+    layer = torch.nn.Linear(32, 32).requires_grad_(False)
+    convert_linear_to_ostris(layer, get_ostris_quantizer("convrot8"))
+    run = torch.compile(layer, backend="aot_eager", fullgraph=True)
+    x = torch.randn(17, 32, requires_grad=True)
+    results = []
+    for mode in ("0", "1", "1", "0"):
+        monkeypatch.setenv("AITK_CONVROT_CACHE_WT", mode)
+        results.append(torch.autograd.grad(run(x).sum(), x)[0])
+    assert seen[0] is not seen[1] and seen[1] is seen[2]
+    assert seen[3] is not seen[2] and layer.cr8_qdata not in cr._wt_cache
+    assert all(torch.equal(dx, results[0]) for dx in results)

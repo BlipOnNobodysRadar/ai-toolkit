@@ -61,11 +61,23 @@ def transport(monkeypatch):
         pins[result.untyped_storage()._cdata] = result
         return result
 
-    empty, to = torch.empty, torch.Tensor.to
+    empty, to, copy_ = torch.empty, torch.Tensor.to, torch.Tensor.copy_
+    slots = {}
     def allocate(*args, **kwargs):
         pinned = kwargs.pop("pin_memory", False)
+        if kwargs.get("device") == cuda:
+            kwargs["device"] = "cpu"
+            result = empty(*args, **kwargs)
+            slots[result.untyped_storage()._cdata] = result
+            return result
         result = empty(*args, **kwargs)
         return pin(result) if pinned else result
+
+    def into(t, src, *args, **kwargs):
+        if t.untyped_storage()._cdata in slots:
+            assert kwargs.get("non_blocking")
+            reads.append((current, src.is_pinned(), src.nbytes))
+        return copy_(t, src, *args, **kwargs)
 
     def copy(t, *args, **kwargs):
         if args and args[0] == cuda:
@@ -90,12 +102,15 @@ def transport(monkeypatch):
     monkeypatch.setattr(torch.cuda, "Event", Event)
     monkeypatch.setattr(torch.cuda, "Stream", Stream)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda *_: {"num_alloc_retries": 0})
     monkeypatch.setattr(torch, "empty", allocate)
     monkeypatch.setattr(torch.Tensor, "to", copy)
+    monkeypatch.setattr(torch.Tensor, "copy_", into)
     monkeypatch.setattr(torch.Tensor, "pin_memory", pin)
     monkeypatch.setattr(torch.Tensor, "is_pinned", lambda t: t.untyped_storage()._cdata in pins)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
-    return SimpleNamespace(device=cuda, compute=compute, waits=waits, reads=reads, calls=calls, events=events)
+    return SimpleNamespace(device=cuda, compute=compute, waits=waits, reads=reads, calls=calls,
+                           events=events, slots=slots)
 
 
 class Chain(nn.Module):
@@ -173,11 +188,13 @@ def test_warm_forward_and_reverse_hit_every_successor(transport, monkeypatch):
 
 @pytest.mark.parametrize("qtype", ["convrot8", "dynamic_fp8"])
 def test_quantized_pinning_dma_and_checkpoint_gradient(transport, monkeypatch, qtype):
+    from toolkit.util import convrot_quant as cr
+    monkeypatch.setattr(cr, "_int8_gemm_supported", lambda device: True)
     torch.manual_seed(31)
     original = nn.Sequential(*(nn.Linear(32, 32).requires_grad_(False) for _ in range(3)))
     for layer in original:
         convert_linear_to_ostris(layer, get_ostris_quantizer(qtype))
-    sample = torch.randn(4, 32)
+    sample = torch.randn(17, 32)
     monkeypatch.setattr(mm, "PREFETCH_MIN_BYTES", 1024)
     def run(coalesced, prefetch):
         monkeypatch.setenv("AITK_COALESCED_OSTRIS_H2D", str(coalesced))
@@ -205,7 +222,7 @@ def test_quantized_pinning_dma_and_checkpoint_gradient(transport, monkeypatch, q
             (y.sum() / 4).backward()
             results.append((y.detach(), probe.grad.clone()))
         assert len(replay_ends) == 4
-        assert len(transport.events) == events == 24
+        assert len(transport.events) == events
         transport.reads.clear()
         with torch.no_grad():
             model(sample)
@@ -239,7 +256,8 @@ def test_required_oom_retries_on_another_compute_stream(transport, monkeypatch, 
 
     baseline = forward_backward()
     reader = torch.cuda.Stream()
-    ring = model._memory_manager.state["forward"]
+    ring = model._memory_manager.slab_ring or model._memory_manager.state["forward"]
+    initial_events = len(transport.events)
 
     def fail(*args, **kwargs):
         raise torch.OutOfMemoryError("required operation")
@@ -261,7 +279,8 @@ def test_required_oom_retries_on_another_compute_stream(transport, monkeypatch, 
         model(x)
         model(x)
     assert (ring.stream, reader) in transport.waits
-    assert len(ring.values) == 4 and len(transport.events) == 24
+    assert len(ring.values) == ((2 if ahead else 1) if coalesced else 4)
+    assert len(transport.events) == initial_events
 
 
 def test_cutoff_excludes_bias_and_trainable_weights(transport, monkeypatch):
@@ -294,13 +313,120 @@ def test_default_is_single_pinned_dma_without_lookahead(transport, monkeypatch):
 
 
 def test_default_enables_large_weight_prefetch(transport, monkeypatch):
-    model = nn.Sequential(nn.Linear(32, 32).requires_grad_(False))
-    convert_linear_to_ostris(model[0], get_ostris_quantizer("dynamic_fp8"))
+    model = nn.Sequential(*(nn.Linear(32, 32).requires_grad_(False) for _ in range(2)))
+    for layer in model:
+        convert_linear_to_ostris(layer, get_ostris_quantizer("dynamic_fp8"))
     monkeypatch.setattr(mm, "PREFETCH_MIN_BYTES", 1)
     monkeypatch.delenv("AITK_OFFLOAD_PREFETCH", raising=False)
     MemoryManager.attach(model, transport.device)
     layer = model[0]._layer_memory_manager
     assert layer.packed.is_pinned() and layer.ahead_forward is not None and layer.ahead_backward is not None
+
+
+@pytest.mark.parametrize("mode,depth", [("0", 1), ("auto", 2), ("1", 2)])
+def test_convrot_pool_delayed_backward_and_higher_order(transport, monkeypatch, mode, depth):
+    from toolkit.util import convrot_quant as cr
+    monkeypatch.setattr(cr, "_int8_gemm_supported", lambda device: True)
+    monkeypatch.setattr(mm, "PREFETCH_MIN_BYTES", 1)
+    monkeypatch.setenv("AITK_OFFLOAD_PREFETCH", mode)
+    torch.manual_seed(621)
+    model = nn.Sequential(*(nn.Linear(i, o).requires_grad_(False) for i, o in
+                            ((32, 64), (64, 32), (32, 32), (32, 32))))
+    for layer in model:
+        convert_linear_to_ostris(layer, get_ostris_quantizer("convrot8"))
+    ref = deepcopy(model)
+    MemoryManager.attach(model, transport.device)
+    pool = model._memory_manager.slab_ring
+    assert len(transport.slots) == pool.depth == depth
+    assert all(s.nbytes == max(l._layer_memory_manager.packed.nbytes for l in model) for s in pool.slots)
+    x = torch.randn(19, 32, requires_grad=True)
+    host = {l._layer_memory_manager.packed.untyped_storage()._cdata for l in model}
+    saved = []
+
+    def pack(t):
+        saved.append(t.untyped_storage()._cdata)
+        return t
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        a, b = model(x), model(-x)
+    assert saved and set(saved) == host
+    reader = torch.cuda.Stream()
+    with torch.cuda.stream(reader):
+        dx = torch.autograd.grad(b.sum() + a.sum(), x, retain_graph=True)[0]
+    assert torch.equal(dx, torch.autograd.grad(ref(x).sum() + ref(-x).sum(), x)[0])
+    transfer = model._memory_manager.state["transfer_stream"]
+    assert sum(s is transfer for s, _, _ in transport.reads) == 4 * len(model)
+    assert (reader, transfer) in transport.waits and (transfer, reader) in transport.waits
+    g = torch.randn_like(a, requires_grad=True)
+    first = torch.autograd.grad(a, x, g, create_graph=True)[0]
+    model(x)  # overwrite every forward slot before differentiating dX
+    second = torch.autograd.grad(first.sum(), g)[0]
+    expected = torch.autograd.grad(ref(x), x, g, create_graph=True)[0]
+    torch.testing.assert_close(second, torch.autograd.grad(expected.sum(), g)[0], rtol=0, atol=0)
+    assert len(transport.slots) == depth
+
+
+def test_auto_pool_oom_uses_single_demand_slot(transport, monkeypatch):
+    allocate = torch.empty
+    def tight(*args, **kwargs):
+        if kwargs.get("device") == transport.device and transport.slots:
+            raise torch.OutOfMemoryError("second fixed slot")
+        return allocate(*args, **kwargs)
+    monkeypatch.setattr(torch, "empty", tight)
+    monkeypatch.setattr(mm, "PREFETCH_MIN_BYTES", 1)
+    model = nn.Sequential(*(nn.Linear(32, 32).requires_grad_(False) for _ in range(3)))
+    for layer in model:
+        convert_linear_to_ostris(layer, get_ostris_quantizer("dynamic_fp8"))
+    with pytest.warns(RuntimeWarning, match="reserved 1 slots"):
+        MemoryManager.attach(model, transport.device)
+    assert model._memory_manager.slab_ring.depth == 1
+    assert all(l._layer_memory_manager.ahead_forward is None for l in model)
+    x = torch.randn(3, 32, requires_grad=True)
+    model(x).sum().backward()
+    assert torch.isfinite(x.grad).all() and len(transport.slots) == 1
+
+
+@pytest.mark.parametrize("mode,depth", [("auto", 1), ("1", 2)])
+def test_live_allocator_retry_and_detach(transport, monkeypatch, mode, depth):
+    monkeypatch.setenv("AITK_OFFLOAD_PREFETCH", mode)
+    monkeypatch.setattr(mm, "PREFETCH_MIN_BYTES", 1)
+    stats = {"num_alloc_retries": 8}
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda *_: stats)
+    model = nn.Sequential(*(nn.Linear(32, 32).requires_grad_(False) for _ in range(3)))
+    for layer in model:
+        convert_linear_to_ostris(layer, get_ostris_quantizer("dynamic_fp8"))
+    MemoryManager.attach(model, transport.device)
+    pool = model._memory_manager.slab_ring
+    x = torch.randn(3, 32, requires_grad=True)
+    expected = model(x)
+    sync_grad_transfers()
+    assert pool.depth == 2
+    stats["num_alloc_retries"] += 1
+    sync_grad_transfers()
+    assert pool.depth == len(pool.slots) == depth
+    actual = model(x)
+    assert torch.equal(actual, expected)
+    assert torch.equal(torch.autograd.grad(actual.sum(), x)[0], torch.autograd.grad(expected.sum(), x)[0])
+    MemoryManager.detach(model)
+    assert not pool.slots and not pool.values and pool.pending is None
+
+
+def test_prediction_survives_interleaved_demand_slot(transport, monkeypatch):
+    monkeypatch.setattr(mm, "PREFETCH_MIN_BYTES", 1)
+    model = nn.Sequential(*(nn.Linear(32, 32).requires_grad_(False) for _ in range(3)))
+    for layer in model:
+        convert_linear_to_ostris(layer, get_ostris_quantizer("dynamic_fp8"))
+    MemoryManager.attach(model, transport.device)
+    host = model[1].weight_fp8
+    x = torch.randn(3, 32)
+    model[0](x)  # predict layer 1 into slot B
+    layer = model[0]._layer_memory_manager
+    pool = layer.slab_ring
+    with pool.demand(layer.copy_slab, (layer.packed,), x.dtype, False, transport.compute):
+        pass  # occupy slot A, leaving cursor at B again
+    expected = nn.functional.linear(x, model[1].weight, model[1].bias)
+    assert torch.equal(model[1](x), expected)
+    assert model[1].weight_fp8 is host
 
 
 def test_pageable_replacement_fails_before_dma_when_pin_unavailable(transport, monkeypatch):
