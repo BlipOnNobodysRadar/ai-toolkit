@@ -904,22 +904,28 @@ class _BouncingFP8Fn(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, host_bias, staged_bias, weight, scale, host_weight, host_scale, layer):
-        from toolkit.util.dynamic_fp8_quant import _FrozenFP8Linear
+        from toolkit.util.dynamic_fp8_quant import _frozen_fp8_linear
+        if x.dtype != torch.float64 and torch.is_autocast_enabled(x.device.type):
+            x = x.to(torch.get_autocast_dtype(x.device.type))
         ctx.layer, ctx.dtype = layer, x.dtype
         ctx.bias_device = host_bias.device if host_bias is not None else None
-        return _FrozenFP8Linear.forward(ctx, x, weight, scale, staged_bias, host_weight, host_scale)
+        if ctx.needs_input_grad[0]:
+            ctx.save_for_backward(
+                host_weight if host_weight is not None else weight,
+                host_scale if host_scale is not None else scale,
+            )
+        return _frozen_fp8_linear(x, weight, scale, staged_bias, None, None)
 
     @staticmethod
     def backward(ctx, grad):
-        from toolkit.util.dynamic_fp8_quant import _FrozenFP8Linear
+        from toolkit.util.dynamic_fp8_quant import _frozen_fp8_dx
         dx = db = None
         if ctx.needs_input_grad[0]:
             layer = ctx.layer
             with torch.cuda.device(layer.manager.process_device), layer.stage(
                 ctx.saved_tensors, ctx.dtype, True, torch.cuda.current_stream()
             ) as (staged, _):
-                native = SimpleNamespace(saved_tensors=staged, needs_input_grad=(True, False, False, False))
-                dx = _FrozenFP8Linear.backward(native, grad)[0]
+                dx = _frozen_fp8_dx(grad, *staged)
         if ctx.needs_input_grad[1]:
             db = grad.sum_to_size(grad.shape[-1]).to(ctx.bias_device)
         return dx, db, None, None, None, None, None, None
