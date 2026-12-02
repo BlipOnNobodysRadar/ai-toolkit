@@ -8,6 +8,32 @@ from toolkit.advanced_prompt_embeds import AdvancedPromptEmbeds
 from training_extras import toolkit_validation as tv
 
 
+def test_dpo_accumulates_on_device_and_publishes_once(monkeypatch):
+    from toolkit.diffusion_dpo import accumulate_dpo_metrics, pair_weights, publish_dpo_metrics
+
+    trainer = SimpleNamespace(additional_logs={}, train_config=SimpleNamespace(dpo_beta=2.))
+    weights = torch.tensor([1., 3.])
+    margins = torch.tensor([2., -1.])
+    checks = []
+    with monkeypatch.context() as mp:
+        # Exercise CUDA guard dispatch while every tensor remains on the CPU.
+        mp.setattr(torch, "_assert_async", lambda valid, msg: checks.append((valid, msg)))
+        mp.setattr(torch.Tensor, "is_cuda", property(lambda t: True))
+        for attr in ("item", "tolist", "__bool__", "cpu"):
+            mp.setattr(torch.Tensor, attr, lambda *a: pytest.fail("microbatch read a device value"))
+        for _ in range(3):
+            w = pair_weights(margins, weights)
+            accumulate_dpo_metrics(trainer, w, margins, -margins, margins)
+    assert len(checks) == 3 and all(bool(valid) for valid, _ in checks)
+    reads = []
+    tolist = torch.Tensor.tolist
+    monkeypatch.setattr(torch.Tensor, "tolist", lambda t: reads.append(t.numel()) or tolist(t))
+    publish_dpo_metrics(trainer)
+    assert reads == [5] and trainer._dpo_metric_totals is None
+    assert trainer.additional_logs["dpo/margin"] == -.25
+    assert trainer.additional_logs["dpo/accuracy"] == .25
+
+
 class _SchedulerConfig:
     num_train_timesteps = 1000
 

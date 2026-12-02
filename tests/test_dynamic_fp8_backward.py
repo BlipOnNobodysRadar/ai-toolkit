@@ -287,3 +287,120 @@ def test_auto_vs_forced_modes(monkeypatch):
     assert not fp._prefer_fp8_dx(32768, 3072, 16384)
     monkeypatch.setenv("AITK_DYNAMIC_FP8_BWD_MODE", "fp8")
     assert fp._prefer_fp8_dx(1, 128, 256)
+
+
+def test_resident_transpose_reuse_invalidation_and_paging(monkeypatch):
+    from types import SimpleNamespace
+    from toolkit.util.ostris_quant import convert_linear_to_ostris
+
+    layer = torch.nn.Linear(32, 48, dtype=torch.bfloat16, bias=False).requires_grad_(False)
+    convert_linear_to_ostris(layer, fp.DynamicFP8Quantizer())
+    x = torch.randn(32, 32, dtype=torch.bfloat16, requires_grad=True)
+    g = torch.randn(32, 48, dtype=x.dtype)
+    copies = []
+    transpose = fp.transpose_fp8_2d
+
+    def record(w):
+        copies.append(w.shape)
+        return transpose(w)
+
+    def dx():
+        return torch.autograd.grad(layer(x), x, g)[0]
+
+    monkeypatch.setattr(fp, "transpose_fp8_2d", record)
+    monkeypatch.setattr(fp, "_can_use_scaled_mm", lambda *args: True)
+    monkeypatch.setenv("AITK_DYNAMIC_FP8_BWD_MODE", "fp8")
+    monkeypatch.setenv("AITK_FP8_CACHE_WT", "0")
+    ref = dx()
+    monkeypatch.setenv("AITK_FP8_CACHE_WT", "1")
+    assert torch.equal(dx(), ref) and torch.equal(dx(), ref)
+    assert len(copies) == 2
+    layer.requantize_(torch.randn(48, 32))
+    actual = dx()
+    assert len(copies) == 3 and not torch.equal(actual, ref)
+    layer._layer_memory_manager = SimpleNamespace(staged_cpu_buffers={
+        "weight_fp8": layer.weight_fp8.clone(), "weight_scale": layer.weight_scale.clone()})
+    assert torch.equal(dx(), actual) and torch.equal(dx(), actual)
+    assert len(copies) == 5
+
+
+def test_compiled_cache_cold_warm_requantize(monkeypatch):
+    from torch._dynamo.backends.registry import lookup_backend
+    from toolkit.util.ostris_quant import convert_linear_to_ostris
+
+    layer = torch.nn.Linear(32, 48, dtype=torch.bfloat16, bias=False).requires_grad_(False)
+    convert_linear_to_ostris(layer, fp.DynamicFP8Quantizer())
+    x = torch.randn(32, 32, dtype=torch.bfloat16, requires_grad=True)
+    dy = torch.randn(32, 48, dtype=x.dtype)
+    monkeypatch.setenv("AITK_FP8_CACHE_WT", "1")
+    monkeypatch.setenv("AITK_DYNAMIC_FP8_BWD_MODE", "fp8")
+    monkeypatch.setattr(fp, "_can_use_scaled_mm", lambda *a: True)
+    graphs, copies = [], []
+    lower, transpose = lookup_backend("aot_eager"), fp.transpose_fp8_2d
+
+    def backend(graph, inputs):
+        graphs.append(graph)
+        return lower(graph, inputs)
+
+    def record(w):
+        copies.append(w.shape)
+        return transpose(w)
+
+    monkeypatch.setattr(fp, "transpose_fp8_2d", record)
+    torch._dynamo.reset()
+    try:
+        compiled = torch.compile(layer, backend=backend, dynamic=True, fullgraph=True)
+        initial = torch.autograd.grad(compiled(x), x, dy)[0]
+        assert torch.equal(torch.autograd.grad(compiled(x), x, dy)[0], initial)
+        assert len(copies) == 1 and len(graphs) == 1
+        layer.requantize_(torch.randn(48, 32))
+        assert not torch.equal(torch.autograd.grad(compiled(x), x, dy)[0], initial)
+        assert len(copies) == 2 and len(graphs) == 1
+    finally:
+        torch._dynamo.reset()
+
+
+@interpreter
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_full_tile_quant_bytes_and_nan(dtype):
+    # Separate NaNs so tensorwise amax does not poison the finite-code fixture.
+    raw = torch.arange(256, dtype=torch.uint8)
+    finite = raw[(raw & 127) != 127]
+    x = finite.repeat(8192 // finite.numel() + 1)[:8192].view(fp.FP8).to(dtype)
+    for nan in (None, 127, 255):
+        if nan is not None:
+            x[23] = raw[nan:nan + 1].view(fp.FP8).to(dtype)[0]
+        q, s = fp._triton_quantize(x, x.shape, 2)
+        qr, sr = fp._quantize_tensor(x)
+        torch.testing.assert_close(s, sr, rtol=0, atol=0, equal_nan=True)
+        assert torch.equal(q.view(torch.uint8), qr.view(torch.uint8))
+
+
+@pytest.mark.skipif(os.getenv("TRITON_INTERPRET") == "1", reason="requires compilation mode")
+def test_offline_sm89_vectorized_amax_quant(tmp_path, monkeypatch, capsys):
+    import re
+    triton = pytest.importorskip("triton")
+    from triton import knobs
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(knobs.nvidia, "dump_ptxas_log", True)
+    for dtype in ("*bf16", "*fp16"):
+        for fn in (fp._partial_amax_kernel, fp._fp8_quant_kernel):
+            sig = dict(x=dtype, partials="*fp32", n="i32")
+            const = dict(BLOCK=4096, FULL=True)
+            if fn is fp._fp8_quant_kernel:
+                sig.update(out="*u8", scale_out="*fp32", padded_n="i32", groups="i32")
+                const.update(LOCAL=False, REDUCE=512)
+            sig.update({name: "constexpr" for name in const})
+            attrs = {(fn.arg_names.index(name),): [["tt.divisibility", 16]]
+                     for name, ty in sig.items() if ty.startswith("*")}
+            binary = triton.compile(ASTSource(fn, sig, const, attrs), target=GPUTarget("cuda", 89, 32),
+                                    options={"num_warps": 8})
+            assert binary.asm["cubin"].startswith(b"\x7fELF")
+            ptx = binary.asm["ptx"]
+            assert re.search(r"ld\.global\.(?:v4\.b32|v2\.b64|b128)", ptx)
+            if fn is fp._fp8_quant_kernel:
+                assert re.search(r"st\.global\.(?:v4\.b32|v2\.b64|b128)", ptx)
+            assert "0 bytes spill stores, 0 bytes spill loads" in capsys.readouterr().out

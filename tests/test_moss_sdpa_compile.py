@@ -12,6 +12,54 @@ from toolkit import regional_compile
 from toolkit.util.quantize import quantize_module
 
 
+def test_selective_checkpoint_exact_gradients_and_graph_reuse(monkeypatch):
+    from torch._dynamo.backends.registry import lookup_backend
+
+    torch.manual_seed(72)
+    model = moss.MossImageTransformer(moss.MossImageParams(
+        dim=32, num_heads=2, ffn_dim=64, freq_dim=16, text_dim=16, latent_channels=8, num_layers=42))
+    model.gradient_checkpointing = True
+    compiled_graphs, checkpointed = [], []
+    lower = lookup_backend("aot_eager")
+    original = model._ckpt
+
+    def backend(graph, inputs):
+        compiled_graphs.append(graph)
+        return lower(graph, inputs)
+
+    def record(module, *args, **kwargs):
+        if module in model.layers:
+            checkpointed.append(list(model.layers).index(module))
+        return original(module, *args, **kwargs)
+
+    monkeypatch.setattr(regional_compile, "regional_backend", lambda mode: backend)
+    monkeypatch.setattr(model, "_ckpt", record)
+    torch._dynamo.reset()
+    try:
+        regional_compile.compile_transformer_blocks(model, ["layers"], mode="default", dynamic=True, fullgraph=True)
+        x = torch.randn(2, 8, 3, 5, requires_grad=True)
+        ctx = torch.randn(2, 7, 16, requires_grad=True)
+        differentiable = (x, ctx, *model.parameters())
+        for ratio, expected in [(1., list(range(42))), (.5, list(range(0, 42, 2)))]:
+            checkpointed.clear()
+            model.checkpoint_blocks_ratio = ratio
+            output = model(x, torch.ones(2), ctx)
+            grads = torch.autograd.grad(output.square().sum(), differentiable, allow_unused=True)
+            assert checkpointed == expected
+            assert len(compiled_graphs) == 1
+            if ratio == 1.:
+                ref, ref_grads = output.detach(), grads
+            else:
+                assert torch.equal(output, ref)
+                for actual, reference in zip(grads, ref_grads):
+                    if reference is None:
+                        assert actual is None
+                    else:
+                        assert torch.equal(actual, reference)
+    finally:
+        torch._dynamo.reset()
+
+
 @pytest.mark.parametrize("depth,compiler", [(2, "aot_eager"), (42, "aot_eager"), (2, "inductor"), (42, "inductor")])
 def test_fullgraph_dynamic_fp8_short_long_short(depth, compiler, monkeypatch):
     from torch._dynamo.backends.registry import lookup_backend

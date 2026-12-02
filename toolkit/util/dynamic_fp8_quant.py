@@ -43,27 +43,28 @@ if triton is not None:
             return v.to(DTYPE)
 
     @triton.jit
-    def _partial_amax(x, partials, n, group, groups, BLOCK: tl.constexpr):
+    def _partial_amax(x, partials, n, group, groups, BLOCK: tl.constexpr, FULL: tl.constexpr = False):
         lanes = tl.arange(0, BLOCK)
         # Positive IEEE bits are ordered as uint32, with NaN above infinity.
         # This also preserves BF16 subnormals on targets using float FTZ.
         acc = tl.full((BLOCK,), 0, tl.uint32)
         for tile in range(group, tl.cdiv(n, BLOCK), groups):
             offsets = tl.cast(tile, tl.int64) * BLOCK + lanes
-            v = _load_fp32(x + offsets, offsets < n)
+            v = _load_fp32(x + offsets, True if FULL else offsets < n)
             acc = tl.maximum(acc, tl.abs(v).to(tl.uint32, bitcast=True))
         tl.store(partials + group, tl.max(acc, 0).to(tl.float32, bitcast=True))
 
     @triton.jit
-    def _partial_amax_kernel(x, partials, n, BLOCK: tl.constexpr):
-        _partial_amax(x, partials, n, tl.program_id(0), tl.num_programs(0), BLOCK)
+    def _partial_amax_kernel(x, partials, n, BLOCK: tl.constexpr, FULL: tl.constexpr = False):
+        _partial_amax(x, partials, n, tl.program_id(0), tl.num_programs(0), BLOCK, FULL)
 
     @triton.jit
     def _fp8_quant_kernel(x, partials, out, scale_out, n, padded_n, groups,
-                          REDUCE: tl.constexpr, BLOCK: tl.constexpr, LOCAL: tl.constexpr):
+                          REDUCE: tl.constexpr, BLOCK: tl.constexpr, LOCAL: tl.constexpr,
+                          FULL: tl.constexpr = False):
         tile = tl.program_id(0)
         offsets = tile.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-        v = _load_fp32(x + offsets, offsets < n)
+        v = _load_fp32(x + offsets, True if FULL else offsets < n)
         if LOCAL:
             bits = tl.abs(v).to(tl.uint32, bitcast=True)
         else:
@@ -87,7 +88,7 @@ if triton is not None:
         sub = ((tl.abs(q) * 512. + 12582912.) - 12582912.).to(tl.uint32)
         code = tl.where(small, sub, normal)
         code = tl.where(mag > 0x7f800000, 0x7f, code)
-        tl.store(out + offsets, ((bits >> 24) & 0x80) | code, offsets < padded_n)
+        tl.store(out + offsets, ((bits >> 24) & 0x80) | code, True if FULL else offsets < padded_n)
 
     @triton.jit
     def _transpose_tile(x, out, rows, cols, stride_r, stride_c, rb, cb,
@@ -153,6 +154,22 @@ def transpose_fp8_2d(weight):
     return weight.t().contiguous()
 
 
+@torch.library.custom_op("ostris::resident_fp8_transpose", mutates_args=())
+def _resident_fp8_transpose(weight: torch.Tensor) -> torch.Tensor:
+    # Own the derived tensor on the module's weight buffer itself. Moving or
+    # replacing that buffer releases the cache, and quantized exports omit it.
+    # Keeping the lookup inside the op also gives cold and warm blocks one graph.
+    cached = getattr(weight, "_weight_fp8_t", None)
+    if cached is None:
+        cached = weight._weight_fp8_t = transpose_fp8_2d(weight)
+    return cached
+
+
+@_resident_fp8_transpose.register_fake
+def _resident_fp8_transpose_fake(weight):
+    return weight.new_empty((weight.shape[1], weight.shape[0]))
+
+
 def _triton_prepare(x, output_shape, groups, weight=None):
     # One partial per resident CTA. Every output tile reads the same small
     # cache-resident array, avoiding an atomic reset or a third kernel launch.
@@ -168,7 +185,8 @@ def _triton_prepare(x, output_shape, groups, weight=None):
     partials = scale.new_empty(groups)
     wt = None
     if weight is None:
-        _partial_amax_kernel[(groups,)](x, partials, x.numel(), BLOCK=block, num_warps=8)
+        _partial_amax_kernel[(groups,)](x, partials, x.numel(), BLOCK=block,
+                                        FULL=x.numel() % block == 0, num_warps=8)
     else:
         rows, cols = weight.shape
         wt = weight.new_empty((cols, rows))
@@ -178,7 +196,8 @@ def _triton_prepare(x, output_shape, groups, weight=None):
             groups, rows, cols, *weight.stride(), BLOCK=block, num_warps=8)
     _fp8_quant_kernel[(triton.cdiv(data.numel(), block),)](
         x, partials, data.view(torch.uint8), scale, x.numel(), data.numel(),
-        groups, REDUCE=triton.next_power_of_2(groups), BLOCK=block, LOCAL=False, num_warps=8)
+        groups, REDUCE=triton.next_power_of_2(groups), BLOCK=block, LOCAL=False,
+        FULL=x.numel() == data.numel() and x.numel() % block == 0, num_warps=8)
     return data, scale, wt
 
 
@@ -251,17 +270,21 @@ def _unsupported_mm(exc):
     )
 
 
-def _scaled_linear(x, weight, scale, bias, *, backward):
+def _scaled_linear(x, weight, scale, bias, *, backward, weight_fp8_t=None):
     rows = x.reshape(-1, x.shape[-1])
     if backward and x.is_cuda and triton is not None:
         with torch.cuda.device(x.device):
             groups = 4 * torch.cuda.get_device_properties(x.device).multi_processor_count
             padded = (triton.cdiv(rows.shape[0], 16) * 16, rows.shape[1])
-            data, activation_scale, wt = _triton_prepare(rows, padded, groups, weight)
-            rhs = wt.t()
+            data, activation_scale, wt = _triton_prepare(
+                rows, padded, groups, weight if weight_fp8_t is None else None)
+            rhs = (wt if weight_fp8_t is None else weight_fp8_t).t()
     else:
         data, activation_scale = _quantize_tensor(rows, pad_rows=x.is_cuda)
-        rhs = transpose_fp8_2d(weight).t() if backward else weight.t()
+        if backward:
+            rhs = (transpose_fp8_2d(weight) if weight_fp8_t is None else weight_fp8_t).t()
+        else:
+            rhs = weight.t()
     try:
         out = torch._scaled_mm(data, rhs, scale_a=activation_scale, scale_b=scale,
                                bias=bias, out_dtype=x.dtype, use_fast_accum=True)
@@ -275,7 +298,7 @@ def _scaled_linear(x, weight, scale, bias, *, backward):
 @torch.library.custom_op("ostris::frozen_fp8_linear", mutates_args=())
 def _frozen_fp8_linear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor,
                        bias: Optional[torch.Tensor], host_weight: Optional[torch.Tensor],
-                       host_scale: Optional[torch.Tensor]) -> torch.Tensor:
+                       host_scale: Optional[torch.Tensor], weight_fp8_t: Optional[torch.Tensor] = None) -> torch.Tensor:
     bias = None if bias is None else bias.to(x.dtype)
     if _can_use_scaled_mm(x, weight):
         out = _scaled_linear(x, weight, scale, bias, backward=False)
@@ -285,7 +308,7 @@ def _frozen_fp8_linear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tenso
 
 
 @_frozen_fp8_linear.register_fake
-def _frozen_fp8_linear_fake(x, weight, scale, bias, host_weight, host_scale):
+def _frozen_fp8_linear_fake(x, weight, scale, bias, host_weight, host_scale, weight_fp8_t=None):
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
 
@@ -305,45 +328,47 @@ def _prefer_fp8_dx(m, k, n):
 
 
 @torch.library.custom_op("ostris::frozen_fp8_dx", mutates_args=())
-def _frozen_fp8_dx(grad: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+def _frozen_fp8_dx(grad: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor,
+                   weight_fp8_t: Optional[torch.Tensor] = None) -> torch.Tensor:
     weight = weight.to(grad.device, non_blocking=True)
     scale = scale.to(grad.device, non_blocking=True)
     if (_can_use_scaled_mm(grad, weight.t()) and
             _prefer_fp8_dx(grad.numel() // grad.shape[-1], *weight.shape)):
-        out = _scaled_linear(grad, weight, scale, None, backward=True)
+        out = _scaled_linear(grad, weight, scale, None, backward=True, weight_fp8_t=weight_fp8_t)
         if out is not None:
             return out
     return grad @ _dequantize(weight, scale, grad.dtype)
 
 
 @_frozen_fp8_dx.register_fake
-def _frozen_fp8_dx_fake(grad, weight, scale):
+def _frozen_fp8_dx_fake(grad, weight, scale, weight_fp8_t=None):
     return grad.new_empty((*grad.shape[:-1], weight.shape[1]))
 
 
 def _fp8_dx_setup(ctx, inputs, output):
-    ctx.save_for_backward(*inputs[1:])
+    ctx.save_for_backward(*inputs[1:3])
 
 
 def _fp8_dx_backward(ctx, upstream):
     weight, scale = (t.to(upstream.device, non_blocking=True) for t in ctx.saved_tensors)
-    return F.linear(upstream, _dequantize(weight, scale, upstream.dtype)), None, None
+    return F.linear(upstream, _dequantize(weight, scale, upstream.dtype)), None, None, None
 
 
 _frozen_fp8_dx.register_autograd(_fp8_dx_backward, setup_context=_fp8_dx_setup)
 
 
 def _frozen_fp8_setup(ctx, inputs, output):
-    x, weight, scale, bias, host_weight, host_scale = inputs
+    x, weight, scale, bias, host_weight, host_scale, wt = inputs
     if ctx.needs_input_grad[0]:
         ctx.save_for_backward(host_weight if host_weight is not None else weight,
-                              host_scale if host_scale is not None else scale)
+                              host_scale if host_scale is not None else scale,
+                              *((wt,) if wt is not None and host_weight is None else ()))
 
 
 def _frozen_fp8_backward(ctx, grad):
     dx = _frozen_fp8_dx(grad, *ctx.saved_tensors) if ctx.needs_input_grad[0] else None
     db = grad.sum_to_size(grad.shape[-1]) if ctx.needs_input_grad[3] else None
-    return dx, None, None, db, None, None
+    return dx, None, None, db, None, None, None
 
 
 _frozen_fp8_linear.register_autograd(_frozen_fp8_backward, setup_context=_frozen_fp8_setup)
@@ -370,6 +395,7 @@ class DynamicFP8Quantizer(OstrisQuantizer):
 
     def requantize_(self, module, fp_weight):
         weight, scale = _quantize_tensor(fp_weight)
+        module.weight_fp8._weight_fp8_t = None
         module.weight_fp8.copy_(weight)
         module.weight_scale.copy_(scale)
 
@@ -383,5 +409,12 @@ class DynamicFP8Quantizer(OstrisQuantizer):
         # its dense fallback can return BF16 while FakeTensor predicts FP32.
         if x.dtype != torch.float64 and torch.is_autocast_enabled(x.device.type):
             x = x.to(torch.get_autocast_dtype(x.device.type))
+        host_weight = host.get("weight_fp8")
+        wt = None
+        if (host_weight is None and torch.is_grad_enabled() and x.requires_grad
+                and os.getenv("AITK_FP8_CACHE_WT", "0") == "1"
+                and _can_use_scaled_mm(x, module.weight_fp8)
+                and _prefer_fp8_dx(x.numel() // x.shape[-1], *module.weight_fp8.shape)):
+            wt = _resident_fp8_transpose(module.weight_fp8)
         return _frozen_fp8_linear(x, module.weight_fp8, module.weight_scale,
-                                  module.bias, host.get("weight_fp8"), host.get("weight_scale"))
+                                  module.bias, host_weight, host.get("weight_scale"), wt)

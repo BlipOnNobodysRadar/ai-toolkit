@@ -181,6 +181,11 @@ class MossImageModel(BaseModel):
         self.feedback_component_sources = {}
 
         kw = self.model_config.model_kwargs
+        self.checkpoint_blocks_ratio = kw.get("checkpoint_blocks_ratio")
+        if self.checkpoint_blocks_ratio is not None:
+            ratio = self.checkpoint_blocks_ratio
+            if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not 0 < ratio <= 1:
+                raise ValueError("model_kwargs.checkpoint_blocks_ratio must be in (0, 1]")
         self.max_text_length = int(kw.get("max_text_length", MAX_TEXT_TOKENS))
         self.sample_shift = float(kw.get("sample_shift", DEFAULT_SHIFT))
         self.uncond_skip_layers = tuple(
@@ -357,6 +362,7 @@ class MossImageModel(BaseModel):
         self.print_and_status_update("Loading MOSS-Image model")
 
         transformer = self._load_transformer()
+        transformer.checkpoint_blocks_ratio = self.checkpoint_blocks_ratio
         transformer.set_sdpa_priority(CUDNN_FIRST if self.sdpa_cudnn else None)
         transformer.set_fused_pointwise(self.fused_pointwise)
         # quantize + offload + placement, all driven by model_config

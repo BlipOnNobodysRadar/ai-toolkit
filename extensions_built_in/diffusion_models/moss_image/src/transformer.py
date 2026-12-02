@@ -410,6 +410,7 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
         self.final_linear_video = nn.Linear(dim, params.latent_channels, bias=False)
         self.video_head_modulation = nn.Linear(dim, 2 * dim)
         self.checkpoint_every_n = 1
+        self.checkpoint_blocks_ratio = None
         self.gradient_checkpointing = False
         self._bands = {}
         self.set_sdpa_priority(CUDNN_FIRST)
@@ -688,7 +689,11 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
 
             capture = ref_kv_cache is not None and not reuse_refs and num_ref > 0
             captured = {}
-            ratio = checkpoint_ratio(self.checkpoint_every_n)
+            if self.checkpoint_blocks_ratio is None:
+                ratio = checkpoint_ratio(self.checkpoint_every_n)
+            else:
+                depth = len(self.layers)
+                ratio = round(depth * self.checkpoint_blocks_ratio), depth
             for index, layer in enumerate(self.layers):
                 if index in skip:
                     if skip_rows is not None:
