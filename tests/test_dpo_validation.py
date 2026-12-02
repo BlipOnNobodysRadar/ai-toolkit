@@ -17,14 +17,19 @@ def test_dpo_accumulates_on_device_and_publishes_once(monkeypatch):
     checks = []
     with monkeypatch.context() as mp:
         # Exercise CUDA guard dispatch while every tensor remains on the CPU.
-        mp.setattr(torch, "_assert_async", lambda valid, msg: checks.append((valid, msg)))
+        mp.setattr(torch, "_assert_async", lambda *_: pytest.fail("unrecoverable device assertion"))
+        item = torch.Tensor.item
+        def validated_scalar(tensor):
+            checks.append((tensor.shape, tensor.dtype))
+            return item(tensor)
+        mp.setattr(torch.Tensor, "item", validated_scalar)
         mp.setattr(torch.Tensor, "is_cuda", property(lambda t: True))
-        for attr in ("item", "tolist", "__bool__", "cpu"):
+        for attr in ("tolist", "__bool__", "cpu"):
             mp.setattr(torch.Tensor, attr, lambda *a: pytest.fail("microbatch read a device value"))
         for _ in range(3):
             w = pair_weights(margins, weights)
             accumulate_dpo_metrics(trainer, w, margins, -margins, margins)
-    assert len(checks) == 3 and all(bool(valid) for valid, _ in checks)
+    assert checks == [((), torch.bool)] * 3
     reads = []
     tolist = torch.Tensor.tolist
     monkeypatch.setattr(torch.Tensor, "tolist", lambda t: reads.append(t.numel()) or tolist(t))

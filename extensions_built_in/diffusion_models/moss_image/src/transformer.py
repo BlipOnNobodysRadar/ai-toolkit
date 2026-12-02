@@ -41,6 +41,12 @@ from toolkit.checkpoint_schedule import checkpoint_block, checkpoint_ratio
 CUDNN_FIRST = (
     SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH
 )
+# PyTorch's unmodified ATen Context priority. An import can itself happen
+# under sdpa_kernel, so sampling the order at import would lose caller intent.
+_TORCH_DEFAULT_POLICY = (
+    SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH,
+    SDPBackend.CUDNN_ATTENTION, SDPBackend.OVERRIDEABLE,
+)
 
 
 def _sdpa(q, k, v, attn_mask=None, priority=None):
@@ -54,7 +60,7 @@ def _model_sdpa(priority):
     # including disabled backends. Checkpoint replay can occur outside this scope.
     enabled = tuple(torch.nn.attention._cur_sdpa_kernel_backends(with_priority=True))
     order = tuple(torch._C._get_sdp_priority_order())
-    if priority and all(b in enabled for b in priority):
+    if priority and enabled == _TORCH_DEFAULT_POLICY:
         preferred = tuple(int(b) for b in priority)
         order = preferred + tuple(b for b in order if b not in preferred)
         with _SDPAScope(priority, order):
@@ -411,6 +417,7 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
         self.video_head_modulation = nn.Linear(dim, 2 * dim)
         self.checkpoint_every_n = 1
         self.checkpoint_blocks_ratio = None
+        self.last_checkpointed_blocks = 0
         self.gradient_checkpointing = False
         self._bands = {}
         self.set_sdpa_priority(CUDNN_FIRST)
@@ -575,13 +582,16 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
             mask = encoder_attention_mask.bool()
             if mask.ndim != 2 or mask.shape[0] != batch:
                 raise ValueError("attention mask must have one row per sample")
+            if mask.shape[1] != context.shape[1]:
+                raise ValueError("attention mask width must match context width")
             lengths = mask.sum(1)
             # On accelerators the compacted width is a device value. Keep the
             # original width and mask its tail, including in reference attention.
             # CPU masks can still use the shorter, unmasked path when possible.
             device_lengths = mask.device.type != "cpu"
             if device_lengths:
-                torch._assert_async((lengths > 0).all(), "each sample needs at least one valid text token")
+                if not (lengths > 0).all().item():
+                    raise ValueError("each sample needs at least one valid text token")
             else:
                 text_lengths = lengths.tolist()
             if device_lengths or min(text_lengths) < context.shape[1]:
@@ -597,7 +607,8 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
             device_lengths = text_lengths.device.type != "cpu"
             if device_lengths:
                 lengths = text_lengths.to(device=device, dtype=torch.long, non_blocking=True)
-                torch._assert_async(((lengths > 0) & (lengths <= context.shape[1])).all(), "invalid text lengths")
+                if not ((lengths > 0) & (lengths <= context.shape[1])).all().item():
+                    raise ValueError("invalid text lengths")
             else:
                 text_lengths = text_lengths.tolist()
         if device_lengths:
@@ -689,6 +700,7 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
 
             capture = ref_kv_cache is not None and not reuse_refs and num_ref > 0
             captured = {}
+            checkpointed = 0
             if self.checkpoint_blocks_ratio is None:
                 ratio = checkpoint_ratio(self.checkpoint_every_n)
             else:
@@ -719,8 +731,11 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
                 else:
                     if checkpoint_block(index, ratio):
                         x = self._ckpt(layer, x, rope, modulation, joint_mask, isolate_split, policy=policy, order=order)
+                        if self.gradient_checkpointing and torch.is_grad_enabled():
+                            checkpointed += 1
                     else:
                         x = layer(x, rope, modulation, joint_mask, isolate_split, sdpa_priority=policy)
+        self.last_checkpointed_blocks = checkpointed
         if capture:
             ref_kv_cache["kv"] = captured
             ref_kv_cache["mask"] = ref_valid

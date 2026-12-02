@@ -10,7 +10,7 @@ import os
 import warnings
 from contextlib import contextmanager
 from functools import partial
-from threading import Lock
+from threading import Lock, RLock
 from types import SimpleNamespace
 from weakref import WeakSet
 
@@ -43,7 +43,7 @@ def _get_device_state(device: torch.device):
         return _DEVICE_STATE[device]
 
     if device not in _DEVICE_STATE:
-        d = max(4, PIPELINE_DEPTH)
+        d = max(1, PIPELINE_DEPTH)
         with torch.cuda.device(device):
             transfer = torch.cuda.Stream(device=device)
             _DEVICE_STATE[device] = {
@@ -55,8 +55,6 @@ def _get_device_state(device: torch.device):
                 "backward": _WeightRing(d, transfer),
                 "slab_rings": WeakSet(),
                 # backward grad-staging ring (device-side grads -> CPU).
-                "w_grad_buffers": [None] * d,
-                "b_grad_buffers": [None] * d,
                 "grad_compute_done": [torch.cuda.Event() for _ in range(d)],
                 "grad_xfer_done": [torch.cuda.Event() for _ in range(d)],
             }
@@ -83,7 +81,8 @@ def _linear_weight(cpu, device, dtype):
 class _WeightRing:
     """One directional FIFO on the copy stream. A prediction occupies an ordinary evictable slot."""
 
-    __slots__ = ("depth", "stream", "ready", "free", "values", "cursor", "pending", "pending_slot")
+    __slots__ = ("depth", "stream", "ready", "free", "values", "cursor", "pending", "pending_slot",
+                 "_selection", "_reserved")
 
     def __init__(self, depth, stream):
         self.depth = depth
@@ -92,10 +91,16 @@ class _WeightRing:
         self.free = [torch.cuda.Event() for _ in range(depth)]
         self.values = [None] * depth
         self.cursor = 0
+        self._selection = RLock()
+        self._reserved = set()
         self.pending = None
         self.pending_slot = -1
 
     def discard(self):
+        with self._selection:
+            self._discard_pending()
+
+    def _discard_pending(self):
         if self.pending is not None:
             # No consumer has seen this copy. Reuse on its allocating stream is safe.
             self.values[self.pending_slot] = None
@@ -103,85 +108,106 @@ class _WeightRing:
             self.pending = None
 
     def put(self, copy, sources, dtype, backward):
+        # Called under _selection. A live consumer may already own the next
+        # slot, including during recursive calls from wait_event or compute.
         i = self.cursor
+        if i in self._reserved:
+            return None
         self.cursor = (i + 1) % self.depth
         if self.pending_slot == i:
-            self.discard()
-        with torch.cuda.stream(self.stream), torch.no_grad():
-            self.stream.wait_event(self.free[i])
-            self.values[i] = None
-            self.values[i] = self.copy_into_slot(i, copy, sources, dtype, backward)
-            self.ready[i].record(self.stream)
+            self._discard_pending()
+        self._reserved.add(i)
+        try:
+            with torch.cuda.stream(self.stream), torch.no_grad():
+                self.stream.wait_event(self.free[i])
+                self.values[i] = None
+                self.values[i] = self.copy_into_slot(i, copy, sources, dtype, backward)
+                self.ready[i].record(self.stream)
+        except BaseException:
+            self._reserved.remove(i)
+            raise
         return i
 
     def copy_into_slot(self, i, copy, sources, dtype, backward):
         return copy(sources, dtype, backward)
 
-    @contextmanager
     def demand(self, copy, sources, dtype, backward, compute):
+        return self._stage(copy, sources, dtype, backward, compute, None)
+
+    def lookahead(self, copy, sources, dtype, backward, compute, entry):
+        return self._stage(copy, sources, dtype, backward, compute, entry)
+
+    def _claim(self, copy, sources, dtype, backward, entry):
+        if entry is not None:
+            if self.pending is entry and entry.matches(sources):
+                i = self.pending_slot
+                self.pending, self.pending_slot = None, -1
+                self._reserved.add(i)
+                return i
+            self._discard_pending()
         try:
-            i = self.put(copy, sources, dtype, backward)
+            return self.put(copy, sources, dtype, backward)
         except torch.OutOfMemoryError:
             if self.pending is None:
                 raise
-            # A branch may skip a large prediction and visit demand-only layers.
-            # Release that allocation before retrying this required transfer.
-            self.discard()
-            i = self.put(copy, sources, dtype, backward)
-        compute.wait_event(self.ready[i])
+            self._discard_pending()
+            return self.put(copy, sources, dtype, backward)
+
+    def _predict(self, entry, dtype, backward):
+        successor = entry.plan[entry.index + 1]
+        if self.depth <= 1 or successor is None or not successor.enabled:
+            return
+        # A hit can leave the cursor pointing at the just-claimed slot.
+        if self.cursor in self._reserved:
+            self.cursor = (self.cursor + 1) % self.depth
+        versions = (successor.slab._version if successor.slab is not None else
+                    tuple(t._version for t in successor.tensors))
         try:
-            yield i, self.values[i]
-        except BaseException:
-            self.discard()
-            raise
-        finally:
-            self.free[i].record(compute)
+            slot = self.put(successor.copy, successor.sources, dtype, backward)
+        except torch.OutOfMemoryError:
+            return
+        if slot is not None:
+            successor.versions = versions
+            self._reserved.remove(slot)
+            self.pending, self.pending_slot = successor, slot
 
     @contextmanager
-    def lookahead(self, copy, sources, dtype, backward, compute, entry):
-        if self.pending is entry and entry.matches(sources):
-            i = self.pending_slot
-            self.pending_slot = -1
-            self.pending = None
-        else:
-            self.discard()
-            i = self.put(copy, sources, dtype, backward)
+    def _stage(self, copy, sources, dtype, backward, compute, entry):
+        i = None
         try:
-            compute.wait_event(self.ready[i])
-            successor = entry.plan[entry.index + 1]
-            if self.depth > 1 and successor is not None and successor.enabled:
-                # A skipped layer can consume a demand slot between prediction
-                # and hit. Never overwrite the slot we are about to yield.
-                if self.cursor == i:
-                    self.cursor = (i + 1) % self.depth
-                # Stamp before enqueue so changes while the copy is in flight miss.
-                successor.versions = (successor.slab._version if successor.slab is not None else
-                                      tuple(t._version for t in successor.tensors))
-                try:
-                    slot = self.put(successor.copy, successor.sources, dtype, backward)
-                except torch.OutOfMemoryError:
-                    # Required work still fits. The successor can stage on demand.
-                    pass
-                else:
-                    self.pending, self.pending_slot = successor, slot
-            yield i, self.values[i]
+            with self._selection:
+                i = self._claim(copy, sources, dtype, backward, entry)
+                if i is not None and entry is not None:
+                    self._predict(entry, dtype, backward)
+            if i is None:
+                # Allocate on the consumer stream. This call neither waits for
+                # nor replaces the buffer owned by an interleaved consumer.
+                with torch.cuda.stream(compute), torch.no_grad():
+                    value = copy(sources, dtype, backward)
+                yield None, value
+            else:
+                compute.wait_event(self.ready[i])
+                yield i, self.values[i]
         except BaseException:
             self.discard()
             raise
         finally:
-            self.free[i].record(compute)
+            if i is not None:
+                with self._selection:
+                    self.free[i].record(compute)
+                    self._reserved.remove(i)
 
 
 class _SlabRing(_WeightRing):
     """One manager's packed forward and backward transfers share these fixed slots."""
 
-    def __init__(self, slots, stream, device, adaptive):
+    def __init__(self, slots, stream, device, retries):
         super().__init__(len(slots), stream)
         self.slots = slots
         self.lock = Lock()
         self.device = device
-        self.retries = (torch.cuda.memory_stats(device).get("num_alloc_retries")
-                        if adaptive and len(slots) > 1 else None)
+        self.retries = retries if len(slots) > 1 else None
+        self._oom_trim_requested = False
 
     def copy_into_slot(self, i, copy, sources, dtype, backward):
         host, = sources
@@ -197,7 +223,7 @@ class _SlabRing(_WeightRing):
                         yield idx, gpu
                     return
             finally:
-                self.lock.release()
+                self._release_lock()
         # Custom consumers, recursive calls and a backward after detach need
         # private storage. The consumer stream owns the allocation in this case.
         with torch.cuda.stream(compute):
@@ -210,6 +236,27 @@ class _SlabRing(_WeightRing):
             self.stream.wait_event(event)
         del self.values[depth:], self.slots[depth:], self.free[depth:], self.ready[depth:]
         self.depth, self.cursor = depth, 0
+
+    def trim_prefetch_on_oom(self):
+        if self.retries is None:
+            self._oom_trim_requested = False
+            return
+        # An OOM handler may run inside a recursive forward. Let the owner
+        # record free before trimming, without waiting on its own host lock.
+        self._oom_trim_requested = True
+        if self.lock.acquire(blocking=False):
+            try:
+                if self.retries is not None:
+                    self.trim(1)
+                    self.retries = None
+                self._oom_trim_requested = False
+            finally:
+                self.lock.release()
+
+    def _release_lock(self):
+        self.lock.release()
+        if self._oom_trim_requested:
+            self.trim_prefetch_on_oom()
 
     def finish_step(self):
         if not self.lock.acquire(blocking=False):
@@ -226,7 +273,7 @@ class _SlabRing(_WeightRing):
                 else:
                     self.retries = retries
         finally:
-            self.lock.release()
+            self._release_lock()
 
 
 def _configure_transfers(manager, layers, mode):
@@ -241,7 +288,10 @@ def _configure_transfers(manager, layers, mode):
             # same slots, including during interleaved checkpoint replay.
             predict = mode != "0" and sum(any(t.nbytes >= PREFETCH_MIN_BYTES for t in layer.sources(True))
                                            for layer in packed) > 1
-            for _ in range(2 if predict else 1):
+            retries = None
+            for index in range(2 if predict else 1):
+                if index == 1 and mode == "auto":
+                    retries = torch.cuda.memory_stats(manager.process_device).get("num_alloc_retries", 0)
                 try:
                     slots.append(torch.empty(size, dtype=torch.uint8, device=manager.process_device))
                 except torch.OutOfMemoryError:
@@ -249,7 +299,7 @@ def _configure_transfers(manager, layers, mode):
                                   "using demand transfers for packed weights", RuntimeWarning)
                     break
         if slots:
-            pool = manager.slab_ring = _SlabRing(slots, stream, manager.process_device, mode == "auto")
+            pool = manager.slab_ring = _SlabRing(slots, stream, manager.process_device, retries)
             manager.state["slab_rings"].add(pool)
             for layer in packed:
                 layer.slab_ring = layer.forward_ring = layer.backward_ring = pool
@@ -397,22 +447,26 @@ def _stage_grads_to_cpu(state, idx, grad_w_gpu, grad_b_gpu, weight_param, bias_p
     hooks read .grad before any caller could join the grad stream."""
     gs = state["transfer_grad_stream"]
     if grad_w_gpu is not None:
-        grad_w_gpu = state["w_grad_buffers"][idx] = _match_param_layout(grad_w_gpu, weight_param)
+        grad_w_gpu = _match_param_layout(grad_w_gpu, weight_param)
     if grad_b_gpu is not None:
-        grad_b_gpu = state["b_grad_buffers"][idx] = _match_param_layout(grad_b_gpu, bias_param)
-    state["grad_compute_done"][idx].record(compute)  # on the compute stream
+        grad_b_gpu = _match_param_layout(grad_b_gpu, bias_param)
+    ready = torch.cuda.Event() if idx is None else state["grad_compute_done"][idx]
+    done = torch.cuda.Event() if idx is None else state["grad_xfer_done"][idx]
+    ready.record(compute)  # on the compute stream
     grad_w_cpu = grad_b_cpu = None
     with torch.cuda.stream(gs):
-        gs.wait_event(state["grad_compute_done"][idx])
+        gs.wait_event(ready)
         if grad_w_gpu is not None:
+            grad_w_gpu.record_stream(gs)
             grad_w_cpu = grad_w_gpu.to("cpu", non_blocking=True)
         if grad_b_gpu is not None:
+            grad_b_gpu.record_stream(gs)
             grad_b_cpu = grad_b_gpu.to("cpu", non_blocking=True)
-        state["grad_xfer_done"][idx].record(gs)
+        done.record(gs)
     if (grad_w_cpu is not None and (weight_param.grad is not None or _reads_grad_on_return(weight_param))) or (
         grad_b_cpu is not None and (bias_param.grad is not None or _reads_grad_on_return(bias_param))
     ):
-        state["grad_xfer_done"][idx].synchronize()
+        done.synchronize()
     return grad_w_cpu, grad_b_cpu
 
 
@@ -433,6 +487,13 @@ def sync_grad_transfers():
         stream = state.get("transfer_grad_stream")
         if stream is not None:
             stream.synchronize()
+
+
+def trim_active_prefetch_on_oom():
+    """Trim adaptive staging across attached managers during OOM recovery."""
+    for state in tuple(_DEVICE_STATE.values()):
+        for pool in tuple(state.get("slab_rings", ())):
+            pool.trim_prefetch_on_oom()
 
 
 # (ADD) detect torchao wrapper tensors
@@ -684,25 +745,22 @@ class _BouncingLinearFn(torch.autograd.Function):
             go = grad_out.to(dtype=target_dtype)
             grad_input = go @ w_bwd.to(go.dtype)
 
-        # compute grads if float masters exist (frozen/quantized bases skip this)
-        grad_weight = None
-        grad_bias = None
-        need_w = (
-            getattr(weight_cpu, "requires_grad", False)
-            and weight_cpu.dtype.is_floating_point
-        )
-        need_b = bias_cpu is not None and getattr(bias_cpu, "requires_grad", False)
-        if need_w or need_b:
-            # ensure the prior grad D2H using this staging slot finished
-            with torch.cuda.device(device):
-                compute.wait_event(state["grad_xfer_done"][idx])
+            # compute grads if float masters exist (frozen/quantized bases skip this)
+            grad_weight = None
+            grad_bias = None
+            need_w = (
+                getattr(weight_cpu, "requires_grad", False)
+                and weight_cpu.dtype.is_floating_point
+            )
+            need_b = bias_cpu is not None and getattr(bias_cpu, "requires_grad", False)
+            if need_w or need_b:
+                if idx is not None:
+                    compute.wait_event(state["grad_xfer_done"][idx])
                 w_grad_gpu = b_grad_gpu = None
                 if need_w:
                     w_grad_gpu = grad_out.flatten(0, -2).T @ x.flatten(0, -2).to(grad_out.dtype)
-                    state["w_grad_buffers"][idx] = w_grad_gpu
                 if need_b:
                     b_grad_gpu = grad_out.sum(dim=tuple(range(grad_out.ndim - 1)))
-                    state["b_grad_buffers"][idx] = b_grad_gpu
                 grad_weight, grad_bias = _stage_grads_to_cpu(
                     state, idx, w_grad_gpu, b_grad_gpu, *ctx.params, compute
                 )
@@ -849,17 +907,17 @@ class _BouncingConv2dFn(torch.autograd.Function):
                 groups=groups,
             )
 
-        # Compute heavy grads on GPU into staging buffers (frozen bases skip this)
-        grad_weight = None
-        grad_bias = None
-        need_w = (
-            getattr(weight_cpu, "requires_grad", False)
-            and weight_cpu.dtype.is_floating_point
-        )
-        need_b = bias_cpu is not None and getattr(bias_cpu, "requires_grad", False)
-        if need_w or need_b:
-            with torch.cuda.device(device):
-                compute.wait_event(state["grad_xfer_done"][idx])
+            # Compute heavy grads on GPU into staging buffers (frozen bases skip this)
+            grad_weight = None
+            grad_bias = None
+            need_w = (
+                getattr(weight_cpu, "requires_grad", False)
+                and weight_cpu.dtype.is_floating_point
+            )
+            need_b = bias_cpu is not None and getattr(bias_cpu, "requires_grad", False)
+            if need_w or need_b:
+                if idx is not None:
+                    compute.wait_event(state["grad_xfer_done"][idx])
                 w_grad_gpu = b_grad_gpu = None
                 if need_w:
                     w_grad_gpu = conv2d_weight(
@@ -871,10 +929,8 @@ class _BouncingConv2dFn(torch.autograd.Function):
                         dilation=dilation,
                         groups=groups,
                     )
-                    state["w_grad_buffers"][idx] = w_grad_gpu
                 if need_b:
                     b_grad_gpu = grad_out.sum(dim=(0, 2, 3))
-                    state["b_grad_buffers"][idx] = b_grad_gpu
                 grad_weight, grad_bias = _stage_grads_to_cpu(
                     state, idx, w_grad_gpu, b_grad_gpu, *ctx.params, compute
                 )
@@ -1114,7 +1170,42 @@ class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
         self.native_quant = (getattr(module.ostris_quantizer, "qtype", None)
                              if getattr(self._original_forward, "__func__", None) is OstrisLinear.forward else None)
 
+        buffer_lock = RLock()
+        host_state = None
+
+        @contextmanager
+        def swap(buffers, bias_data):
+            old_buffers = {name: module._buffers[name] for name in buffers}
+            old_bias = module.bias.data if bias_data is not None else None
+            try:
+                module._buffers.update(buffers)
+                if bias_data is not None:
+                    module.bias.data = bias_data
+                yield old_buffers, old_bias
+            finally:
+                module._buffers.update(old_buffers)
+                if old_bias is not None:
+                    module.bias.data = old_bias
+
         def _mm_forward(x, *args, **kwargs):
+            nonlocal host_state
+            with buffer_lock:
+                if host_state is None:
+                    return forward_locked(x, *args, **kwargs)
+                # A recursive forward on this thread can use a different CUDA
+                # stream. Stage from the host masters again inside its scope.
+                outer = host_state
+                with swap(*outer):
+                    host_state = None
+                    del self.staged_cpu_buffers
+                    try:
+                        return forward_locked(x, *args, **kwargs)
+                    finally:
+                        host_state = outer
+                        self.staged_cpu_buffers = outer[0]
+
+        def forward_locked(x, *args, **kwargs):
+            nonlocal host_state
             # ensure we only use expected signature (Linear: x)
             if args or kwargs:
                 return self._original_forward(x, *args, **kwargs)
@@ -1181,21 +1272,13 @@ class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
 
                     # swap the quantized state onto the device, run the quantizer's own
                     # forward, then swap the pinned CPU state back
-                    for n, t in gpu_bufs.items():
-                        module._buffers[n] = t
-                    if gpu_bias is not None:
-                        bias_cpu = bias.data  # staging may have pinned a replacement bias
-                        bias.data = gpu_bias
-                    self.staged_cpu_buffers = cpu_bufs
-                    try:
-                        out = self._original_forward(x)
-                    finally:
-                        del self.staged_cpu_buffers
-                        for n, t in cpu_bufs.items():
-                            module._buffers[n] = t
-                        if bias_cpu is not None:
-                            bias.data = bias_cpu
-            return out
+                    with swap(gpu_bufs, gpu_bias) as host_state:
+                        self.staged_cpu_buffers = host_state[0]
+                        try:
+                            return self._original_forward(x)
+                        finally:
+                            del self.staged_cpu_buffers
+                            host_state = None
 
         if hasattr(self.module, "ara_lora_ref"):
             self.module.ara_lora_ref().org_forward = _mm_forward

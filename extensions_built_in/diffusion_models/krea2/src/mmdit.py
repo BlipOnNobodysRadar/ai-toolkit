@@ -408,7 +408,10 @@ def _can_fuse_qk(q, k, freqs):
 def _plain_norm(module, cls):
     # The fused operation reads the scale directly. Replaced forwards or
     # module hooks must still see the original pre-rotation norm call.
+    hooks = torch.nn.modules.module
     return (type(module) is cls and "forward" not in module.__dict__
+            and not hooks._global_forward_hooks and not hooks._global_forward_pre_hooks
+            and not hooks._global_backward_hooks and not hooks._global_backward_pre_hooks
             and not module._forward_hooks and not module._forward_pre_hooks
             and not module._backward_hooks and not module._backward_pre_hooks)
 

@@ -90,9 +90,7 @@ def pair_weights(logits, multipliers):
         raise ValueError('DPO loss_multiplier requires one scalar per pair')
     valid = (torch.isfinite(weights) & (weights >= 0)).all()
     message = 'DPO loss_multiplier must be finite and nonnegative'
-    if weights.is_cuda:
-        torch._assert_async(valid, message)
-    elif not valid:
+    if not valid.item():
         raise ValueError(message)
     return weights.to(logits.device, non_blocking=True)
 
@@ -198,11 +196,7 @@ def train_dpo_accumulation(trainer, batch, accum_scale):
                 positive_drift = chosen_delta.relu()
                 total_loss = composite_loss(trainer.train_config, dpo_loss, positive_drift, policy_errors[:logits.shape[0]])
                 loss = (total_loss * weights).mean()
-                finite = torch.isfinite(loss.detach())
-                if loss.is_cuda:
-                    # Queue the guard before backward on the same stream.
-                    torch._assert_async(finite, 'Non-finite DPO loss')
-                elif not finite:
+                if not torch.isfinite(loss.detach()).item():
                     raise FloatingPointError('Non-finite DPO loss')
             with trainer.timer('backward'):
                 trainer.accelerator.backward(loss if accum_scale == 1.0 else loss * accum_scale)

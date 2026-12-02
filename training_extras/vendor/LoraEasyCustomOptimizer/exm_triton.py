@@ -115,7 +115,8 @@ def _weight(P, i, valid, update, denom, inv_bias1, clip, decay, lr, noise):
 
 @triton.jit
 def _store_quantized(target, scales, tile, offsets, valid, value, LIMIT: tl.constexpr):
-    peak = tl.max(tl.where(valid, tl.abs(value), 0.), 0)
+    bits = tl.where(valid, tl.abs(value), 0.).to(tl.uint32, bitcast=True)
+    peak = tl.max(bits, 0).to(tl.float32, bitcast=True)
     units = tl.sqrt_rn(tl.div_rn(tl.abs(value), tl.where(peak == 0., 1., peak))) * LIMIT
     # Binary32 spacing at 1.5 * 2**23 is one. Rounds ties to even on
     # the CPU interpreter as well as SM89.

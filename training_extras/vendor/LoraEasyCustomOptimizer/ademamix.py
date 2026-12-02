@@ -1740,6 +1740,23 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
         self._join_state_writes()
         return super().state_dict()
 
+    @staticmethod
+    def _saved_moment_dtype(values, p):
+        avg, var = (values.get(k) for k in _MOMENTS)
+        if not all(torch.is_tensor(t) and t.shape == p.shape for t in (avg, var)):
+            raise ValueError('ExM needs a complete moment pair with the parameter shape')
+        if avg.dtype == torch.int8 and var.dtype == torch.uint8:
+            blocks = (p.numel() + _QBLOCK - 1) // _QBLOCK
+            for key in _MOMENT_SCALES:
+                scale = values.get(key)
+                if not torch.is_tensor(scale) or scale.dtype != torch.float32 or scale.shape != (blocks,):
+                    raise ValueError(f'Invalid ExM block scales for {key}: expected {blocks} FP32 scales')
+            return torch.int8
+        if (avg.dtype != var.dtype or avg.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+                or any(k in values for k in _MOMENT_SCALES)):
+            raise ValueError('Invalid ExM moment encoding or signedness')
+        return avg.dtype
+
     def load_state_dict(self, state_dict):
         self._join_state_writes()
         # Let PyTorch validate groups and remap IDs, but exclude moment storage
@@ -1747,23 +1764,40 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
         # copy can OOM an otherwise viable hybrid resume. Hooks before/after the
         # load still see complete state dictionaries.
         tensors, saved_groups = {}, []
+        target_dtype = self.state_storage_dtype
 
         def extract(opt, saved):
+            nonlocal target_dtype
             stripped = dict(saved['state'])
             saved_groups.extend(saved['param_groups'])
-            for group in saved_groups:
-                for idx in group['params']:
+            dtypes = set()
+            for group, live in zip(saved_groups, self.param_groups):
+                group_dtypes = set()
+                for idx, p in zip(group['params'], live['params']):
                     if idx in stripped:
                         values = stripped[idx]
+                        if values:
+                            group_dtypes.add(self._saved_moment_dtype(values, p))
                         tensors[idx] = {k: v for k, v in values.items() if torch.is_tensor(v)}
                         stripped[idx] = {k: v for k, v in values.items() if not torch.is_tensor(v)}
+                if len(group_dtypes) > 1:
+                    raise ValueError('Inconsistent ExM moment encodings within a parameter group')
+                if group_dtypes and (type(group.get('step')) is not int or group['step'] <= 0):
+                    raise ValueError('Initialized ExM moments require a positive integer group step')
+                dtypes.update(group_dtypes)
+            if self._implicit_storage_dtype and saved_groups:
+                # Legacy explicit conversions could leave an obsolete group tag.
+                if not dtypes:
+                    dtypes = {g.get('state_storage_dtype', torch.bfloat16) for g in saved_groups}
+                if len(dtypes) != 1 or not dtypes <= {torch.int8, torch.bfloat16, torch.float16, torch.float32}:
+                    raise ValueError('Implicit ExM resume requires one supported storage dtype')
+                target_dtype, = dtypes
             return dict(saved, state=stripped)
 
         def restore(opt):
             # Old implicit-BF16 checkpoints and new int8 runs both resume in
             # their original precision unless a conversion was explicitly requested.
-            if self._implicit_storage_dtype and saved_groups:
-                self.state_storage_dtype = saved_groups[0].get('state_storage_dtype', torch.bfloat16)
+            self.state_storage_dtype = target_dtype
             self._plan_residency()
             devices = set()
             for group, saved in zip(self.param_groups, saved_groups):
@@ -1774,8 +1808,6 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
                         pair = self._allocate_pair(p, torch.cuda.is_available())
                         for k in _MOMENTS:
                             encoded = values[k].dtype in (torch.int8, torch.uint8)
-                            if encoded and k + '_scale' not in values:
-                                raise ValueError(f'Missing ExM block scales for {k}')
                             if encoded and self.state_storage_dtype == torch.int8:
                                 pair[k].copy_(values[k])
                                 pair[k + '_scale'].copy_(values[k + '_scale'])

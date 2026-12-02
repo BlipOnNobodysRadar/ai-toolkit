@@ -3,6 +3,8 @@ import gc
 import os
 import weakref
 from collections import defaultdict
+from contextlib import ExitStack
+from threading import RLock
 
 import torch
 from .manager_modules import (
@@ -17,6 +19,7 @@ from .manager_modules import (
     _storage_device,
     _ensure_cpu_pinned,
     _pinned_ostris_source,
+    trim_active_prefetch_on_oom,
 )
 
 from toolkit.print import print_acc
@@ -137,6 +140,7 @@ def _offload_plan(root, fraction, ignore):
 
 class MemoryManager:
     _cuda_managers = defaultdict(weakref.WeakSet)
+    _attachment_lock = RLock()
 
     def __init__(
         self,
@@ -206,9 +210,15 @@ class MemoryManager:
         offload_percent: float = 1.0,
         ignore_modules: list[torch.nn.Module] = []
     ):
-        if hasattr(module, "_memory_manager"):
-            # already attached
+        with cls._attachment_lock, ExitStack() as rollback:
+            cls._attach(module, device, offload_percent, ignore_modules, rollback, set())
+            rollback.pop_all()
+
+    @classmethod
+    def _attach(cls, module, device, offload_percent, ignore_modules, rollback, attaching):
+        if hasattr(module, "_memory_manager") or module in attaching:
             return
+        attaching.add(module)
 
         device = torch.device(device)
         prefetch = os.environ.get("AITK_OFFLOAD_PREFETCH", "auto")
@@ -217,44 +227,13 @@ class MemoryManager:
         if device.type == "cuda" and device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
         plan, offloaded, resident, aliases, tied_views = _offload_plan(module, offload_percent, ignore_modules)
-        module._memory_manager = cls(module, device)
+        manager = cls(module, device)
+        rollback.callback(manager._rollback_attach, aliases, tied_views)
 
-        # override the to method to handle memory management
-        module._mm_to = module.to
-        module.to = module._memory_manager.memory_managed_to
-
-        # a fully offloaded module's parameters all live on cpu, which makes
-        # ModelMixin.device (and pipelines deriving their execution device
-        # from it) report "cpu" and plant latents/timesteps there. Report the
-        # compute device instead via an in-place subclass (same class-swap
-        # pattern as OstrisLinear/adopt_component); detach() restores it.
-        try:
-            module._mm_orig_class = module.__class__
-            managed_cls = type(
-                module.__class__.__name__,
-                (module.__class__,),
-                {
-                    "device": property(
-                        lambda self: self._memory_manager.process_device,
-                        lambda self, value: self.__dict__.__setitem__(
-                            "_mm_device_shadow", value
-                        ),
-                    )
-                },
-            )
-            # transformers keys per-class registries (e.g. the hidden-states
-            # capture specs) by str(model.__class__); make the subclass
-            # stringify identically so those lookups still hit
-            managed_cls.__module__ = module.__class__.__module__
-            managed_cls.__qualname__ = module.__class__.__qualname__
-            module.__class__ = managed_cls
-        except TypeError:
-            # exotic class layouts (__slots__ etc.): keep the original class
-            module._mm_orig_class = None
-
-        manager = module._memory_manager
         if plan and device.type == "cuda":
             manager.state = _get_device_state(device)
+        if device.type == "cuda":
+            cls._cuda_managers[device].add(manager)
         if manager.state and os.environ.get("AITK_COALESCED_OSTRIS_H2D", "1") == "1":
             # Shared registrations and aliased views must keep their storage topology.
             tied = {id(table[name]) for refs in aliases for table, name in refs}
@@ -270,7 +249,7 @@ class MemoryManager:
                 layer_manager.attach(child, manager)
                 ara_ref = getattr(child, "ara_lora_ref", None)
                 if ara_ref is not None and ara_ref() is not None:
-                    MemoryManager.attach(ara_ref(), device)
+                    cls._attach(ara_ref(), device, 1.0, (), rollback, attaching)
 
         # Generic linear/conv managers bounce weight and bias only. Any additional
         # direct state stays on the compute device, including buffers on managed layers.
@@ -301,12 +280,99 @@ class MemoryManager:
             for alias_table, alias_name in registrations[1:]:
                 alias_table[alias_name] = canonical
 
-        if device.type == "cuda":
-            cls._cuda_managers[device].add(manager)
         if manager.state:
             _configure_transfers(manager, [child._layer_memory_manager for child in plan
                                            if plan[child] is not EmbeddingLayerMemoryManager],
                                  prefetch)
+
+        manager._publish_attachment()
+
+    def _publish_attachment(self):
+        module = self.module
+        module._memory_manager = self
+        # override the to method to handle memory management
+        module._mm_to = module.to
+        module.to = self.memory_managed_to
+
+        # a fully offloaded module's parameters all live on cpu, which makes
+        # ModelMixin.device (and pipelines deriving their execution device
+        # from it) report "cpu" and plant latents/timesteps there. Report the
+        # compute device instead via an in-place subclass (same class-swap
+        # pattern as OstrisLinear/adopt_component); detach() restores it.
+        try:
+            module._mm_orig_class = module.__class__
+            managed_cls = type(
+                module.__class__.__name__,
+                (module.__class__,),
+                {
+                    "device": property(
+                        lambda self: self._memory_manager.process_device,
+                        lambda self, value: self.__dict__.__setitem__(
+                            "_mm_device_shadow", value
+                        ),
+                    )
+                },
+            )
+            # transformers keys per-class registries (e.g. the hidden-states
+            # capture specs) by str(model.__class__); make the subclass
+            # stringify identically so those lookups still hit
+            managed_cls.__module__ = module.__class__.__module__
+            managed_cls.__qualname__ = module.__class__.__qualname__
+            module.__class__ = managed_cls
+        except TypeError:
+            # exotic class layouts (__slots__ etc.): keep the original class
+            module._mm_orig_class = None
+
+    def _rollback_attach(self, aliases, tied_views):
+        # Keep successful CPU pinning reusable. Undo this attempt's ownership
+        # and forward wrappers, including nested ARA roots via the same stack.
+        module = self.module
+        for child in module.modules():
+            layer = getattr(child, "_layer_memory_manager", None)
+            if layer is not None and layer.manager is self:
+                self._unhook_layer(child, layer)
+        # Pinning can split a tied registration or a view before attach reaches
+        # its normal alias reconciliation. Restore topology before a retry plans.
+        for raw, layouts in tied_views:
+            for table, name, offset, shape, strides in layouts:
+                tensor = table[name]
+                tensor.data = torch.empty(0, dtype=tensor.dtype, device=raw.device).set_(
+                    raw.untyped_storage(), offset, shape, strides)
+        for refs in aliases:
+            first_table, first_name = refs[0]
+            for table, name in refs[1:]:
+                table[name] = first_table[first_name]
+        self._close()
+        if getattr(module, "_memory_manager", None) is not self:
+            return
+        if getattr(module, "_mm_orig_class", None) is not None:
+            module.__class__ = module._mm_orig_class
+        module.__dict__.pop("_mm_orig_class", None)
+        if hasattr(module, "_mm_to"):
+            module.to = module._mm_to
+            del module._mm_to
+        del module._memory_manager
+
+    @staticmethod
+    def _unhook_layer(child, layer):
+        original = getattr(layer, "_original_forward", None)
+        if original is not None:
+            if hasattr(child, "ara_lora_ref"):
+                ara = child.ara_lora_ref()
+                if ara is not None:
+                    ara.org_forward = original
+            else:
+                child.forward = original
+        del child._layer_memory_manager
+        child.__dict__.pop("_memory_management_device", None)
+        child.__dict__.pop("_is_memory_managed", None)
+        for param in child.parameters(recurse=False):
+            param.__dict__.pop("_is_memory_managed", None)
+
+    def trim_prefetch_on_oom(self):
+        """Release this manager's speculative auto slot after a recoverable OOM."""
+        if self.slab_ring is not None:
+            self.slab_ring.trim_prefetch_on_oom()
 
     def _close(self):
         if self.slab_ring is not None:
@@ -364,14 +430,7 @@ class MemoryManager:
             if lmm is None:
                 continue
 
-            original_forward = getattr(lmm, "_original_forward", None)
-            if original_forward is not None:
-                if hasattr(child, "ara_lora_ref"):
-                    ara = child.ara_lora_ref()
-                    if ara is not None:
-                        ara.org_forward = original_forward
-                else:
-                    child.forward = original_forward
+            cls._unhook_layer(child, lmm)
 
             for param_name in ("weight", "bias"):
                 # read _parameters directly: OstrisLinear.weight is a property that
@@ -398,12 +457,6 @@ class MemoryManager:
                         child._buffers[buf_name] = buf
                     except Exception:
                         pass
-
-            del child._layer_memory_manager
-            if hasattr(child, "_memory_management_device"):
-                del child._memory_management_device
-            if hasattr(child, "_is_memory_managed"):
-                del child._is_memory_managed
 
         torch.cuda.empty_cache()
 
@@ -433,20 +486,7 @@ class MemoryManager:
                 if lmm is None:
                     continue
 
-                original_forward = getattr(lmm, "_original_forward", None)
-                if original_forward is not None:
-                    if hasattr(child, "ara_lora_ref"):
-                        ara = child.ara_lora_ref()
-                        if ara is not None:
-                            ara.org_forward = original_forward
-                    else:
-                        child.forward = original_forward
-
-                del child._layer_memory_manager
-                if hasattr(child, "_memory_management_device"):
-                    del child._memory_management_device
-                if hasattr(child, "_is_memory_managed"):
-                    del child._is_memory_managed
+                cls._unhook_layer(child, lmm)
 
         # bypass any overridden/nopped-out .to() so the storages are actually freed
         torch.nn.Module.to(module, "meta")

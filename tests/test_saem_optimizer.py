@@ -108,7 +108,7 @@ def test_compiled_weight_decay_scalars_built_once_per_step(monkeypatch):
     def run(torch_compile, lrs):
         params = _params()
         opt = SimplifiedAdEMAMixExM(
-            params, lr=lrs[0], weight_decay=0.05, torch_compile=torch_compile,
+            params, lr=lrs[0], weight_decay=0.05, torch_compile=torch_compile, foreach=False,
             use_stable_spam_clipping=False, use_newton_schulz=False,
         )
         for step, lr in enumerate(lrs):

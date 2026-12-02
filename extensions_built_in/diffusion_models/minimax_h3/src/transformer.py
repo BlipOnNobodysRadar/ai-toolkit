@@ -639,6 +639,10 @@ class MiniMaxH3Transformer(nn.Module, OstrisModelMixin):
         Conditioning rows come back unmasked; discarding them is the caller's
         job."""
         batch_size, seq_len = token_tags.shape
+        # -1 is the packer's padding sentinel. It maps to a safe video row
+        # for modulation; every live tag must index this timestep's table.
+        if token_tags.dtype != torch.long or not ((token_tags >= -1) & (token_tags < MODALITY_NUM)).all().item():
+            raise ValueError(f"token_tags must be long modality IDs in [0, {MODALITY_NUM}) or -1 for padding")
 
         rotary_emb = self.rope(position_ids)
 

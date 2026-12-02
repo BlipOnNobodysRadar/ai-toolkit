@@ -153,9 +153,18 @@ def test_device_only_holey_mask_matches_trimmed_batch(monkeypatch, references):
     with monkeypatch.context() as mp:
         mp.setattr(torch.Tensor, "device", property(lambda self: torch.device("cuda") if self is mask
                                                     else device.__get__(self)))
-        for attr in ("tolist", "__bool__", "item"):
+        # The recoverable device validation reads one scalar, without copying
+        # the lengths vector or branching on individual token values.
+        scalar_reads = []
+        original_item = torch.Tensor.item
+        def read_scalar(t):
+            scalar_reads.append((t.shape, t.dtype))
+            return original_item(t)
+        mp.setattr(torch.Tensor, "item", read_scalar)
+        for attr in ("tolist", "__bool__"):
             mp.setattr(torch.Tensor, attr, lambda *a: pytest.fail("unexpected host scalar read"))
         result = model(x, t, ctx, mask, **kw)
+        assert scalar_reads == [((), torch.bool)]
     torch.testing.assert_close(result, expected)
     for actual, ref in zip(torch.autograd.grad(result.sum(), (x, ctx)), torch.autograd.grad(expected.sum(), (x, ctx))):
         torch.testing.assert_close(actual, ref)
@@ -208,9 +217,18 @@ def test_device_length_and_cfg_indices_match_host_metadata(monkeypatch):
     with monkeypatch.context() as mp:
         mp.setattr(torch.Tensor, "device", property(lambda self: torch.device("cuda") if self is lengths
                                                     else device.__get__(self)))
-        for attr in ("tolist", "item", "__int__", "__bool__"):
+        # The recoverable device validation reads one scalar, without copying
+        # the lengths vector or branching on individual token values.
+        scalar_reads = []
+        original_item = torch.Tensor.item
+        def read_scalar(t):
+            scalar_reads.append((t.shape, t.dtype))
+            return original_item(t)
+        mp.setattr(torch.Tensor, "item", read_scalar)
+        for attr in ("tolist", "__int__", "__bool__"):
             mp.setattr(torch.Tensor, attr, lambda *a: pytest.fail("unexpected host scalar read"))
         got = model(*inputs, text_lengths=lengths, skip_layers=(1,), skip_layers_items=skip)
+        assert scalar_reads == [((), torch.bool)]
     torch.testing.assert_close(got, expected)
 
 

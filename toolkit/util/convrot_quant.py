@@ -848,7 +848,7 @@ def quantize_int8_rows(x: torch.Tensor, qmax: int = 127):
     Returns (int8 (rows, K), fp32 scales (rows,))."""
     xf = x.float()
     scales = xf.abs().amax(dim=1) / qmax
-    scales = torch.where(scales > 0, scales, torch.ones_like(scales))
+    scales = torch.where(scales == 0, torch.ones_like(scales), scales)
     q = torch.round(xf / scales.unsqueeze(1)).clamp_(-qmax, qmax).to(torch.int8)
     return q, scales
 
@@ -868,12 +868,12 @@ def _get_int8_kernels():
     ):
         row = tl.program_id(0)
         base = row.to(tl.int64) * K
-        acc = tl.zeros((BLOCK_K,), tl.float32)
+        acc = tl.zeros((BLOCK_K,), tl.uint32)
         for k0 in range(0, K, BLOCK_K):
             offs = k0 + tl.arange(0, BLOCK_K)
             v = _load_fp32(x_ptr + base + offs, offs < K)
-            acc = tl.maximum(acc, tl.abs(v))
-        amax = tl.max(acc, axis=0)
+            acc = tl.maximum(acc, tl.abs(v).to(tl.uint32, bitcast=True))
+        amax = tl.max(acc, axis=0).to(tl.float32, bitcast=True)
         scale = _row_scale(amax, QMAX)
         for k0 in range(0, K, BLOCK_K):
             offs = k0 + tl.arange(0, BLOCK_K)
@@ -895,8 +895,10 @@ def _get_int8_kernels():
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
     ):
-        row = tl.program_id(1).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
-        col = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+        tile = tl.program_id(0)
+        cols: tl.constexpr = tl.cdiv(N, BLOCK_N)
+        row = (tile // cols).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+        col = (tile % cols) * BLOCK_N + tl.arange(0, BLOCK_N)
         offs = row[:, None] * N + col[None, :]
         mask = (row[:, None] < M) & (col[None, :] < N)
         acc = tl.load(i_ptr + offs, mask=mask, other=0).to(tl.float32)
@@ -963,12 +965,12 @@ def _launch_int8_epilogue(i32, a_scales, w_scales, bias, out_dtype):
     # Specializing the matrix pitch exposes 16-byte alignment on DiT widths.
     # The 2D tile reuses each column scale and bias across 16 token rows.
     block_m, block_n = 16, 256
-    grid = (-(-n // block_n), -(-m // block_m))
+    grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
     kernel[grid](
-        i32,
-        a_scales,
-        w_scales if w_scales is not None else a_scales,
-        bias if bias is not None else a_scales,
+        i32.contiguous(),
+        a_scales.contiguous(),
+        w_scales.contiguous() if w_scales is not None else a_scales,
+        bias.contiguous() if bias is not None else a_scales,
         out,
         m, n,
         HAS_BIAS=bias is not None,
@@ -1019,7 +1021,7 @@ if triton is not None:
     @triton.jit
     def _row_scale(peak, QMAX: tl.constexpr):
         scale = tl.div_rn(peak, QMAX * 1.)
-        return tl.where(scale > 0, scale, 1.)
+        return tl.where(scale == 0, 1., scale)
 
     @triton.jit
     def _row_codes(v, scale, QMAX: tl.constexpr):
@@ -1059,7 +1061,7 @@ if triton is not None:
         col = tl.arange(0, WIDTH)
         v = _load_fp32(x + row * sm + col * sk, (row < m) & (col < k))
         v = _round_to(_regular_butterfly(v, WIDTH, ROT), x.dtype.element_ty).to(tl.float32)
-        peak = tl.max(tl.abs(v), 0)
+        peak = tl.max(tl.abs(v).to(tl.uint32, bitcast=True), 0).to(tl.float32, bitcast=True)
         s = _row_scale(peak, QMAX)
         tl.store(q + row * k + col, _row_codes(v, s, QMAX), col < k)
         tl.store(scales + row, s)
@@ -1199,11 +1201,13 @@ if triton is not None:
             base = tile * BLOCK
             lane = base + tl.arange(0, 4096)
             width = tl.minimum(K - base, BLOCK)
-            peak = tl.full((4096,), 0, tl.float32)
+            # Positive IEEE-754 bit patterns sort NaNs above infinity. Using
+            # integer max carries that information through both reductions.
+            peak = tl.full((4096,), 0, tl.uint32)
             for start in range(0, width, 4096):
                 v = _scaled_grad_tile(g, ws, row, start + lane, M, K, stride_m, stride_k)
-                peak = tl.maximum(peak, tl.abs(v))
-            scale = _row_scale(tl.max(peak, 0), 127)
+                peak = tl.maximum(peak, tl.abs(v).to(tl.uint32, bitcast=True))
+            scale = _row_scale(tl.max(peak, 0).to(tl.float32, bitcast=True), 127)
             tl.store(scales + row * tl.cdiv(K, GROUP) + tile, scale)
             for start in range(0, width, 4096):
                 c = start + lane
@@ -1213,7 +1217,7 @@ if triton is not None:
         c = tile * BLOCK + tl.arange(0, BLOCK)
         v = _scaled_grad_tile(g, ws, row, c, M, K, stride_m, stride_k)
         v = tl.reshape(v, (BLOCK // GROUP, GROUP))
-        amax = tl.max(tl.abs(v), 1)
+        amax = tl.max(tl.abs(v).to(tl.uint32, bitcast=True), 1).to(tl.float32, bitcast=True)
         scale = _row_scale(amax, 127)
         code = tl.reshape(_row_codes(v, scale[:, None], 127), (BLOCK,))
         tl.store(q + row * K + c, code, c < K)

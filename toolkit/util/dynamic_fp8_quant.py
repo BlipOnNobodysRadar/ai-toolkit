@@ -151,7 +151,9 @@ def transpose_fp8_2d(weight):
     if weight.is_cuda and triton is not None:
         with torch.cuda.device(weight.device):
             return _triton_transpose_bytes(weight)
-    return weight.t().contiguous()
+    # The custom transpose op promises fresh storage even if the source
+    # was already column-major (or has a singleton dimension).
+    return weight.t().clone(memory_format=torch.contiguous_format)
 
 
 @torch.library.custom_op("ostris::resident_fp8_transpose", mutates_args=())
@@ -159,10 +161,15 @@ def _resident_fp8_transpose(weight: torch.Tensor) -> torch.Tensor:
     # Own the derived tensor on the module's weight buffer itself. Moving or
     # replacing that buffer releases the cache, and quantized exports omit it.
     # Keeping the lookup inside the op also gives cold and warm blocks one graph.
+    if torch.is_inference(weight):
+        return transpose_fp8_2d(weight)
+    stream = torch.cuda.current_stream(weight.device) if weight.is_cuda else None
+    stamp = (weight._version, weight.untyped_storage()._cdata, weight.data_ptr(),
+             weight.device, weight.dtype, weight.shape, weight.stride(), stream)
     cached = getattr(weight, "_weight_fp8_t", None)
-    if cached is None:
-        cached = weight._weight_fp8_t = transpose_fp8_2d(weight)
-    return cached
+    if cached is None or cached[0] != stamp:
+        cached = weight._weight_fp8_t = (stamp, transpose_fp8_2d(weight))
+    return cached[1]
 
 
 @_resident_fp8_transpose.register_fake

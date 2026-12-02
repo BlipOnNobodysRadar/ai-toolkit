@@ -118,6 +118,8 @@ def test_dynamic_fp8_rejects_only_training_the_quantized_component(te):
 
 
 def test_scaled_mm_contract_and_fallback(monkeypatch):
+    # Exercise the forward scaled_mm contract with the dense reference VJP.
+    monkeypatch.setenv("AITK_DYNAMIC_FP8_BWD_MODE", "bf16")
     torch.manual_seed(4)
     layer = nn.Linear(32, 16).to(torch.bfloat16).requires_grad_(False)
     quantize(layer, weights="dynamic_fp8")
@@ -315,9 +317,12 @@ def test_moss_host_lengths_match_holey_masks_without_scalar_reads(sizes, refs, m
 
 @pytest.mark.parametrize("param_on_host,moments_on_host", [(False, False), (False, True), (True, False)])
 def test_exm_stream_policy_and_numerical_updates(monkeypatch, param_on_host, moments_on_host):
+    # The chunk barriers below belong to legacy writeback. V2's dedicated
+    # copy-stream and end-of-step event have a separate pipeline fixture.
+    monkeypatch.setenv("AITK_EXM_OPT_V2", "0")
     # Exercise the real optimizer step with CPU storage standing in for CUDA
     # storage. Only placement, transfers and stream/event calls are simulated.
-    opts = dict(lr=.01, torch_compile=False, state_storage_dtype=torch.float32,
+    opts = dict(lr=.01, torch_compile=False, state_storage_dtype=torch.float32, use_triton=False,
                 sync_chunk_size=2, use_newton_schulz=False, use_orthograd=False,
                 use_stable_spam_clipping=False)
     params = [nn.Parameter(torch.full((3, 4), float(i))) for i in range(3)]
@@ -356,6 +361,7 @@ def test_exm_stream_policy_and_numerical_updates(monkeypatch, param_on_host, mom
     with monkeypatch.context() as mp:
         mp.setattr(torch.Tensor, "device", property(
             lambda t: cuda if id(t) in cuda_ids else device_descriptor.__get__(t)))
+        mp.setattr(torch.Tensor, "is_cuda", property(lambda t: t.device.type == "cuda"))
         mp.setattr(torch.Tensor, "pin_memory", lambda t: t)
         mp.setattr(torch.Tensor, "to", simulated_to)
         for name in ("zeros_like", "tensor"):

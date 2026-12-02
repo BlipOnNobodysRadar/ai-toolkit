@@ -68,7 +68,9 @@ def test_rms_codes_small_variance_and_precision_conversion():
     p = torch.nn.Parameter(torch.ones(257))
     fp32 = optimizer([p])
     assert fp32.state_storage_dtype == torch.float32
-    state = fp32._moments(p, False)
+    p.grad = torch.zeros_like(p)
+    fp32.step()
+    state = fp32.state[p]
     state['exp_avg_sq'].fill_(1e-12)
     state['exp_avg_sq'][0] = 4e-8
     packed = optimizer([p], state_storage_dtype='int8')
