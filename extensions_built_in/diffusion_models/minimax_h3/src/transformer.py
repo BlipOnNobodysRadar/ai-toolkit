@@ -28,7 +28,6 @@ and both heads predict the data-ward velocity ``clean - noise``.
 
 import math
 from dataclasses import dataclass
-from functools import cache
 from typing import Optional, Tuple
 
 from toolkit.memory_management.activation_offload import ActivationOffloader
@@ -39,6 +38,11 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 from toolkit.checkpoint_schedule import checkpoint_block, checkpoint_ratio
+from extensions_built_in.diffusion_models.krea2.src.mmdit import (
+    _load_flash, _plain_norm, _pointwise, attention_backend, attention_policy, dense_attention, fused_pointwise_enabled,
+)
+from extensions_built_in.diffusion_models.krea2.src import pointwise as pw
+from . import fused_qk
 
 MODALITY_NUM = 3  # 0 = video, 1 = text, 2 = audio; -1 marks padding rows
 
@@ -170,6 +174,10 @@ class MiniMaxH3Attention(nn.Module):
         super().__init__()
         self.heads = heads
         self.head_dim = head_dim
+        mode = attention_backend("AITK_H3_ATTN_BACKEND")
+        self.attn_backend = "flash" if mode == "auto" else mode
+        self.flash_func = _load_flash() if self.attn_backend == "flash" else None
+        self.fused_pointwise = False
         inner = heads * head_dim
         self.qkv_proj = nn.Linear(hidden, inner * 3, bias=False)
         self.q_norm = nn.RMSNorm(head_dim, eps=qk_norm_eps)
@@ -185,6 +193,7 @@ class MiniMaxH3Attention(nn.Module):
         rotary_emb=None,  # (cos, sin) each (B, S, rot) or None
         attn_mask: Optional[torch.Tensor] = None,  # (B, 1, 1, S) bool, True = attend
         vsa=None,  # H3VSAContext or None (dense)
+        policy=None,
     ) -> torch.Tensor:
         b, s, _ = x.shape
         q, k, v = self.qkv_proj(x).chunk(3, dim=-1)
@@ -192,11 +201,16 @@ class MiniMaxH3Attention(nn.Module):
         k = k.view(b, s, self.heads, self.head_dim)
         v = v.view(b, s, self.heads, self.head_dim)
 
-        q = self.q_norm(q)
-        k = self.k_norm(k)
         if rotary_emb is not None:
-            q = apply_rotary_emb(q, *rotary_emb)
-            k = apply_rotary_emb(k, *rotary_emb)
+            if (self.fused_pointwise and _plain_norm(self.q_norm, nn.RMSNorm) and _plain_norm(self.k_norm, nn.RMSNorm)
+                    and self.q_norm.eps is not None and self.q_norm.eps == self.k_norm.eps and
+                    fused_qk.can_fuse(q, k, self.q_norm.weight, self.k_norm.weight, *rotary_emb)):
+                q, k = fused_qk.h3_fused_qk_norm_rope(
+                    q, k, self.q_norm.weight, self.k_norm.weight, *rotary_emb, self.q_norm.eps)
+            else:
+                q, k = _pointwise(self.fused_pointwise, _qk_norm_rope, q, k, self.q_norm, self.k_norm, *rotary_emb)
+        else:
+            q, k = self.q_norm(q), self.k_norm(k)
 
         if vsa is not None and self.to_gate_compress is not None:
             from .vsa import vsa_attention
@@ -205,28 +219,19 @@ class MiniMaxH3Attention(nn.Module):
             out = vsa_attention(q, k, v, gate, vsa)
             return self.out_proj(out.reshape(b, s, -1))
 
-        q = q.transpose(1, 2)
-        k = k.transpose(1, 2)
-        v = v.transpose(1, 2)
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
-        out = out.transpose(1, 2).reshape(b, s, -1)
-        return self.out_proj(out)
-
-
-@cache
-def _compiled_pointwise(fn):
-    return torch.compile(fn, dynamic=True)
-
-
-def _pointwise(enabled, fn, x, *args):
-    if enabled and x.is_cuda and torch.is_grad_enabled() and not torch.compiler.is_compiling():
-        return _compiled_pointwise(fn)(x, *args)
-    return fn(x, *args)
+        if policy is None:
+            policy = attention_policy(self.attn_backend, q.device)
+        out = dense_attention(q, k, v, attn_mask, policy, self.flash_func)
+        return self.out_proj(out.reshape(b, s, -1))
 
 
 def _swiglu(projected):
     gate, up = projected.chunk(2, dim=-1)
     return F.silu(gate) * up
+
+
+def _qk_norm_rope(q, k, q_norm, k_norm, cos, sin):
+    return apply_rotary_emb(q_norm(q), cos, sin), apply_rotary_emb(k_norm(k), cos, sin)
 
 
 def _norm_modulate(x, norm, scale, shift, indices):
@@ -235,6 +240,19 @@ def _norm_modulate(x, norm, scale, shift, indices):
 
 def _gate_residual(x, update, gate, indices):
     return x + gate[indices].to(x.dtype) * update
+
+
+def _modulate(fused, x, norm, scale, shift, indices):
+    if (fused and _plain_norm(norm, nn.RMSNorm) and norm.eps is not None
+            and pw.can_norm(x, norm.weight, scale, shift, indices)):
+        return pw.norm_modulate(x, norm.weight, scale, shift, indices, norm.eps)[0]
+    return _pointwise(fused, _norm_modulate, x, norm, scale, shift, indices)
+
+
+def _residual(fused, x, update, gate, indices):
+    if fused and pw.can_residual(x, update, gate, indices):
+        return pw.residual(x, update, gate, indices)
+    return _pointwise(fused, _gate_residual, x, update, gate, indices)
 
 
 class MiniMaxH3Mlp(nn.Module):
@@ -247,7 +265,12 @@ class MiniMaxH3Mlp(nn.Module):
         self.fc2 = nn.Linear(ffn, hidden, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.fc2(_pointwise(self.fused_pointwise, _swiglu, self.fc1(x)))
+        projected = self.fc1(x)
+        if self.fused_pointwise:
+            gate, up = projected.chunk(2, dim=-1)
+            if pw.can_gate(gate, up):
+                return self.fc2(pw.gate(gate, up, True))
+        return self.fc2(_pointwise(self.fused_pointwise, _swiglu, projected))
 
 
 class MiniMaxH3AdalnProj(nn.Module):
@@ -305,8 +328,8 @@ class MiniMaxH3RefinerBlock(nn.Module):
         )
         self.mlp = MiniMaxH3Mlp(p.hidden_size, p.ffn_hidden_size)
 
-    def forward(self, x: torch.Tensor, attn_mask=None) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x), attn_mask=attn_mask)
+    def forward(self, x: torch.Tensor, attn_mask=None, policy=None) -> torch.Tensor:
+        x = x + self.attn(self.norm1(x), attn_mask=attn_mask, policy=policy)
         x = x + self.mlp(self.norm2(x))
         return x
 
@@ -320,12 +343,12 @@ class MiniMaxH3TokenRefiner(nn.Module):
         self.final_norm = nn.RMSNorm(p.hidden_size, eps=p.final_norm_eps)
         self.gradient_checkpointing = False
 
-    def forward(self, x: torch.Tensor, attn_mask=None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, attn_mask=None, policy=None) -> torch.Tensor:
         for block in self.blocks:
             if torch.is_grad_enabled() and self.gradient_checkpointing:
-                x = checkpoint(block, x, attn_mask, use_reentrant=False)
+                x = checkpoint(block, x, attn_mask, policy, use_reentrant=False)
             else:
-                x = block(x, attn_mask)
+                x = block(x, attn_mask, policy)
         return self.final_norm(x)
 
 
@@ -363,16 +386,17 @@ class MiniMaxH3Block(nn.Module):
         rotary_emb,  # (cos, sin)
         attn_mask: Optional[torch.Tensor] = None,
         vsa=None,  # H3VSAContext or None (dense)
+        policy=None,
     ) -> torch.Tensor:
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
             self.adaln_proj(temb)
         )
         fused = self.fused_pointwise
-        h = _pointwise(fused, _norm_modulate, x, self.norm1, scale_msa, shift_msa, adaln_indices)
-        attn = self.attn(h, rotary_emb, attn_mask, vsa)
-        x = _pointwise(fused, _gate_residual, x, attn, gate_msa, adaln_indices)
-        h = _pointwise(fused, _norm_modulate, x, self.norm2, scale_mlp, shift_mlp, adaln_indices)
-        return _pointwise(fused, _gate_residual, x, self.mlp(h), gate_mlp, adaln_indices)
+        h = _modulate(fused, x, self.norm1, scale_msa, shift_msa, adaln_indices)
+        attn = self.attn(h, rotary_emb, attn_mask, vsa, policy)
+        x = _residual(fused, x, attn, gate_msa, adaln_indices)
+        h = _modulate(fused, x, self.norm2, scale_mlp, shift_mlp, adaln_indices)
+        return _residual(fused, x, self.mlp(h), gate_mlp, adaln_indices)
 
 
 class MiniMaxH3FinalLayer(nn.Module):
@@ -502,6 +526,8 @@ class MiniMaxH3Transformer(nn.Module, OstrisModelMixin):
         if params is None:
             params = MiniMaxH3TransformerParams()
         self.params = params
+        mode = attention_backend("AITK_H3_ATTN_BACKEND")
+        self.attn_backend = "flash" if mode == "auto" else mode
         p = params
 
         video_patch_dim = (
@@ -561,9 +587,10 @@ class MiniMaxH3Transformer(nn.Module, OstrisModelMixin):
         self.enable_gradient_checkpointing(False)
 
     def set_fused_pointwise(self, enabled):
+        enabled = fused_pointwise_enabled(enabled)
         for module in self.modules():
-            if isinstance(module, (MiniMaxH3Block, MiniMaxH3Mlp)):
-                module.fused_pointwise = bool(enabled)
+            if isinstance(module, (MiniMaxH3Block, MiniMaxH3Mlp, MiniMaxH3Attention)):
+                module.fused_pointwise = enabled
 
     @property
     def device(self):
@@ -638,7 +665,8 @@ class MiniMaxH3Transformer(nn.Module, OstrisModelMixin):
             attn_mask = live[:, None, None, :]
             text_attn_mask = live[:, text_indices][:, None, None, :]
 
-        text_embeds = self.token_refiner(text_embeds, text_attn_mask)
+        policy = attention_policy(self.attn_backend, text_embeds.device)
+        text_embeds = self.token_refiner(text_embeds, text_attn_mask, policy)
 
         x = text_embeds.new_zeros((batch_size, seq_len, text_embeds.shape[-1]))
         x = x.index_copy(1, text_indices, text_embeds)
@@ -691,6 +719,7 @@ class MiniMaxH3Transformer(nn.Module, OstrisModelMixin):
                     rotary_emb,
                     attn_mask,
                     vsa_ctx,
+                    policy,
                     use_reentrant=False,
                 )
                 if offloader is not None:
@@ -699,7 +728,7 @@ class MiniMaxH3Transformer(nn.Module, OstrisModelMixin):
                     offloader.stash(x, block_out)
                 x = block_out
             else:
-                x = block(x, temb, adaln_indices, rotary_emb, attn_mask, vsa_ctx)
+                x = block(x, temb, adaln_indices, rotary_emb, attn_mask, vsa_ctx, policy)
         if offloader is not None:
             offloader.log_once()
 

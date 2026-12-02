@@ -469,7 +469,7 @@ class MinimaxH3Model(BaseModel):
         # (adaln_t_table), pre-quantized ConvRot linears attached, everything
         # else at its stored precision (the bf16/fp16/fp32 mix is deliberate)
         transformer = MiniMaxH3Transformer.load_model(dit_path, dtype=self.torch_dtype)
-        transformer.set_fused_pointwise(self.model_config.model_kwargs.get("fused_pointwise", False))
+        transformer.set_fused_pointwise(self.model_config.model_kwargs.get("fused_pointwise"))
         return transformer
 
     def _load_text_encoder(self):
