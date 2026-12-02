@@ -114,17 +114,35 @@ def _weight(P, i, valid, update, denom, inv_bias1, clip, decay, lr, noise):
 
 
 @triton.jit
+def _store_quantized(target, scales, tile, offsets, valid, value, LIMIT: tl.constexpr):
+    peak = tl.max(tl.where(valid, tl.abs(value), 0.), 0)
+    units = tl.sqrt_rn(tl.div_rn(tl.abs(value), tl.where(peak == 0., 1., peak))) * LIMIT
+    # Binary32 spacing at 1.5 * 2**23 is one. Rounds ties to even on
+    # the CPU interpreter as well as SM89.
+    magnitude = (units + 12582912.) - 12582912.
+    tl.store(target + offsets, tl.where(value < 0., -magnitude, magnitude), valid)
+    tl.store(scales + tile, peak)
+
+
+@triton.jit
 def _moments(G, P, M, V, EPS, AGREEMENTS, PART, DENOM, RP, RM, RV, SCALE,
              n, beta1, one_b1, beta2, one_b2, var_decay, alpha,
              inv_bias1, inv_bias2_sqrt, clip, decay, lr,
              FIRST: tl.constexpr, BELIEF: tl.constexpr, CAUTIOUS: tl.constexpr,
-             LOCAL: tl.constexpr, EPS_PTR: tl.constexpr, MODE: tl.constexpr, B: tl.constexpr):
+             LOCAL: tl.constexpr, EPS_PTR: tl.constexpr, MODE: tl.constexpr, B: tl.constexpr,
+             MS=None, VS=None):
     tile = tl.program_id(0)
     i = tile.to(tl.int64) * B + tl.arange(0, B)
     valid = i < n
     g = _gradient(G, SCALE, i, valid, MODE)
     m = tl.load(M + i, valid, other=0.).to(tl.float32)
     v = tl.load(V + i, valid, other=0.).to(tl.float32)
+    if M.dtype.element_ty == tl.int8:
+        m = tl.div_rn(m, 127.)
+        m = (m * tl.abs(m)) * tl.load(MS + tile)
+        v = tl.div_rn(v, 255.)
+        rms = (v * v) * tl.load(VS + tile)
+        v = rms * rms
     agree = g * m > 0.
     mask = tl.maximum(agree.to(tl.float32), beta1)
     if LOCAL:
@@ -159,8 +177,12 @@ def _moments(G, P, M, V, EPS, AGREEMENTS, PART, DENOM, RP, RM, RV, SCALE,
                 tl.store(DENOM + i, denom, valid)
         if LOCAL or not CAUTIOUS:
             _weight(P, i, valid, update, denom, inv_bias1, clip, decay, lr, RP)
-    _store_value(M, i, m, valid, RM)
-    _store_value(V, i, new_v, valid, RV)
+    if M.dtype.element_ty == tl.int8:
+        _store_quantized(M, MS, tile, i, valid, m, 127.)
+        _store_quantized(V, VS, tile, i, valid, tl.sqrt_rn(new_v), 255.)
+    else:
+        _store_value(M, i, m, valid, RM)
+        _store_value(V, i, new_v, valid, RV)
 
 
 @triton.jit
@@ -187,7 +209,7 @@ def update(p, state, row, eps, group, beta1, beta2, scale=None):
     row = row.contiguous()
     avg, var = (state[key].to(p.device, non_blocking=True) for key in ('exp_avg', 'exp_avg_sq'))
     n = row.numel()
-    block = min(BLOCK, triton.next_power_of_2(n))
+    block = 256 if avg.dtype == torch.int8 else min(BLOCK, triton.next_power_of_2(n))
     tiles = triton.cdiv(n, block)
     step = group['step']
     cautious = group['update_strategy'] == 'cautious' and group['update_strategy_scale'] == 1.
@@ -216,7 +238,8 @@ def update(p, state, row, eps, group, beta1, beta2, scale=None):
                    n, beta1, 1. - beta1, beta2, 1. - beta2, var_decay,
                    float(group['alpha']), inv_bias1, inv_bias2_sqrt, clip, decay, lr,
                    step == 1, group['use_adabelief'], cautious, tiles == 1,
-                   torch.is_tensor(eps), mode, block, enable_fp_fusion=False)
+                   torch.is_tensor(eps), mode, block, state.get('exp_avg_scale', row),
+                   state.get('exp_avg_sq_scale', row), enable_fp_fusion=False)
     if split_weight:
         _finish[grid](row, denom, p, part.sum(), rp, n, inv_bias1, clip, decay,
                       lr, block, enable_fp_fusion=False)

@@ -1182,6 +1182,34 @@ class SimplifiedAdEMAMix(BaseOptimizer):
                 state["kahan_comp"] = state["kahan_comp"].pin_memory()
     
 _MOMENTS = ('exp_avg', 'exp_avg_sq')
+_MOMENT_SCALES = ('exp_avg_scale', 'exp_avg_sq_scale')
+_QBLOCK = 256
+
+
+def _unpack_moment(state, key):
+    encoded = state[key]
+    scale = state[key + '_scale'].repeat_interleave(_QBLOCK)[:encoded.numel()]
+    limit = 255 if key == 'exp_avg_sq' else 127
+    unit = encoded.float() / limit
+    value = (unit * unit.abs()) * scale.reshape(encoded.shape)
+    return value.square_() if key == 'exp_avg_sq' else value
+
+
+def _pack_moment(state, key, value):
+    unsigned = key == 'exp_avg_sq'
+    flat = (value.sqrt() if unsigned else value).float().reshape(-1)
+    if not flat.numel():
+        return
+    tail = -flat.numel() % _QBLOCK
+    blocks = (torch.nn.functional.pad(flat, (0, tail)) if tail else flat).view(-1, _QBLOCK)
+    # Quadratically spaced magnitudes retain the sign of small EMA values
+    # used by cautious masking and resolve small RMS denominators. Scales
+    # store the actual block maximum (no underflow from peak / levels**2).
+    scale = blocks.abs().amax(dim=1)
+    unit = blocks.abs() / torch.where(scale == 0, 1., scale)[:, None]
+    codes = (unit.sqrt_() * (255 if unsigned else 127)).round_() * blocks.sign()
+    state[key + '_scale'].copy_(scale)
+    state[key].copy_(codes.flatten()[:flat.numel()].reshape(value.shape))
 
 
 class _MomentPipeline:
@@ -1204,8 +1232,18 @@ class _MomentPipeline:
         # Enqueue the next upload BEFORE waiting for the last batch to finish.
         # The previous use of this slot (two batches back) is already ordered
         # on the copy stream. Repeated parameters must see their latest update.
-        pinned = [(i, key, state[key]) for i, state in enumerate(states) for key in _MOMENTS
-                  if state[key].device.type == 'cpu' and state[key].is_pinned()]
+        pinned = []
+        for i, state in enumerate(states):
+            first, second = (state[k] for k in _MOMENTS)
+            slab = first._base
+            if (slab is not None and second._base is slab and slab.shape == (2, *first.shape)
+                    and first.is_contiguous() and second.is_contiguous()
+                    and first.storage_offset() == 0 and second.storage_offset() == first.numel()
+                    and slab.device.type == 'cpu' and slab.is_pinned()):
+                pinned.append((i, _MOMENTS, slab))
+            else:
+                pinned.extend((i, (key,), state[key]) for key in _MOMENTS
+                              if state[key].device.type == 'cpu' and state[key].is_pinned())
         if not pinned:
             return states, []
         with torch.cuda.stream(self.copy):
@@ -1220,11 +1258,14 @@ class _MomentPipeline:
             self.slot ^= 1
             staged_states = [dict(s) for s in states]
             transfers, offset = [], 0
-            for i, key, host in pinned:
+            for i, keys, host in pinned:
                 view = buffer.narrow(0, offset, host.numel()).view_as(host)
                 view.copy_(host, non_blocking=True)
                 transfers.append((host, view))
-                staged_states[i][key] = view
+                if len(keys) == 1:
+                    staged_states[i][keys[0]] = view
+                else:
+                    staged_states[i].update(zip(keys, view.unbind()))
                 offset += host.numel()
             ready = self.copy.record_event()
             self._writeback()
@@ -1258,6 +1299,9 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
     :param state_storage_gpu_fraction: For CPU moment storage, the fraction of each
         CUDA device's moment bytes eligible for residency. Whole pairs are selected
         in parameter order. Defaults to AITK_EXM_GPU_STATE_FRACTION or zero.
+    :param state_storage_dtype: FP32 for new runs, or the saved precision when
+        resuming. Explicit int8 keeps a signed EMA and unsigned RMS on each
+        parameter's device with two FP32 scales per 256 elements.
     """
 
     def __init__(
@@ -1283,7 +1327,7 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
         amsgrad_max_decay_rate: float = 0.98,
         torch_compile: bool = True,
         sync_chunk_size: int = 256,
-        state_storage_dtype: str|torch.dtype = torch.bfloat16,
+        state_storage_dtype: str|torch.dtype|None = None,
         state_storage_device: str|torch.device = "cpu",
         foreach: bool = True,
         foreach_chunk_bytes: int = 128 * 1024**2,
@@ -1298,18 +1342,15 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
         self.validate_non_negative(weight_decay, 'weight_decay')
         self.validate_non_negative(eps, 'eps')
 
-        if isinstance(state_storage_dtype, str):
-            normalized_str_dtype = state_storage_dtype.strip().lower()
-            if normalized_str_dtype == "float32":
-                final_dtype = torch.float32
-            elif normalized_str_dtype == "float16":
-                final_dtype = torch.float16
-            elif normalized_str_dtype == "bfloat16":
-                final_dtype = torch.bfloat16
-            else:
-                final_dtype = torch.bfloat16
-        else:
-            final_dtype = state_storage_dtype
+        self._implicit_storage_dtype = state_storage_dtype is None
+        final_dtype = torch.float32 if state_storage_dtype is None else state_storage_dtype
+        if isinstance(final_dtype, str):
+            types = {'float32': torch.float32, 'fp32': torch.float32, 'bfloat16': torch.bfloat16,
+                     'bf16': torch.bfloat16, 'float16': torch.float16, 'fp16': torch.float16,
+                     'int8': torch.int8}
+            final_dtype = types.get(final_dtype.strip().lower())
+        if final_dtype not in (torch.int8, torch.float32, torch.bfloat16, torch.float16):
+            raise ValueError("unsupported ExM state_storage_dtype")
 
         self.sync_chunk_size = sync_chunk_size
         if foreach_chunk_bytes <= 0:
@@ -1389,7 +1430,8 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
     def _plan_residency(self):
         # Per-device budget in moment elements (both moments use the same dtype).
         # Include late gradients; parameter order is stable across checkpoint IDs.
-        if not self.opt_v2 or not self.state_storage_gpu_fraction or torch.device(self.state_storage_device).type != 'cpu':
+        if (self.state_storage_dtype == torch.int8 or not self.opt_v2 or not self.state_storage_gpu_fraction
+                or torch.device(self.state_storage_device).type != 'cpu'):
             return
         by_device = {}
         for group in self.param_groups:
@@ -1407,6 +1449,14 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
                     left -= size
 
     def _allocate_pair(self, p, pin, *, initialize=False):
+        if self.state_storage_dtype == torch.int8:
+            factory = torch.zeros if initialize else torch.empty
+            blocks = (p.numel() + _QBLOCK - 1) // _QBLOCK
+            return {
+                'exp_avg': factory(p.shape, dtype=torch.int8, device=p.device),
+                'exp_avg_sq': factory(p.shape, dtype=torch.uint8, device=p.device),
+                **{k: factory(blocks, dtype=torch.float32, device=p.device) for k in _MOMENT_SCALES},
+            }
         device = p.device if p in self._resident else torch.device(self.state_storage_device)
         options = dict(dtype=self.state_storage_dtype, device=device)
         factory = torch.zeros_like if initialize else torch.empty_like
@@ -1414,6 +1464,10 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
             if device.type == 'cpu' and pin:
                 try:
                     if self.opt_v2 and p.is_cuda:
+                        if self.state_storage_dtype == torch.float32:
+                            alloc = torch.zeros if initialize else torch.empty
+                            slab = alloc((2, *p.shape), pin_memory=True, **options)
+                            return dict(zip(_MOMENTS, slab.unbind()))
                         return {k: factory(p, pin_memory=True, **options) for k in _MOMENTS}
                     return {k: factory(p, **options).pin_memory() for k in _MOMENTS}
                 except RuntimeError:
@@ -1435,7 +1489,7 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
     def _triton_backend(self, group, p):
         if (self.use_triton and group.get('use_triton', True) and p.is_cuda
                 and p.dtype in (torch.float32, torch.bfloat16)
-                and self.state_storage_dtype in (torch.float32, torch.bfloat16)
+                and self.state_storage_dtype in (torch.float32, torch.bfloat16, torch.int8)
                 and isinstance(group['alpha'], (int, float))):
             return _exm_cuda_backend(p.device)
         return None
@@ -1485,7 +1539,8 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
                 if state and not all(state[k].is_contiguous() and state[k].shape == p.shape
                                      for k in ('exp_avg', 'exp_avg_sq')):
                     eligible = False
-            host_writes = p.device.type == 'cuda' and torch.device(self.state_storage_device).type == 'cpu'
+            host_writes = (self.state_storage_dtype != torch.int8 and p.is_cuda
+                           and torch.device(self.state_storage_device).type == 'cpu')
             key = (p.device, p.dtype, p.numel(), bool(p.ndim), i // self.sync_chunk_size if host_writes else None)
             if batch and (not eligible or key != last_key or size + cost > self.foreach_chunk_bytes):
                 yield last, batch, True
@@ -1664,8 +1719,15 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
         capacity = max(1, available // (4 * (7 * rows.size(1) + 16)))
         for start in range(0, len(params), capacity):
             part = slice(start, start + capacity)
-            self._update_moments_and_weights(group, params[part], moments[part], rows[part],
+            working = moments[part]
+            if self.state_storage_dtype == torch.int8:
+                working = [{k: _unpack_moment(s, k) for k in _MOMENTS} for s in working]
+            self._update_moments_and_weights(group, params[part], working, rows[part],
                                              eps[part] if torch.is_tensor(eps) else eps, beta1, beta2)
+            if self.state_storage_dtype == torch.int8:
+                for state, updated in zip(moments[part], working):
+                    for key in _MOMENTS:
+                        _pack_moment(state, key, updated[key])
 
     def _write_back(self, p, state, weight, avg, var):
         for target, source in ((p, weight), (state['exp_avg'], avg), (state['exp_avg_sq'], var)):
@@ -1698,20 +1760,34 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
             return dict(saved, state=stripped)
 
         def restore(opt):
+            # Old implicit-BF16 checkpoints and new int8 runs both resume in
+            # their original precision unless a conversion was explicitly requested.
+            if self._implicit_storage_dtype and saved_groups:
+                self.state_storage_dtype = saved_groups[0].get('state_storage_dtype', torch.bfloat16)
             self._plan_residency()
             devices = set()
             for group, saved in zip(self.param_groups, saved_groups):
+                group['state_storage_dtype'] = self.state_storage_dtype
                 for p, idx in zip(group['params'], saved['params']):
                     values = tensors.get(idx, {})
                     if 'exp_avg' in values:
                         pair = self._allocate_pair(p, torch.cuda.is_available())
                         for k in _MOMENTS:
-                            pair[k].copy_(values[k].detach())
+                            encoded = values[k].dtype in (torch.int8, torch.uint8)
+                            if encoded and k + '_scale' not in values:
+                                raise ValueError(f'Missing ExM block scales for {k}')
+                            if encoded and self.state_storage_dtype == torch.int8:
+                                pair[k].copy_(values[k])
+                                pair[k + '_scale'].copy_(values[k + '_scale'])
+                            elif self.state_storage_dtype == torch.int8:
+                                _pack_moment(pair, k, values[k].float())
+                            else:
+                                pair[k].copy_(_unpack_moment(values, k) if encoded else values[k])
                         self.state[p].update(pair)
                         if pair['exp_avg'].is_cuda:
                             devices.add(pair['exp_avg'].device)
                     for k, value in values.items():
-                        if k not in _MOMENTS:
+                        if k not in _MOMENTS and k not in _MOMENT_SCALES:
                             self.state[p][k] = value.detach().to(device=p.device, copy=True)
                             if p.is_cuda:
                                 devices.add(p.device)
@@ -1806,6 +1882,9 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
         torch_compile = group['torch_compile']
         # Transfer at storage precision, then promote on the compute device.
         moments = state if moments is None else moments
+        packed = moments if self.state_storage_dtype == torch.int8 else None
+        if packed is not None:
+            moments = {k: _unpack_moment(packed, k) for k in _MOMENTS}
         exp_avg = moments["exp_avg"].to(compute_device, non_blocking=True).float()
         exp_avg_sq = moments["exp_avg_sq"].to(compute_device, non_blocking=True).float()
         grad = p.grad.to(compute_device, non_blocking=True).float()
@@ -1888,6 +1967,9 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
 
             p_fp32.add_(update, alpha=-group['lr'])
         self._write_back(p, moments, p_fp32, exp_avg, exp_avg_sq)
+        if packed is not None:
+            for key in _MOMENTS:
+                _pack_moment(packed, key, moments[key])
 
     @torch.no_grad()
     def step(self, closure: Closure = None) -> Loss:
@@ -1933,7 +2015,7 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
                     # ========= Asynchronously queue all operations for this parameter =========
                     # Retain CUDA offload when available; CPU-only runs must never
                     # initialize CUDA just because their parameters live on CPU.
-                    if device.type == "cpu" and cuda_available:
+                    if device.type == "cpu" and cuda_available and self.state_storage_dtype != torch.int8:
                         compute_device = torch.device("cuda", torch.cuda.current_device())
                     else:
                         compute_device = device

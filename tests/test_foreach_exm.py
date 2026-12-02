@@ -223,7 +223,7 @@ def _cpu_cuda_storage(monkeypatch, placed, pins):
     """Virtualize placement only while the real optimizer runs. Math stays on CPU."""
     cuda, cpu = torch.device("cuda:0"), torch.device("cpu")
     device, to = torch.Tensor.device, torch.Tensor.to
-    empty_like, zeros_like, empty = torch.empty_like, torch.zeros_like, torch.empty
+    empty_like, zeros_like, empty, zeros = torch.empty_like, torch.zeros_like, torch.empty, torch.zeros
 
     def allocate(factory, p, **kw):
         target = kw["device"]
@@ -239,6 +239,13 @@ def _cpu_cuda_storage(monkeypatch, placed, pins):
         pins[id(value)] = value
         return value
 
+    def allocate_slab(factory, shape, **kw):
+        pinned = kw.pop("pin_memory", False)
+        value = factory(shape, **dict(kw, device=cpu))
+        if pinned:
+            pins[id(value)] = value
+        return value
+
     def move(t, *args, **kw):
         if args and isinstance(args[0], torch.device) and args[0] == cuda:
             args = (cpu, *args[1:])
@@ -249,12 +256,13 @@ def _cpu_cuda_storage(monkeypatch, placed, pins):
     with monkeypatch.context() as mp:
         mp.setattr(torch.Tensor, "device", property(lambda t: cuda if id(t) in placed else device.__get__(t)))
         mp.setattr(torch.Tensor, "is_cuda", property(lambda t: id(t) in placed))
-        mp.setattr(torch.Tensor, "is_pinned", lambda t: id(t) in pins)
+        mp.setattr(torch.Tensor, "is_pinned", lambda t: id(t) in pins or id(t._base) in pins)
         mp.setattr(torch.Tensor, "to", move)
         mp.setattr(torch.Tensor, "pin_memory", pin)
         mp.setattr(torch, "empty_like", lambda *a, **kw: allocate(empty_like, *a, **kw))
         mp.setattr(torch, "zeros_like", lambda *a, **kw: allocate(zeros_like, *a, **kw))
-        mp.setattr(torch, "empty", lambda *a, **kw: empty(*a, **dict(kw, device=cpu)))
+        mp.setattr(torch, "empty", lambda *a, **kw: allocate_slab(empty, *a, **kw))
+        mp.setattr(torch, "zeros", lambda *a, **kw: allocate_slab(zeros, *a, **kw))
         mp.setattr(torch.cuda, "is_available", lambda: True)
         mp.setattr(torch.cuda, "current_stream", lambda device: Mock())
         mp.setattr(torch.cuda, "Stream", lambda **kw: Mock())
@@ -300,7 +308,8 @@ def test_hybrid_pending_gradient_resume(tmp_path, monkeypatch, dtype):
         assert 0 < sum(p.numel() for p in opt._resident) <= .5 * sum(p.numel() for p in params)
         for p in params:
             registry = placed if p in opt._resident else pins
-            assert all(id(opt.state[p][k]) in registry for k in ("exp_avg", "exp_avg_sq"))
+            assert all(id(v) in registry or id(v._base) in registry
+                       for v in (opt.state[p]["exp_avg"], opt.state[p]["exp_avg_sq"]))
         assert "state_storage_gpu_fraction" not in opt.state_dict()["param_groups"][0]
 
 
@@ -316,6 +325,12 @@ def test_pin_failure_falls_back_as_a_pair(monkeypatch):
 
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t is p))
     monkeypatch.setattr(torch, "zeros_like", no_pin)
+    zeros_slab = torch.zeros
+    def no_pin_slab(*args, **kw):
+        if kw.get("pin_memory"):
+            raise RuntimeError("pin allocation unavailable")
+        return zeros_slab(*args, **kw)
+    monkeypatch.setattr(torch, "zeros", no_pin_slab)
     state = opt._moments(p, True)
     assert all(v.device.type == "cpu" and not v.is_pinned() and v.count_nonzero() == 0 for v in state.values())
 
@@ -352,7 +367,8 @@ def test_hybrid_matches_all_host_and_loads_old_state(monkeypatch, dtype):
             assert torch.equal(p, q)
             assert a["state"][i].keys() == b["state"][i].keys()
             assert all(torch.equal(v, b["state"][i][k]) for k, v in a["state"][i].items())
-            assert id(hybrid.state[p]["exp_avg"]) in (placed if p in hybrid._resident else pins)
+            moment = hybrid.state[p]["exp_avg"]
+            assert id(moment) in (placed if p in hybrid._resident else pins) or id(moment._base) in pins
             assert id(old.state[q]["exp_avg"]) in pins
 
 
