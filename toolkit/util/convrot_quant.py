@@ -43,12 +43,15 @@ Quantized state attached to each module:
   cr_rot / module.cr_rot_size  rotation block size
 """
 
+import os
+from contextlib import nullcontext
 from typing import Optional
 
 import torch
 import torch.nn.functional as F
 
 from toolkit.print import print_acc
+from toolkit.util.dynamic_fp8_quant import _triton_transpose_bytes, _unsupported_mm
 from toolkit.util.ostris_quant import OstrisQuantizer
 
 CONVROT_QTYPES = ("convrot4", "convrot8", "convrotbitnet", "convrotcomfyw4a4", "convrotw4a8") + tuple(
@@ -888,21 +891,24 @@ def _get_int8_kernels():
         ws_ptr,
         b_ptr,
         o_ptr,
-        N,
+        M, N,
         HAS_BIAS: tl.constexpr,
+        HAS_WEIGHT: tl.constexpr,
+        BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
     ):
-        row = tl.program_id(0)
-        cb = tl.program_id(1)
-        offs = cb * BLOCK_N + tl.arange(0, BLOCK_N)
-        mask = offs < N
-        acc = tl.load(i_ptr + row * N + offs, mask=mask, other=0).to(tl.float32)
-        a_s = tl.load(as_ptr + row)
-        w_s = tl.load(ws_ptr + offs, mask=mask, other=0.0)
-        out = acc * (a_s * w_s)
+        row = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+        col = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs = row[:, None] * N + col[None, :]
+        mask = (row[:, None] < M) & (col[None, :] < N)
+        acc = tl.load(i_ptr + offs, mask=mask, other=0).to(tl.float32)
+        scale = tl.load(as_ptr + row, row < M, other=0)[:, None]
+        if HAS_WEIGHT:
+            scale = scale * tl.load(ws_ptr + col, col < N, other=0)[None, :]
+        out = acc * scale
         if HAS_BIAS:
-            out += tl.load(b_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        tl.store(o_ptr + row * N + offs, out.to(o_ptr.dtype.element_ty), mask=mask)
+            out += tl.load(b_ptr + col, col < N, other=0).to(tl.float32)[None, :]
+        tl.store(o_ptr + offs, out, mask=mask)
 
     _int8_kernels = (int8_act_quant_kernel, int8_epilogue_kernel)
     return _int8_kernels
@@ -946,19 +952,31 @@ def _int8_epilogue_op(
     bias: Optional[torch.Tensor],
     out_dtype: str,
 ) -> torch.Tensor:
+    with torch.cuda.device(i32.device) if i32.is_cuda else nullcontext():
+        return _launch_int8_epilogue(i32, a_scales, w_scales, bias, getattr(torch, out_dtype))
+
+
+def _launch_int8_epilogue(i32, a_scales, w_scales, bias, out_dtype):
     m, n = i32.shape
-    out = torch.empty(m, n, device=i32.device, dtype=getattr(torch, out_dtype))
+    out = torch.empty(m, n, device=i32.device, dtype=out_dtype)
+    if not out.numel():
+        return out
     _, kernel = _get_int8_kernels()
-    grid = (m, -(-n // 1024))
+    # Phase 0 implies ~925 GB/s of logical INT32/BF16 traffic in forward.
+    # Preserve its coalesced stripe on Ada. The backward
+    # specialization has only row scales and needs no column-scale loads.
+    block_m, block_n = (1, 1024) if w_scales is not None else (4, 256)
+    grid = (-(-m // block_m), -(-n // block_n))
     kernel[grid](
         i32,
         a_scales,
-        w_scales,
+        w_scales if w_scales is not None else a_scales,
         bias if bias is not None else a_scales,
         out,
-        n,
+        m, n,
         HAS_BIAS=bias is not None,
-        BLOCK_N=1024,
+        HAS_WEIGHT=w_scales is not None,
+        BLOCK_M=block_m, BLOCK_N=block_n,
         num_warps=4,
     )
     return out
@@ -997,8 +1015,7 @@ def _int8_act_quant_padded(x: torch.Tensor, qmax: int = 127):
 # the training-path linear: forward VALUE is the real int8 tensor-core gemm (bit
 # identical to the inference path), gradient is the straight-through estimate
 # d y / d x_rot ~= dequant(W'), registered as a custom-op autograd so it works
-# under torch.compile. the backward re-dequantizes the weight from int8 instead of
-# saving a bf16 copy, and x is not saved at all — less memory than F.linear.
+# under torch.compile. Backward saves only the packed weight and row scales.
 @torch.library.custom_op("ostris::convrot_int8_linear_ste", mutates_args=())
 def _int8_linear_ste_op(
     x2d: torch.Tensor,
@@ -1007,8 +1024,13 @@ def _int8_linear_ste_op(
     bias: Optional[torch.Tensor],
     act_qmax: int,
     out_dtype: str,
+    host_qdata: Optional[torch.Tensor] = None,
+    host_scales: Optional[torch.Tensor] = None,
+    int8_backward: bool = True,
 ) -> torch.Tensor:
     m = x2d.shape[0]
+    if not m:
+        return x2d.new_empty((0, qdata.shape[0]), dtype=getattr(torch, out_dtype))
     aq, a_s = _int8_act_quant_padded(x2d, act_qmax)
     i32 = torch._int_mm(aq, qdata.t())
     return _int8_epilogue(
@@ -1021,22 +1043,131 @@ def _int8_linear_ste_op(
 
 
 @_int8_linear_ste_op.register_fake
-def _int8_linear_ste_fake(x2d, qdata, w_scales_u8, bias, act_qmax, out_dtype):
+def _int8_linear_ste_fake(x2d, qdata, w_scales_u8, bias, act_qmax, out_dtype,
+                          host_qdata=None, host_scales=None, int8_backward=True):
     return torch.empty(
         x2d.shape[0], qdata.shape[0], device=x2d.device, dtype=getattr(torch, out_dtype)
     )
 
 
 def _int8_linear_ste_setup(ctx, inputs, output):
-    x2d, qdata, w_scales_u8, bias, act_qmax, out_dtype = inputs
-    ctx.save_for_backward(qdata, w_scales_u8)
+    _, qdata, scales, _, _, _, host_qdata, host_scales, ctx.int8_backward = inputs
+    if ctx.needs_input_grad[0]:
+        ctx.save_for_backward(host_qdata if host_qdata is not None else qdata,
+                              host_scales if host_scales is not None else scales)
+
+
+_grad_quant_kernel = None
+
+
+def _get_grad_quant_kernel():
+    global _grad_quant_kernel
+    if _grad_quant_kernel is not None:
+        return _grad_quant_kernel
+    triton, tl, _ = _import_triton()
+
+    @triton.jit
+    def grad_quant(g, ws, q, scales, M, K, stride_m, stride_k, BLOCK: tl.constexpr):
+        row = tl.program_id(0).to(tl.int64)
+        c = tl.arange(0, BLOCK)
+        v = tl.load(g + row * stride_m + c * stride_k,
+                    (row < M) & (c < K), other=0).to(tl.float32)
+        v *= tl.load(ws + c, c < K, other=0)
+        amax = tl.max(tl.abs(v), 0)
+        scale = tl.div_rn(amax, 127.)
+        scale = tl.where(scale > 0, scale, 1.)
+        # At 1.5 * 2**23 FP32 has unit spacing. Addition rounds our bounded
+        # [-127,127] quotient to nearest-even; subtraction is exact.
+        code = (tl.div_rn(v, scale) + 12582912.) - 12582912.
+        tl.store(q + row * K + c, tl.clamp(code, -127, 127).to(tl.int8), c < K)
+        tl.store(scales + row, scale)
+
+    _grad_quant_kernel = grad_quant
+    return grad_quant
+
+
+def _grad_quant_tile(cols):
+    block = 1 << (cols - 1).bit_length()
+    # Each lane holds the scaled values until the row reduction finishes.
+    # Spread wide fused QKV/MLP rows over more warps to reduce spilling.
+    return block, min(32, max(4, block // (32 * 64)))
+
+
+def convrot_int8_grad_quant(grad, w_scales):
+    rows, cols = grad.shape
+    padded = (rows + 31) // 32 * 32
+    q = torch.empty((padded, cols), dtype=torch.int8, device=grad.device)
+    scales = torch.empty(padded, dtype=torch.float32, device=grad.device)
+    if padded:
+        block, warps = _grad_quant_tile(cols)
+        _get_grad_quant_kernel()[(padded,)](grad, w_scales, q, scales, rows, cols,
+                                            *grad.stride(), BLOCK=block, num_warps=warps)
+    return q, scales
+
+
+def transpose_i8_2d(qdata):
+    return _triton_transpose_bytes(qdata)
+
+
+def _int8_dx(grad, qdata, scales):
+    if _triton_available() and grad.is_cuda:
+        gq, gs = convrot_int8_grad_quant(grad, scales)
+        qt = transpose_i8_2d(qdata)
+    else:
+        gq, gs = _int8_act_quant_padded(grad.float() * scales, 127)
+        qt = qdata.t().contiguous()
+    try:
+        i32 = torch._int_mm(gq, qt.t())[:grad.shape[0]]
+    except RuntimeError as exc:
+        if not _unsupported_mm(exc):
+            raise
+        return None
+    del gq, qt
+    if _triton_available() and grad.is_cuda:
+        return _launch_int8_epilogue(i32, gs, None, None, grad.dtype)
+    return (i32.float() * gs[:grad.shape[0], None]).to(grad.dtype)
+
+
+@torch.library.custom_op("ostris::convrot_int8_dx", mutates_args=())
+def _int8_dx_op(grad: torch.Tensor, qdata: torch.Tensor, scales_u8: torch.Tensor,
+                int8_backward: bool) -> torch.Tensor:
+    qdata = qdata.to(grad.device, non_blocking=True)
+    scales = scales_u8.view(torch.float32).to(grad.device, non_blocking=True)
+    # Accumulation must fit signed int32 even for an imported -128 code.
+    if (int8_backward and grad.numel() and grad.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and os.getenv("AITK_CONVROT_INT8_BWD", "1") == "1"
+            and grad.shape[1] * 127 * 128 <= torch.iinfo(torch.int32).max
+            and _int8_gemm_supported(grad.device)):
+        with torch.cuda.device(grad.device) if grad.is_cuda else nullcontext():
+            result = _int8_dx(grad, qdata, scales)
+        if result is not None:
+            return result
+    return grad @ (qdata.to(grad.dtype) * scales.to(grad.dtype).unsqueeze(1))
+
+
+@_int8_dx_op.register_fake
+def _int8_dx_fake(grad, qdata, scales_u8, int8_backward):
+    return grad.new_empty((grad.shape[0], qdata.shape[1]))
+
+
+def _int8_dx_setup(ctx, inputs, output):
+    ctx.save_for_backward(*inputs[1:3])
+
+
+def _int8_dx_backward(ctx, upstream):
+    q, scales = ctx.saved_tensors
+    q = q.to(device=upstream.device, dtype=upstream.dtype, non_blocking=True)
+    s = scales.view(torch.float32).to(device=upstream.device, dtype=upstream.dtype, non_blocking=True)
+    return F.linear(upstream, q * s[:, None]), None, None, None
+
+
+_int8_dx_op.register_autograd(_int8_dx_backward, setup_context=_int8_dx_setup)
 
 
 def _int8_linear_ste_backward(ctx, grad):
-    qdata, w_scales_u8 = ctx.saved_tensors
-    w_scales = w_scales_u8.view(torch.float32).to(grad.dtype)
-    w = qdata.to(grad.dtype) * w_scales.unsqueeze(1)
-    return grad @ w, None, None, None, None, None
+    dx = _int8_dx_op(grad, *ctx.saved_tensors, ctx.int8_backward) if ctx.needs_input_grad[0] else None
+    db = grad.sum(0) if ctx.needs_input_grad[3] else None
+    return dx, None, None, db, None, None, None, None, None
 
 
 _int8_linear_ste_op.register_autograd(
@@ -1389,8 +1520,9 @@ class ConvRotInt8Quantizer(OstrisQuantizer):
         return self._scales_u8(module).view(torch.float32)
 
     def _linear_ste(self, module, x2d: torch.Tensor, out_dtype: str) -> torch.Tensor:
-        """Hardware STE linear for the training path. For int8 the saved qdata is
-        the resident buffer itself, so autograd holds only a free reference."""
+        """Use the pinned master buffers for backward when the manager stages W."""
+        manager = getattr(module, "_layer_memory_manager", None)
+        host = getattr(manager, "staged_cpu_buffers", {})
         return _int8_linear_ste_op(
             x2d,
             self._qdata(module),
@@ -1398,6 +1530,9 @@ class ConvRotInt8Quantizer(OstrisQuantizer):
             module.bias,
             self.act_qmax,
             out_dtype,
+            host.get("cr8_qdata"),
+            host.get("cr8_scales"),
+            getattr(self, "bits", 8) == 8,
         )
 
     def fake_quant_rotated_weight(self, module, w_rot: torch.Tensor) -> torch.Tensor:
