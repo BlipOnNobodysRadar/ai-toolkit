@@ -197,6 +197,18 @@ def _loaded_source(source, obj, kind):
     return f"{kind}-sha256:{digest}"
 
 
+class _UnpaddedRawForward:
+    """Carry the packer's host length proof through predict_velocity's model call."""
+
+    def __init__(self, transformer):
+        self.transformer = transformer
+        self.config = transformer.config
+
+    def __call__(self, **packed):
+        packed["mask"] = None
+        return self.transformer(**packed)
+
+
 class Krea2Model(QwenImageVAEHolderMixin, BaseModel):
     arch = "krea2"
 
@@ -280,6 +292,8 @@ class Krea2Model(QwenImageVAEHolderMixin, BaseModel):
         self.print_and_status_update("Loading transformer (SingleStreamDiT)")
 
         config = SingleMMDiTConfig(**self.mmdit_config)
+        if "fused_pointwise" in self.model_config.model_kwargs:
+            config.fused_pointwise = self.model_config.model_kwargs["fused_pointwise"]
 
         self.print_and_status_update("  - fetching transformer weights")
         state_dict, path = _load_mmdit_state_dict(
@@ -677,12 +691,16 @@ class Krea2Model(QwenImageVAEHolderMixin, BaseModel):
         if t.shape[0] != latent_model_input.shape[0]:
             t = t.expand(latent_model_input.shape[0])
 
-        context, text_mask = pad_text_features(
-            text_embeddings.text_embeds, self.device_torch, self.torch_dtype
-        )
+        features = text_embeddings.text_embeds
+        context, text_mask = pad_text_features(features, self.device_torch, self.torch_dtype)
+        transformer = self.transformer
+        if not self.is_edit and all(f.shape[0] == context.shape[1] for f in features):
+            # prepare() appends only real image keys. No mask reduction / D2H
+            # synchronization is needed on the ordinary single-caption path.
+            transformer = _UnpaddedRawForward(transformer)
 
         pred = predict_velocity(
-            self.transformer,
+            transformer,
             latent_model_input.to(self.device_torch, self.torch_dtype),
             t,
             context,
