@@ -98,6 +98,44 @@ def _interpret():
                         dtype, storage, n, step + 1, key, err)
     print('Ten-step interpreted elementwise maxima:', dict(maxima), flush=True)
 
+    # Isolate the new grouped clipping path with the complete ExM update.
+    # Native BF16 inputs, oversized FP32 scratch, late/zero gradients, spike
+    # clipping, stochastic rounding and all three scalar histories are covered.
+    for dtype in (torch.bfloat16, torch.float32):
+        for budget in (128 * 1024**2, 4096):
+            ps = [torch.nn.Parameter(torch.randn(shape).to(dtype) * .02)
+                  for shape in [(33, 65), (65, 33), (33, 65)]]
+            qs = [torch.nn.Parameter(p.detach().clone()) for p in ps]
+            opts = dict(MOSS, foreach_chunk_bytes=budget, state_storage_dtype=dtype)
+            with patch.dict(os.environ, AITK_EXM_OPT_V2='0'):
+                old = create_optimizer(qs, 'easy:SimplifiedAdEMAMixExM', 5e-5, opts)
+            new = create_optimizer(ps, 'easy:SimplifiedAdEMAMixExM', 5e-5, opts)
+            new._triton_backend = old._triton_backend = lambda *_: exm_triton
+            worst = 0.
+            for step in range(10):
+                for i, (p, q) in enumerate(zip(ps, qs)):
+                    q.grad = None if i == 2 and step == 0 else torch.randn_like(q) * .002
+                    if step == 3:
+                        q.grad[0].mul_(4000)
+                    elif step == 5:
+                        q.grad.zero_()
+                    p.grad = None if q.grad is None else q.grad.clone()
+                start = torch.get_rng_state()
+                old.step()
+                end = torch.get_rng_state()
+                torch.set_rng_state(start)
+                new.step()
+                assert torch.equal(end, torch.get_rng_state())
+                for p, q in zip(ps, qs):
+                    if p.grad is not None:
+                        assert torch.equal(p.grad, q.grad)
+                    assert new.state[p].keys() == old.state[q].keys()
+                    for actual, ref in [(p, q), *[(v, old.state[q][k]) for k, v in new.state[p].items()]]:
+                        err = (actual.float() - ref.float()).abs().max().item()
+                        worst = max(worst, err)
+                        assert err < (1e-5 if actual.dtype == torch.bfloat16 else 1e-6), (step, dtype, err)
+            print(f'Ten-step StableSPAM + ExM v2 vs v1 {dtype=} {budget=} max_abs={worst}', flush=True)
+
     # Exercise the existing RAWR pending-gradient/save/restore fixture through
     # the real fused launcher, including stochastic BF16 writeback after resume.
     old_test = runpy.run_path(str(ROOT / 'tests/test_foreach_exm.py'))
@@ -171,9 +209,16 @@ def test_offline_ada_compilation(tmp_path, monkeypatch):
         sig['n'] = 'i32'
         binary = triton.compile(ASTSource(fn, sig, constexprs=consts), target=target,
                                 options={'enable_fp_fusion': False})
-        assert '.target sm_89' in binary.asm['ptx'] and binary.asm['cubin']
+        ptx, cubin = binary.asm['ptx'], binary.asm['cubin']
+        assert '.target sm_89' in ptx and f'.entry {fn.__name__}(' in ptx
+        assert cubin[:6] == b'\x7fELF\x02\x01' and int.from_bytes(cubin[18:20], 'little') == 190  # ELF64 EM_CUDA
+        if fn.__name__.startswith('_spam_'):
+            print(f"sm_89 {fn.__name__} {pointers['G']} PTX={len(ptx)} CUBIN={len(cubin)} bytes")
 
     for dtype in ('*fp32', '*bf16'):
+        compile_kernel(k._spam_max, dict(G=dtype, PART='*fp32', tiles='i32'), dict(B=1024))
+        compile_kernel(k._spam_clip, dict(G=dtype, OUT='*fp32', MAX='*fp32', OLD='*fp32', NEW='*fp32'),
+                       dict(B=1024))
         ptr = dict(G='*fp32', M=dtype, PART='*i32', SCALE='*fp32')
         for mode in (0, 1, 2):
             compile_kernel(k._agreement_counts, ptr, dict(MODE=mode, B=1024))
@@ -189,5 +234,7 @@ def test_offline_ada_compilation(tmp_path, monkeypatch):
                                     EPS_PTR=eps_ptr, MODE=1 if belief else 2, B=1024))
         compile_kernel(k._finish, dict(G='*fp32', DENOM='*fp32', P=dtype, COUNT='*i64', RP='*i32'),
                        dict(B=1024))
+    compile_kernel(k._spam_normalize, {name: '*fp32' for name in ('G', 'NORM', 'OLD_M', 'OLD_V', 'NEW_M', 'NEW_V')},
+                   dict(B=1024))
     if os.environ.get('CUDA_VISIBLE_DEVICES') == '-1':
         assert not torch.cuda.is_initialized()

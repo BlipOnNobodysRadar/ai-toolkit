@@ -17,6 +17,8 @@ of the RoPE axis the vendor leaves at 0, optionally isolated so their per-block
 K/V can be cached across sampling steps.
 """
 
+import os
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Iterable, List, Optional, Sequence
 
@@ -39,25 +41,43 @@ from toolkit.checkpoint_schedule import checkpoint_block, checkpoint_ratio
 CUDNN_FIRST = (
     SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH
 )
-_BACKEND_ENABLED = {
-    SDPBackend.CUDNN_ATTENTION: torch.backends.cuda.cudnn_sdp_enabled,
-    SDPBackend.FLASH_ATTENTION: torch.backends.cuda.flash_sdp_enabled,
-    SDPBackend.EFFICIENT_ATTENTION: torch.backends.cuda.mem_efficient_sdp_enabled,
-    SDPBackend.MATH: torch.backends.cuda.math_sdp_enabled,
-}
 
 
 def _sdpa(q, k, v, attn_mask=None, priority=None):
-    # Reorders only when every listed backend is enabled. Under a restricting
-    # scope (a global disable, an enclosing sdpa_kernel) the caller's policy is
-    # used as is: torch's sdpa_kernel exit restores only the enabled backends'
-    # order, so reordering there would leak into the scope (Astra review P2).
-    # Scope: the four standard backends. OVERRIDEABLE, which serves custom
-    # PrivateUse1 devices only (never CUDA or CPU), is off during a reordered call.
-    if not priority or not all(_BACKEND_ENABLED[b]() for b in priority):
+    with _model_sdpa(priority):
         return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
-    with sdpa_kernel(list(priority), set_priority=True):
-        return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+
+
+@contextmanager
+def _model_sdpa(priority):
+    # Resolve once on the host. A restricted caller retains its full ordering,
+    # including disabled backends. Checkpoint replay can occur outside this scope.
+    enabled = tuple(torch.nn.attention._cur_sdpa_kernel_backends(with_priority=True))
+    order = tuple(torch._C._get_sdp_priority_order())
+    if priority and all(b in enabled for b in priority):
+        preferred = tuple(int(b) for b in priority)
+        order = preferred + tuple(b for b in order if b not in preferred)
+        with _SDPAScope(priority, order):
+            yield tuple(priority), order
+    else:
+        yield enabled, order
+
+
+class _SDPAScope:
+    """Re-enterable for multiple backward passes through the same checkpoint."""
+    def __init__(self, policy, order):
+        self.policy, self.order = list(policy), list(order)
+        self.scopes = []
+
+    def __enter__(self):
+        with ExitStack() as stack:
+            stack.enter_context(sdpa_kernel(self.policy))
+            stack.callback(torch._C._set_sdp_priority_order, torch._C._get_sdp_priority_order())
+            torch._C._set_sdp_priority_order(self.order)
+            self.scopes.append(stack.pop_all())
+
+    def __exit__(self, *exc):
+        return self.scopes.pop().__exit__(*exc)
 
 
 @dataclass
@@ -85,7 +105,7 @@ def _pick(fused, fn):
     # variants on top of the training ones and ran into Dynamo's recompile limit
     # (Astra review). Not fullgraph, so hitting the limit falls back to eager
     # instead of raising; the helpers themselves have no graph breaks
-    if not fused or not torch.is_grad_enabled():
+    if not fused or not torch.is_grad_enabled() or torch.compiler.is_compiling():
         return fn
     compiled = _COMPILED.get(fn)
     if compiled is None:
@@ -171,22 +191,29 @@ def _attention(
         k = torch.cat((k, kv_cache[0].to(k.dtype)), 2)
         v = torch.cat((v, kv_cache[1].to(v.dtype)), 2)
     q, k = q.to(v.dtype), k.to(v.dtype)
+    # The eager host owns the priority scope. Passing its immutable enabled
+    # order through sdpa_kernel during capture also guards compiled dispatch
+    # when the same model is later called under a different external policy.
+    with sdpa_kernel(list(sdpa_priority)) if torch.compiler.is_compiling() and sdpa_priority is not None else nullcontext():
+        return _attend(q, k, v, mask, isolate_split)
+
+
+def _attend(q, k, v, mask, isolate_split):
     if isolate_split is not None:
         # reference isolation without a mask (a boolean mask forces SDPA off
         # flash attention; its backward is ~4x slower): live queries attend
         # every key, reference queries only reference keys
-        live = _sdpa(q[:, :, :isolate_split], k, v, priority=sdpa_priority)
-        ref = _sdpa(
-            q[:, :, isolate_split:], k[:, :, isolate_split:], v[:, :, isolate_split:], priority=sdpa_priority
+        live = F.scaled_dot_product_attention(q[:, :, :isolate_split], k, v)
+        ref = F.scaled_dot_product_attention(
+            q[:, :, isolate_split:], k[:, :, isolate_split:], v[:, :, isolate_split:]
         )
         out = torch.cat((live, ref), 2)
     else:
-        out = _sdpa(q, k, v, attn_mask=mask, priority=sdpa_priority)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
     return out.transpose(1, 2).flatten(2)
 
 
 class _TextBlock(nn.Module):
-    sdpa_priority = CUDNN_FIRST
     fused_pointwise = False
 
     def __init__(self, dim, ffn_dim, heads):
@@ -199,14 +226,14 @@ class _TextBlock(nn.Module):
         self.ffn_gate, self.ffn_up = nn.Linear(dim, ffn_dim), nn.Linear(dim, ffn_dim)
         self.ffn_down = nn.Linear(ffn_dim, dim)
 
-    def forward(self, x, rope, mask):
+    def forward(self, x, rope, mask, sdpa_priority=None):
         q, k, v = self.qkv(self.norm1(x)).chunk(3, -1)
         q = self.q_norm(q.unflatten(-1, (self.heads, -1))).flatten(2)
         k = self.k_norm(k.unflatten(-1, (self.heads, -1))).flatten(2)
         fused = self.fused_pointwise
         x = x + self.proj(
             _attention(
-                q, k, v, rope, self.heads, mask, sdpa_priority=self.sdpa_priority, rotate=_pick(fused, _rotate)
+                q, k, v, rope, self.heads, mask, sdpa_priority=sdpa_priority, rotate=_pick(fused, _rotate)
             )
         )
         y = self.norm2(x)
@@ -221,7 +248,6 @@ class _TextProjection(nn.Module):
 
 
 class _Block(nn.Module):
-    sdpa_priority = CUDNN_FIRST
     fused_pointwise = False
 
     def __init__(self, dim, ffn_dim, heads):
@@ -241,7 +267,8 @@ class _Block(nn.Module):
         )
 
     def forward(
-        self, x, rope, modulation, mask, isolate_split=None, ref_span=None, kv_capture=None, kv_cache=None
+        self, x, rope, modulation, mask, isolate_split=None, ref_span=None, kv_capture=None, kv_cache=None,
+        sdpa_priority=None,
     ):
         # modulation (B, 6, D) [shift_a, scale_a, gate_a, shift_f, scale_f,
         # gate_f], or (mod, ref_mod, split): tokens [split:] are clean
@@ -303,7 +330,7 @@ class _Block(nn.Module):
         k = self.k_norm(k.unflatten(-1, (self.heads, -1))).flatten(2)
         attn = _attention(
             q, k, v, rope, self.heads, mask, ref_span, kv_capture, kv_cache, isolate_split,
-            self.sdpa_priority, _pick(fused, _rotate),
+            sdpa_priority, _pick(fused, _rotate),
         )
         x = gate_residual(x, self.proj["o"](attn), 2)
         y = norm_affine(x, self.norm2, 4, 3)
@@ -385,6 +412,7 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
         self.checkpoint_every_n = 1
         self.gradient_checkpointing = False
         self._bands = {}
+        self.set_sdpa_priority(CUDNN_FIRST)
 
     @property
     def device(self):
@@ -397,8 +425,15 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
 
     def set_sdpa_priority(self, priority):
         """SDPA backend order for this model's attention (None = torch's default)."""
-        for block in (*self.text_embedder.blocks, *self.layers):
-            block.sdpa_priority = None if priority is None else tuple(priority)
+        if priority == CUDNN_FIRST:
+            backend = os.environ.get("AITK_MOSS_ATTN_BACKEND", "cudnn").lower()
+            if backend in ("sdpa", "auto"):
+                priority = None
+            elif backend == "flash":
+                priority = (SDPBackend.FLASH_ATTENTION, *[b for b in priority if b != SDPBackend.FLASH_ATTENTION])
+            elif backend != "cudnn":
+                raise ValueError(f"Unknown AITK_MOSS_ATTN_BACKEND {backend!r}")
+        self.sdpa_priority = None if priority is None else tuple(priority)
 
     def set_fused_pointwise(self, enable):
         """Run the pointwise helpers (norms, modulation, gates, RoPE, situ) compiled
@@ -413,10 +448,11 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
     def disable_gradient_checkpointing(self):
         self.gradient_checkpointing = False
 
-    def _ckpt(self, module, *args):
+    def _ckpt(self, module, *args, policy, order):
         if self.gradient_checkpointing and torch.is_grad_enabled():
-            return checkpoint(module, *args, use_reentrant=False)
-        return module(*args)
+            return checkpoint(module, *args, sdpa_priority=policy, use_reentrant=False,
+                              context_fn=lambda: (nullcontext(), _SDPAScope(policy, order)))
+        return module(*args, sdpa_priority=policy)
 
     def _rope_from_coords(self, coords):
         """(B, L, 4) fp32 (r, f, h, w) coordinates -> (B, L, head_dim) rope."""
@@ -531,32 +567,53 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
         dtype = self.dtype
 
         context = encoder_hidden_states
+        device_lengths = False
         if encoder_attention_mask is not None:
             if text_lengths is not None:
                 raise ValueError("pass either an attention mask or right-padded text_lengths")
             mask = encoder_attention_mask.bool()
+            if mask.ndim != 2 or mask.shape[0] != batch:
+                raise ValueError("attention mask must have one row per sample")
             lengths = mask.sum(1)
-            # Arbitrary masks can have holes. One host read supplies both the
-            # trimmed shape and padding decision when no host metadata exists.
-            text_lengths = lengths.tolist()
-            if min(text_lengths) < context.shape[1]:
-                order = torch.argsort((~mask).to(torch.int8), dim=1, stable=True)
-                context = torch.gather(context, 1, order.to(device)[..., None].expand(-1, -1, context.shape[-1]))
-            lengths = lengths.to(device)
-        else:
-            if text_lengths is None:
-                text_lengths = (context.shape[1],) * batch
-        if len(text_lengths) != batch or max(text_lengths) > context.shape[1]:
-            raise ValueError("text lengths must match the batch and fit the supplied context")
-        if min(text_lengths) <= 0:
-            raise ValueError("each sample needs at least one valid text token")
-        text_len = max(text_lengths)
-        padded = min(text_lengths) < text_len
-        if encoder_attention_mask is None:
-            if padded:
-                lengths = torch.tensor(text_lengths, dtype=torch.long, device="cpu").to(device, non_blocking=True)
+            # On accelerators the compacted width is a device value. Keep the
+            # original width and mask its tail, including in reference attention.
+            # CPU masks can still use the shorter, unmasked path when possible.
+            device_lengths = mask.device.type != "cpu"
+            if device_lengths:
+                torch._assert_async((lengths > 0).all(), "each sample needs at least one valid text token")
             else:
-                lengths = torch.full((batch,), text_len, device=device, dtype=torch.long)
+                text_lengths = lengths.tolist()
+            if device_lengths or min(text_lengths) < context.shape[1]:
+                order = torch.argsort((~mask).to(torch.int8), dim=1, stable=True)
+                indices = order.to(device, non_blocking=True)[..., None].expand(-1, -1, context.shape[-1])
+                context = torch.gather(context, 1, indices)
+            lengths = lengths.to(device, non_blocking=True)
+        elif text_lengths is None:
+            text_lengths = (context.shape[1],) * batch
+        elif torch.is_tensor(text_lengths):
+            if text_lengths.shape != (batch,):
+                raise ValueError("text lengths must match the batch")
+            device_lengths = text_lengths.device.type != "cpu"
+            if device_lengths:
+                lengths = text_lengths.to(device=device, dtype=torch.long, non_blocking=True)
+                torch._assert_async(((lengths > 0) & (lengths <= context.shape[1])).all(), "invalid text lengths")
+            else:
+                text_lengths = text_lengths.tolist()
+        if device_lengths:
+            text_len, padded = context.shape[1], True
+            text_lengths = lengths  # reference coordinates stay on the device
+        else:
+            if len(text_lengths) != batch or max(text_lengths) > context.shape[1]:
+                raise ValueError("text lengths must match the batch and fit the supplied context")
+            if min(text_lengths) <= 0:
+                raise ValueError("each sample needs at least one valid text token")
+            text_len = max(text_lengths)
+            padded = min(text_lengths) < text_len
+            if encoder_attention_mask is None:
+                if padded:
+                    lengths = torch.tensor(text_lengths, dtype=torch.long, device="cpu").to(device, non_blocking=True)
+                else:
+                    lengths = torch.full((batch,), text_len, device=device, dtype=torch.long)
         context = context[:, :text_len]
 
         times = torch.as_tensor(timestep, device=device, dtype=torch.float32)
@@ -601,54 +658,64 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
         elif num_ref and isolate_refs:
             isolate_split = num_live
 
+        skip_rows = None
         if skip_layers_items is not None:
             if num_ref or reuse_refs or ref_kv_cache is not None or isolate_split is not None:
                 raise ValueError("skip_layers_items does not support references or ref_kv_cache")
             if torch.is_grad_enabled():
                 raise ValueError("skip_layers_items is inference only")
-            skip_items = frozenset(int(i) for i in skip_layers_items)
-            keep = [i for i in range(batch) if i not in skip_items]
-            keep_index = torch.tensor(keep, device=device, dtype=torch.long)
+            if not torch.is_tensor(skip_layers_items) and any(torch.is_tensor(i) for i in skip_layers_items):
+                skip_layers_items = torch.stack([torch.as_tensor(i, device=device) for i in skip_layers_items])
+            if torch.is_tensor(skip_layers_items):
+                skip_rows = torch.isin(torch.arange(batch, device=device), skip_layers_items.to(device))
+            else:
+                skip_items = frozenset(int(i) for i in skip_layers_items)
+                keep = [i for i in range(batch) if i not in skip_items]
+                keep_index = torch.tensor(keep, device=device, dtype=torch.long)
 
         video = hidden_states.flatten(2).transpose(1, 2).to(dtype)
         video = self.video_embedder(video.contiguous())
         text = self.text_embedder.proj(context.to(dtype))
         text_rope = rope[:, num_image:num_live]
-        for block in self.text_embedder.blocks:
-            text = self._ckpt(block, text, text_rope, text_mask)
+        with _model_sdpa(self.sdpa_priority) as (policy, order):
+            for block in self.text_embedder.blocks:
+                text = self._ckpt(block, text, text_rope, text_mask, policy=policy, order=order)
 
-        parts = [video, text]
-        if num_ref:
-            parts.append(self.video_embedder(ref_tokens))
-        x = torch.cat(parts, 1)
+            parts = [video, text]
+            if num_ref:
+                parts.append(self.video_embedder(ref_tokens))
+            x = torch.cat(parts, 1)
 
-        capture = ref_kv_cache is not None and not reuse_refs and num_ref > 0
-        captured = {}
-        ratio = checkpoint_ratio(self.checkpoint_every_n)
-        for index, layer in enumerate(self.layers):
-            if index in skip:
-                if skip_layers_items is not None and keep:
-                    # only the items outside skip_layers_items run this block
-                    out = layer(
-                        x[keep_index], rope[keep_index], modulation[keep_index],
-                        None if joint_mask is None else joint_mask[keep_index],
+            capture = ref_kv_cache is not None and not reuse_refs and num_ref > 0
+            captured = {}
+            ratio = checkpoint_ratio(self.checkpoint_every_n)
+            for index, layer in enumerate(self.layers):
+                if index in skip:
+                    if skip_rows is not None:
+                        out = layer(x, rope, modulation, joint_mask, sdpa_priority=policy)
+                        x = torch.where(skip_rows[:, None, None], x, out)
+                    elif skip_layers_items is not None and keep:
+                        # only the items outside skip_layers_items run this block
+                        out = layer(
+                            x[keep_index], rope[keep_index], modulation[keep_index],
+                            None if joint_mask is None else joint_mask[keep_index], sdpa_priority=policy,
+                        )
+                        x = x.index_copy(0, keep_index, out)
+                    continue
+                if capture:
+                    slot = []
+                    x = layer(
+                        x, rope, modulation, joint_mask, isolate_split,
+                        (num_live, num_live + num_ref), slot, sdpa_priority=policy,
                     )
-                    x = x.index_copy(0, keep_index, out)
-                continue
-            if capture:
-                slot = []
-                x = layer(
-                    x, rope, modulation, joint_mask, isolate_split,
-                    (num_live, num_live + num_ref), slot,
-                )
-                captured[index] = slot[0]
-            elif reuse_refs:
-                x = layer(x, rope, modulation, joint_mask, kv_cache=ref_kv_cache["kv"][index])
-            else:
-                if checkpoint_block(index, ratio):
-                    x = self._ckpt(layer, x, rope, modulation, joint_mask, isolate_split)
+                    captured[index] = slot[0]
+                elif reuse_refs:
+                    x = layer(x, rope, modulation, joint_mask, kv_cache=ref_kv_cache["kv"][index], sdpa_priority=policy)
                 else:
-                    x = layer(x, rope, modulation, joint_mask, isolate_split)
+                    if checkpoint_block(index, ratio):
+                        x = self._ckpt(layer, x, rope, modulation, joint_mask, isolate_split, policy=policy, order=order)
+                    else:
+                        x = layer(x, rope, modulation, joint_mask, isolate_split, sdpa_priority=policy)
         if capture:
             ref_kv_cache["kv"] = captured
             ref_kv_cache["mask"] = ref_valid
