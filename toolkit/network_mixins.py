@@ -61,6 +61,25 @@ def print_once(msg):
         printed_messages.append(msg)
 
 
+def _guard_multiplier_flags(ctx):
+    # _version is data-dependent inside a full graph. Refresh at graph entry and
+    # specialize only on the resulting branches, so new strengths can reuse a graph.
+    from torch._dynamo.guards import GuardBuilder, install_guard
+    from torch._dynamo.source import AttrSource
+    owner = ctx.get_local('network')._i_will_not_complain_if_bc_breaks_VariableTracker()
+    owner.value._refresh_multiplier_flags()
+    install_guard(AttrSource(owner.source, '_current_multiplier_flags').make_guard(GuardBuilder.EQUALS_MATCH))
+
+
+def _uniform_strength(value):
+    if isinstance(value, list):
+        if not value or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and v == value[0]
+                                for v in value):
+            return None
+        value = value[0]
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
 def broadcast_and_multiply(tensor, multiplier):
     # Determine the number of dimensions required
     num_extra_dims = tensor.dim() - multiplier.dim()
@@ -264,6 +283,16 @@ class ToolkitModuleMixin:
         self._unit_rank_scale = factor == 1.
         self._unit_multiplier = uniform == 1.
 
+    def _strength_is_zero(self, network):
+        if self._strength_attr == '_live_multiplier' and network._live_multiplier is not None:
+            if torch.compiler.is_compiling():
+                from torch._dynamo.comptime import comptime
+                comptime(_guard_multiplier_flags)
+            else:
+                network._refresh_multiplier_flags()
+        zero = getattr(network, '_zero_multiplier', None)
+        return network._multiplier == 0 if zero is None else zero
+
     def _lora_compute_dtype(self: Module, network: Network, x):
         # network.compute_dtype (opt-in): low precision compute for plain linear LoRA with fp32
         # masters. Offloaded networks stay fp32: the offload backward never casts float weights.
@@ -449,10 +478,7 @@ class ToolkitModuleMixin:
 
         if not network.is_active or network.is_merged_in:
             return self.org_forward(x, *args, **kwargs)
-        zero = getattr(network, '_zero_multiplier', None)
-        if zero is None:
-            zero = network._multiplier == 0
-        if zero:
+        if self._strength_is_zero(network):
             return self.org_forward(x, *args, **kwargs)
 
         # if self.__class__.__name__ == "DoRAModule":
@@ -1029,18 +1055,45 @@ class ToolkitNetworkMixin:
 
     @property
     def torch_multiplier(self):
-        # A caller taking a mutable reference may subsequently change it through any view.
-        # Invalidate once at this boundary, keeping tensor version/data reads out of compiled forwards.
-        if getattr(self, '_uniform_multiplier', None) is not None:
-            self._uniform_multiplier_src = None
-        self._zero_multiplier = False
         return self._live_multiplier
 
     @torch_multiplier.setter
     def torch_multiplier(self, tensor):
         self._live_multiplier = tensor
+        self._multiplier_stamp = None
         self._uniform_multiplier_src = None
         self._zero_multiplier = False
+
+    def _refresh_multiplier_flags(self):
+        tensor = self._live_multiplier
+        stamp = self._multiplier_stamp
+        if stamp is not None and tensor is stamp[0] and (stamp[1] is None or tensor._version == stamp[1]):
+            return
+        version = None if tensor.is_inference() else tensor._version
+        # A mutable borrow can change a uniform batch into per-sample strengths or back.
+        # Read the device only on a cache miss. Differentiable and unversioned tensors stay live.
+        uniform = (_uniform_strength(tensor.detach().tolist())
+                   if version is not None and tensor.ndim <= 1 and not tensor.requires_grad else None)
+        self._set_multiplier_flags(uniform, uniform == 0., (tensor, version))
+
+    @property
+    def _current_multiplier_flags(self):
+        if self._live_multiplier is None:
+            return b''
+        self._refresh_multiplier_flags()
+        return self._multiplier_graph_flags
+
+    def _set_multiplier_flags(self, uniform, zero, stamp):
+        self._uniform_multiplier = uniform if uniform and math.isfinite(uniform) else None
+        self._uniform_multiplier_src = self._live_multiplier
+        self._zero_multiplier = zero
+        flags = bytearray([zero])
+        for module in self.get_all_modules():
+            if module.__class__.__name__ == 'LoRAModule' and isinstance(module, ToolkitModuleMixin):
+                module._update_rank_scale(self._uniform_multiplier)
+                flags.extend((module._fold_rank_scale, module._unit_rank_scale, module._unit_multiplier))
+        self._multiplier_graph_flags = bytes(flags)
+        self._multiplier_stamp = stamp
 
     @torch.no_grad()
     def _update_torch_multiplier(self: Network):
@@ -1088,20 +1141,15 @@ class ToolkitNetworkMixin:
             elif isinstance(multiplier, torch.Tensor):
                 tensor_multiplier = multiplier.clone().detach().to(device, dtype=dtype)
 
-            live_multiplier = tensor_multiplier.clone().detach()
+            # Keep our own tensor versioned even when configured inside inference_mode.
+            with torch.inference_mode(False):
+                live_multiplier = tensor_multiplier.detach().clone()
             self.torch_multiplier = live_multiplier
-            # A multi-element device tensor remains independently mutable by sample.
-            uniform = None
-            if isinstance(multiplier, (int, float)) and not isinstance(multiplier, bool):
-                uniform = float(multiplier)
-            elif isinstance(multiplier, list) and len(multiplier) == 1 and isinstance(multiplier[0], (int, float)):
-                uniform = float(multiplier[0])
-            self._uniform_multiplier = uniform if uniform and math.isfinite(uniform) else None
-            self._uniform_multiplier_src = live_multiplier
-            self._zero_multiplier = False if isinstance(multiplier, torch.Tensor) else multiplier == 0
-            for module in modules:
-                if module.__class__.__name__ == 'LoRAModule' and isinstance(module, ToolkitModuleMixin):
-                    module._update_rank_scale(self._uniform_multiplier)
+            # The trainer supplies [strength] * batch_size. Seed the cache from those
+            # host values so its first forward also avoids a device synchronization.
+            uniform = _uniform_strength(multiplier)
+            zero = uniform == 0. or multiplier is False
+            self._set_multiplier_flags(uniform, zero, (live_multiplier, live_multiplier._version))
 
     @property
     def multiplier(self) -> Union[float, List[float], List[List[float]]]:
@@ -1112,7 +1160,8 @@ class ToolkitNetworkMixin:
         # in a rollback could hit the same allocation/conversion failure again.
         missing = object()
         previous = {key: getattr(self, key, missing) for key in
-                    ('_multiplier', '_live_multiplier', '_uniform_multiplier', '_uniform_multiplier_src', '_zero_multiplier')}
+                    ('_multiplier', '_live_multiplier', '_uniform_multiplier', '_uniform_multiplier_src',
+                     '_zero_multiplier', '_multiplier_stamp', '_multiplier_graph_flags')}
         flags = [(module, {key: getattr(module, key, missing) for key in
                            ('_fold_rank_scale', '_unit_rank_scale', '_unit_multiplier')})
                  for module in self.get_all_modules() if isinstance(module, ToolkitModuleMixin)]

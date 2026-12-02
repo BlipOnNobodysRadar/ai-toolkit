@@ -123,11 +123,11 @@ def n_lora_modules(net):
 @pytest.mark.parametrize("base_dtype", [torch.bfloat16, torch.float32])
 def test_fast_path_parity(monkeypatch, use_scalar, multiplier, base_dtype):
     model, net = build(use_scalar=use_scalar, multiplier=multiplier, base_dtype=base_dtype)
-    assert (net._uniform_multiplier is None) == isinstance(multiplier, list)
+    assert net._uniform_multiplier == (multiplier[0] if isinstance(multiplier, list) else multiplier)
     slow = run(model, net, force_fallback=True)
     calls = spy_general_path(monkeypatch)
     fast = run(model, net, force_fallback=False)
-    assert calls["general"] == (n_lora_modules(net) if isinstance(multiplier, list) else 0)
+    assert calls["general"] == 0
     assert_same(fast, slow)
     if use_scalar:
         assert any(k.endswith("scalar") for k in fast[2])
@@ -137,11 +137,11 @@ def test_trainer_style_list_multiplier(monkeypatch):
     # SDTrainer sets network.multiplier = batch.get_network_weight_list() -> [1.0] * B
     model, net = build(use_scalar=True)
     net.multiplier = [1.0] * 4
-    assert net._uniform_multiplier is None
+    assert net._uniform_multiplier == 1.
     slow = run(model, net, force_fallback=True)
     calls = spy_general_path(monkeypatch)
     fast = run(model, net, force_fallback=False)
-    assert calls["general"] == n_lora_modules(net)
+    assert calls["general"] == 0
     assert_same(fast, slow)
 
 
@@ -156,7 +156,7 @@ def test_fallbacks(monkeypatch, case):
     if case == "bias":
         assert any(getattr(m.lora_up, "bias", None) is not None for m in net.get_all_modules())
     if case == "direct_assign":
-        net.torch_multiplier = torch.ones(1)  # as testing/test_lora_compile_scalars.py does
+        net.torch_multiplier = torch.tensor([.25, 1., .25, 1.])
     calls = spy_general_path(monkeypatch)
     run(model, net, force_fallback=False)
     assert calls["general"] == n_lora_modules(net), "must take the general path"

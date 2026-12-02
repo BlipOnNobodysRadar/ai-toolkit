@@ -94,8 +94,27 @@ def _directory_link(path):
 
 def _checkpoint_entry(directory, name):
     path = os.path.join(directory, name)
-    return (not _directory_link(path) and (name.endswith(('.pt', '.safetensors')) or name == 'learnable_snr.json'
-            or (not name.startswith('.') and os.path.isdir(path))))
+    return (not name.startswith('.') and os.path.normcase(name) != MANIFEST and not _directory_link(path)
+            and (os.path.isfile(path) or os.path.isdir(path)))
+
+
+def staged_model_artifacts(stage, previous):
+    """Collect a model saver's weights and companion files before any trainer sidecars are written."""
+    names = set(os.listdir(stage)) - previous
+    if {'optimizer.pt', 'training_extras.pt', 'learnable_snr.json'}.intersection(map(os.path.normcase, names)) or any(
+            not _checkpoint_entry(stage, name) for name in names):
+        raise ValueError(f'Unexpected model artifact in {stage}')
+
+    def contains_weights(path):
+        if _directory_link(path):
+            raise ValueError(f'Unexpected link in checkpoint staging directory: {path}')
+        if os.path.isdir(path):
+            return any(contains_weights(os.path.join(path, child)) for child in os.listdir(path))
+        return path.lower().endswith(('.safetensors', '.pt', '.pth', '.ckpt', '.bin', '.msgpack', '.onnx', '.h5'))
+
+    if not any(contains_weights(os.path.join(stage, name)) for name in names):
+        raise ValueError(f'Model saver wrote no model artifact containing weights in {stage}')
+    return names
 
 
 def _sync_staged_entry(path):
@@ -241,8 +260,13 @@ def _move_no_clobber(source, target):
 
 @contextmanager
 def claim_owned(target, owns):
-    """Inspect the entry we actually moved. A concurrent arrival always keeps its public name."""
+    """Keep unverified entries in place. Recheck the moved entry in case it was swapped before the rename."""
     target = windows_extended_path(target)
+    if not os.path.lexists(target):
+        yield
+        return
+    if not owns(target):
+        raise FileExistsError(f'Preserving scalar export with unverified ownership: {target}')
     claimed = os.path.join(os.path.dirname(target), '.aitk-claimed-' + uuid.uuid4().hex)
     try:
         os.rename(target, claimed)

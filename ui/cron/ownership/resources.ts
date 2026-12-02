@@ -92,10 +92,17 @@ export const canonicalFolderKey = (abs: string, platform: string): string => {
   return abs;
 };
 
-export const canonicalFolder = (trainingRoot: string, name: string, platform: string = process.platform): string => {
-  const lexical = (platform === 'win32' ? path.win32 : path.posix).resolve(trainingRoot, name);
+export const canonicalFolderPath = (folder: string, platform: string = process.platform): string => {
+  const paths = platform === 'win32' ? path.win32 : path.posix;
+  // resolve adds a separator to a bare UNC root. Preserve the physical lookup's input like ntpath.abspath.
+  const windows = folder.replace(/\//g, '\\');
+  const shareRoot = platform === 'win32' && /^\\\\(?:\?\\UNC\\)?(?![?.]\\)[^\\]+\\[^\\]+\\?$/i.test(windows);
+  const lexical = shareRoot ? windows : paths.resolve(folder);
   return canonicalFolderKey(platform === process.platform ? physicalPath(lexical) : lexical, platform);
 };
+
+export const canonicalFolder = (trainingRoot: string, name: string, platform: string = process.platform): string =>
+  canonicalFolderPath((platform === 'win32' ? path.win32 : path.posix).resolve(trainingRoot, name), platform);
 
 // A job folder must be a direct child of the training root (a name such as '..' or 'a/b' must never make start or
 // delete act outside it).

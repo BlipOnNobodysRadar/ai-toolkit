@@ -213,10 +213,7 @@ class FullModule(ToolkitModuleMixin, torch.nn.Module):
 
     def forward(self, x, *args, **kwargs):
         network: 'LoRASpecialNetwork' = self.network_ref()
-        zero = getattr(network, '_zero_multiplier', None)
-        if zero is None:
-            zero = network._multiplier == 0
-        if not network.is_active or network.is_merged_in or zero or network.is_lorm:
+        if not network.is_active or network.is_merged_in or self._strength_is_zero(network) or network.is_lorm:
             return self.org_forward(x, *args, **kwargs)
 
         om = self.org_module[0]

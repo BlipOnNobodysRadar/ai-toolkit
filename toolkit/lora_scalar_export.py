@@ -34,6 +34,8 @@ SOURCE_STEM = 'aitk_scalar_source_stem'
 SOURCE_DIGEST = 'aitk_scalar_source_sha256'
 GENERATION = 'aitk_resume_generation'
 _deferred = ContextVar('defer_scalar_export', default=False)
+# Successful trainer publications remain evidence if the next raw header is temporarily locked.
+_published_sources = {}
 
 
 @contextmanager
@@ -119,7 +121,13 @@ def previous_source(path):
     dst = _sibling(path)
     if os.path.isfile(dst) and os.path.isfile(path):
         try:
-            current = _raw_source(path)
+            try:
+                current = _raw_source(path)
+            except OSError:
+                current = _published_sources.get(_source_key(path)) or _recorded_source(path)
+                if current is None:
+                    # A newly started trainer has no in-memory proof yet.
+                    current = _raw_source(path)
             if _owned(dst, path, [current]):
                 # Persist the proof before the raw checkpoint can advance.
                 try:
@@ -127,9 +135,9 @@ def previous_source(path):
                 except OSError as exc:
                     warnings.warn(f'Could not retain scalar export retry information for {dst}: {exc}', RuntimeWarning)
                 return current
-            prior = _recorded_source(path)
-            if prior and _owned(dst, path, [prior]):
-                return prior
+            for prior in (_recorded_source(path), _published_sources.get(_source_key(path))):
+                if prior and prior != current and _owned(dst, path, [prior]):
+                    return prior
         except Exception:
             pass
     return None
@@ -137,6 +145,10 @@ def previous_source(path):
 
 def _retry_record(path):
     return os.path.join(os.path.dirname(path), '.' + os.path.basename(path) + '.fold-retry.json')
+
+
+def _source_key(path):
+    return os.path.normcase(os.path.abspath(path))
 
 
 def _forget_retry(path):
@@ -164,6 +176,7 @@ def remove_owned_sibling(path):
             return _owned(claimed, path, [_raw_source(path), _recorded_source(path)])
         with claim_owned(dst, owns):
             pass
+        _published_sources.pop(_source_key(path), None)
         _forget_retry(path)
     except FileExistsError as exc:
         warnings.warn(str(exc), RuntimeWarning)
@@ -198,6 +211,7 @@ def write_folded_sibling(path, state, metadata, previous=None):
         fold = os.environ.get('AITK_AUTO_FOLD_SCALAR', '1') != '0' and any(k.endswith(SCALAR_SUFFIX) for k in state)
         occupied = os.path.lexists(dst)
         if not occupied and not fold:
+            _published_sources.pop(_source_key(path), None)
             _forget_retry(path)
             return
         meta = dict(metadata or {})
@@ -208,9 +222,11 @@ def write_folded_sibling(path, state, metadata, previous=None):
             meta[SOURCE_STEM] = os.path.splitext(os.path.basename(path))[0]
             meta[source[0]] = source[1]
             _write_folded(dst, state, meta, True, owns)
+            _published_sources[_source_key(path)] = source
         elif occupied:
             with claim_owned(dst, owns):
                 pass
+            _published_sources.pop(_source_key(path), None)
         _forget_retry(path)
     except Exception as exc:
         warnings.warn(f'Raw checkpoint saved; could not update scalar export {dst}: {exc}', RuntimeWarning)

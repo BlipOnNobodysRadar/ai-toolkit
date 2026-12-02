@@ -1568,24 +1568,28 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 # convert it back to normal object
                 save_meta = parse_metadata_from_safetensors(save_meta)
 
+            model_path = file_path
             if self.sd.refiner_unet and self.train_config.train_refiner:
                 # save refiner
                 refiner_name = self.job.name + '_refiner'
                 filename = f'{refiner_name}{step_num}.safetensors'
                 file_path = os.path.join(output_root, filename)
-                required.add(filename)
                 self.sd.save_refiner(
                     file_path,
                     save_meta,
                     get_torch_dtype(self.save_config.dtype)
                 )
+                if stage:
+                    required.update(rawr_pair.staged_model_artifacts(stage, required))
             if self.train_config.train_unet or self.train_config.train_text_encoder:
-                required.add(os.path.basename(file_path))
+                file_path = model_path
                 self.sd.save(
                     file_path,
                     save_meta,
                     get_torch_dtype(self.save_config.dtype)
                 )
+                if stage:
+                    required.update(rawr_pair.staged_model_artifacts(stage, required))
 
         # save learnable params as json if we have thim
         if self.snr_gos:
