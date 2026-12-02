@@ -10,7 +10,9 @@ import os
 import warnings
 from contextlib import contextmanager
 from functools import partial
+from threading import Lock
 from types import SimpleNamespace
+from weakref import WeakSet
 
 import torch
 import torch.nn as nn
@@ -51,6 +53,7 @@ def _get_device_state(device: torch.device):
                 "transfer_grad_stream": torch.cuda.Stream(device=device),
                 "forward": _WeightRing(d, transfer),
                 "backward": _WeightRing(d, transfer),
+                "slab_rings": WeakSet(),
                 # backward grad-staging ring (device-side grads -> CPU).
                 "w_grad_buffers": [None] * d,
                 "b_grad_buffers": [None] * d,
@@ -107,9 +110,12 @@ class _WeightRing:
         with torch.cuda.stream(self.stream), torch.no_grad():
             self.stream.wait_event(self.free[i])
             self.values[i] = None
-            self.values[i] = copy(sources, dtype, backward)
+            self.values[i] = self.copy_into_slot(i, copy, sources, dtype, backward)
             self.ready[i].record(self.stream)
         return i
+
+    def copy_into_slot(self, i, copy, sources, dtype, backward):
+        return copy(sources, dtype, backward)
 
     @contextmanager
     def demand(self, copy, sources, dtype, backward, compute):
@@ -143,7 +149,11 @@ class _WeightRing:
         try:
             compute.wait_event(self.ready[i])
             successor = entry.plan[entry.index + 1]
-            if successor is not None and successor.enabled:
+            if self.depth > 1 and successor is not None and successor.enabled:
+                # A skipped layer can consume a demand slot between prediction
+                # and hit. Never overwrite the slot we are about to yield.
+                if self.cursor == i:
+                    self.cursor = (i + 1) % self.depth
                 # Stamp before enqueue so changes while the copy is in flight miss.
                 successor.versions = (successor.slab._version if successor.slab is not None else
                                       tuple(t._version for t in successor.tensors))
@@ -160,6 +170,97 @@ class _WeightRing:
             raise
         finally:
             self.free[i].record(compute)
+
+
+class _SlabRing(_WeightRing):
+    """One manager's packed forward and backward transfers share these fixed slots."""
+
+    def __init__(self, slots, stream, device, adaptive):
+        super().__init__(len(slots), stream)
+        self.slots = slots
+        self.lock = Lock()
+        self.device = device
+        self.retries = (torch.cuda.memory_stats(device).get("num_alloc_retries")
+                        if adaptive and len(slots) > 1 else None)
+
+    def copy_into_slot(self, i, copy, sources, dtype, backward):
+        host, = sources
+        return self.slots[i][:host.numel()].copy_(host, non_blocking=True)
+
+    @contextmanager
+    def stage(self, transfer, copy, slab, dtype, backward, compute, reusable):
+        if reusable and self.lock.acquire(blocking=False):
+            try:
+                if self.slots:
+                    with transfer(copy, (slab,), dtype, backward, compute) as (idx, gpu):
+                        gpu.record_stream(compute)
+                        yield idx, gpu
+                    return
+            finally:
+                self.lock.release()
+        # Custom consumers, recursive calls and a backward after detach need
+        # private storage. The consumer stream owns the allocation in this case.
+        with torch.cuda.stream(compute):
+            gpu = copy((slab,), dtype, backward)
+        yield None, gpu
+
+    def trim(self, depth):
+        self.discard()
+        for event in self.free[depth:]:
+            self.stream.wait_event(event)
+        del self.values[depth:], self.slots[depth:], self.free[depth:], self.ready[depth:]
+        self.depth, self.cursor = depth, 0
+
+    def finish_step(self):
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            self.discard()
+            if self.retries is not None:
+                retries = torch.cuda.memory_stats(self.device).get("num_alloc_retries", self.retries)
+                if retries > self.retries:
+                    # The allocator had to flush its cache and retry under live
+                    # training pressure. Give the speculative slot back permanently.
+                    self.trim(1)
+                    self.retries = None
+                else:
+                    self.retries = retries
+        finally:
+            self.lock.release()
+
+
+def _configure_transfers(manager, layers, mode):
+    packed = [layer for layer in layers if getattr(layer, "packed", None) is not None
+              and layer.backward_transfer]
+    if packed:
+        stream = manager.state["transfer_stream"]
+        size = max(layer.packed.nbytes for layer in packed)
+        slots = []
+        with torch.cuda.stream(stream):
+            # One demand and one lookahead can be live. Both directions use the
+            # same slots, including during interleaved checkpoint replay.
+            predict = mode != "0" and sum(any(t.nbytes >= PREFETCH_MIN_BYTES for t in layer.sources(True))
+                                           for layer in packed) > 1
+            for _ in range(2 if predict else 1):
+                try:
+                    slots.append(torch.empty(size, dtype=torch.uint8, device=manager.process_device))
+                except torch.OutOfMemoryError:
+                    warnings.warn(f"Offload staging reserved {len(slots)} slots of {size} bytes; "
+                                  "using demand transfers for packed weights", RuntimeWarning)
+                    break
+        if slots:
+            pool = manager.slab_ring = _SlabRing(slots, stream, manager.process_device, mode == "auto")
+            manager.state["slab_rings"].add(pool)
+            for layer in packed:
+                layer.slab_ring = layer.forward_ring = layer.backward_ring = pool
+                layer.stage_forward = layer.stage_backward = pool.demand
+            if len(slots) == 2:
+                _bind_lookahead(packed)
+    # Auto only predicts transfers with guaranteed storage. Explicit 1 also
+    # enables the existing dynamic lookahead for the other layers.
+    if mode == "1":
+        packed_set = set(packed)
+        _bind_lookahead([layer for layer in layers if layer not in packed_set])
 
 
 class _AheadEntry:
@@ -327,6 +428,8 @@ def sync_grad_transfers():
         if "forward" in state:
             state["forward"].discard()
             state["backward"].discard()
+            for pool in state.get("slab_rings", ()):
+                pool.finish_step()
         stream = state.get("transfer_grad_stream")
         if stream is not None:
             stream.synchronize()
@@ -920,14 +1023,47 @@ class _BouncingFP8Fn(torch.autograd.Function):
     def backward(ctx, grad):
         from toolkit.util.dynamic_fp8_quant import _frozen_fp8_dx
         dx = db = None
-        if ctx.needs_input_grad[0]:
+        if ctx.needs_input_grad[0] and torch.is_grad_enabled():
+            # A differentiable VJP saves these inputs for double backward.
+            dx = _frozen_fp8_dx(grad, *ctx.saved_tensors)
+        elif ctx.needs_input_grad[0]:
             layer = ctx.layer
             with torch.cuda.device(layer.manager.process_device), layer.stage(
-                ctx.saved_tensors, ctx.dtype, True, torch.cuda.current_stream()
+                ctx.saved_tensors, ctx.dtype, True, torch.cuda.current_stream(), reusable=True
             ) as (staged, _):
                 dx = _frozen_fp8_dx(grad, *staged)
         if ctx.needs_input_grad[1]:
             db = grad.sum_to_size(grad.shape[-1]).to(ctx.bias_device)
+        return dx, db, None, None, None, None, None, None
+
+
+class _BouncingConvRot8Fn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, host_bias, staged_bias, weight, scale, host_weight, host_scale, layer):
+        from toolkit.util.convrot_quant import _int8_linear_ste_op
+        ctx.layer = layer
+        ctx.rot = layer.module.cr8_rot_size
+        ctx.bias_device = host_bias.device if host_bias is not None else None
+        if ctx.needs_input_grad[0]:
+            ctx.save_for_backward(host_weight, host_scale)
+        return _int8_linear_ste_op(x, weight, scale, staged_bias, layer.module.ostris_quantizer.act_qmax,
+                                   str(x.dtype).split(".")[-1], rot=ctx.rot)
+
+    @staticmethod
+    def backward(ctx, grad):
+        from toolkit.util.convrot_quant import _int8_dx_op
+        dx = db = None
+        if ctx.needs_input_grad[0]:
+            if torch.is_grad_enabled():
+                dx = _int8_dx_op(grad, *ctx.saved_tensors, True, ctx.rot)
+            else:
+                layer = ctx.layer
+                with torch.cuda.device(layer.manager.process_device), layer.stage(
+                    ctx.saved_tensors, grad.dtype, True, torch.cuda.current_stream(), reusable=True
+                ) as (staged, _):
+                    dx = _int8_dx_op(grad, *staged, True, ctx.rot)
+        if ctx.needs_input_grad[1]:
+            db = grad.sum(0).to(ctx.bias_device)
         return dx, db, None, None, None, None, None, None
 
 
@@ -954,6 +1090,7 @@ class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
         # Allocate packed pinned storage directly, avoiding a second full set of
         # individually pinned weights in the host caching allocator.
         self.packed = None
+        self.slab_ring = None
         if module in manager.packable:
             self.pack()
         if self.packed is None:
@@ -974,7 +1111,8 @@ class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
             self._original_forward = getattr(self.module, "forward")
 
         from toolkit.util.ostris_quant import OstrisLinear
-        self._native_forward = OstrisLinear.forward
+        self.native_quant = (getattr(module.ostris_quantizer, "qtype", None)
+                             if getattr(self._original_forward, "__func__", None) is OstrisLinear.forward else None)
 
         def _mm_forward(x, *args, **kwargs):
             # ensure we only use expected signature (Linear: x)
@@ -986,20 +1124,25 @@ class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
             if device.type != "cuda":
                 return self._original_forward(x)
 
-            # Native dynamic FP8 needs only these two named buffers and bias.
-            # Avoid building the dictionaries used to swap ConvRot registrations.
+            # Both native STEs save the host masters. Their forward slots
+            # can be released as soon as this compute stream records free.
             if self.backward_transfer:
-                weight, scale, bias = module.weight_fp8, module.weight_scale, module.bias
+                weight, scale = self.sources(True)
+                bias = module.bias
                 if (weight.device.type == scale.device.type == "cpu"
                         and (bias is None or bias.device.type == "cpu")):
                     if x.device != device:
                         x = x.to(device, non_blocking=True)
-                    with torch.cuda.device(device), self.stage(
-                        (weight, scale, bias), x.dtype, False, torch.cuda.current_stream()
-                    ) as ((gpu_weight, gpu_scale, gpu_bias), _):
-                        return _BouncingFP8Fn.apply(
-                            x, bias, gpu_bias, gpu_weight, gpu_scale, weight, scale, self
-                        )
+                    fp8 = self.native_quant == "dynamic_fp8"
+                    if fp8 or module.ostris_quantizer.uses_rotated_ste(x, x.numel() // module.in_features):
+                        with torch.cuda.device(device), self.stage(
+                            (weight, scale, bias), x.dtype, False, torch.cuda.current_stream(), reusable=True
+                        ) as ((gpu_weight, gpu_scale, gpu_bias), _):
+                            args = (bias, gpu_bias, gpu_weight, gpu_scale, weight, scale, self)
+                            if fp8:
+                                return _BouncingFP8Fn.apply(x, *args)
+                            result = _BouncingConvRot8Fn.apply(x.reshape(-1, module.in_features), *args)
+                            return result.reshape(*x.shape[:-1], module.out_features)
 
             cpu_bufs = {
                 n: b
@@ -1063,11 +1206,12 @@ class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
 
     @property
     def backward_transfer(self):
-        return (getattr(self.module.ostris_quantizer, "qtype", None) == "dynamic_fp8"
-                and getattr(self._original_forward, "__func__", None) is self._native_forward)
+        return self.native_quant in ("dynamic_fp8", "convrot8")
 
     def sources(self, backward):
         if backward:
+            if self.module.ostris_quantizer.qtype == "convrot8":
+                return self.module.cr8_qdata, self.module.cr8_scales
             return self.module.weight_fp8, self.module.weight_scale
         return (*(b for b in self.module._buffers.values() if b is not None and b.device.type == "cpu"),
                 self.module.bias)
@@ -1107,7 +1251,7 @@ class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
                 module._buffers[name] = view
         self.packed = slab
         self.packed_forward = self.sources(False)
-        if getattr(module.ostris_quantizer, "qtype", None) == "dynamic_fp8":
+        if getattr(module.ostris_quantizer, "qtype", None) in ("dynamic_fp8", "convrot8"):
             self.packed_backward = self.sources(True)
 
     def copy_slab(self, sources, dtype, backward):
@@ -1143,7 +1287,7 @@ class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
         return tuple(staged)
 
     @contextmanager
-    def stage(self, sources, dtype, backward, compute):
+    def stage(self, sources, dtype, backward, compute, reusable=False):
         ring = self.backward_ring if backward else self.forward_ring
         entry = self.ahead_backward if backward else self.ahead_forward
         stage = self.stage_backward if backward else self.stage_forward
@@ -1156,7 +1300,12 @@ class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
                 # share the authoritative counter used by the speculative bulk copy.
                 if entry is not None and not all(t is b for t, b in zip(sources, bound)):
                     stage = ring.demand
-                with stage(self.copy_slab, (slab,), dtype, backward, compute) as (_, gpu):
+                pool = self.slab_ring
+                if pool is None:
+                    context = stage(self.copy_slab, (slab,), dtype, backward, compute)
+                else:
+                    context = pool.stage(stage, self.copy_slab, slab, dtype, backward, compute, reusable)
+                with context as (_, gpu):
                     views = tuple(None if t is None else gpu.narrow(0, t.storage_offset() * t.element_size(),
                                   t.nbytes).view(t.dtype).view(t.shape) for t in sources)
                     yield views, True
@@ -1168,9 +1317,11 @@ class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
                     if old is not None:
                         old.retire()
                 self.ahead_forward = self.ahead_backward = None
+                self.slab_ring = None
+                self.forward_ring, self.backward_ring = self.state["forward"], self.state["backward"]
                 self.stage_forward = self.forward_ring.demand
                 self.stage_backward = self.backward_ring.demand
-            stage = ring.demand
+            stage = self.state["backward" if backward else "forward"].demand
         with stage(self.materialize, sources, dtype, backward, compute) as (_, values):
             yield values, False
 

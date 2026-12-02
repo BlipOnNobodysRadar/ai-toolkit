@@ -49,6 +49,7 @@ from typing import Optional
 
 import torch
 import torch.nn.functional as F
+from torch.utils.weak import WeakTensorKeyDictionary
 
 from toolkit.print import print_acc
 from toolkit.util.dynamic_fp8_quant import _triton_transpose_bytes, _unsupported_mm, triton
@@ -859,29 +860,26 @@ def _get_int8_kernels():
     global _int8_kernels
     if _int8_kernels is not None:
         return _int8_kernels
-    triton, tl, libdevice = _import_triton()
+    triton, tl, _ = _import_triton()
 
     @triton.jit
     def int8_act_quant_kernel(
         x_ptr, q_ptr, s_ptr, K, QMAX: tl.constexpr, BLOCK_K: tl.constexpr
     ):
         row = tl.program_id(0)
-        base = row * K
+        base = row.to(tl.int64) * K
         acc = tl.zeros((BLOCK_K,), tl.float32)
         for k0 in range(0, K, BLOCK_K):
             offs = k0 + tl.arange(0, BLOCK_K)
-            v = tl.load(x_ptr + base + offs, mask=offs < K, other=0.0).to(tl.float32)
+            v = _load_fp32(x_ptr + base + offs, offs < K)
             acc = tl.maximum(acc, tl.abs(v))
         amax = tl.max(acc, axis=0)
-        scale = tl.where(amax > 0, amax / QMAX, 1.0)
+        scale = _row_scale(amax, QMAX)
         for k0 in range(0, K, BLOCK_K):
             offs = k0 + tl.arange(0, BLOCK_K)
             mask = offs < K
-            v = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
-            # rint = round-half-to-even, matching torch.round in the reference path
-            q = libdevice.rint(v / scale)
-            q = tl.minimum(tl.maximum(q, -1.0 * QMAX), 1.0 * QMAX)
-            tl.store(q_ptr + base + offs, q.to(tl.int8), mask=mask)
+            v = _load_fp32(x_ptr + base + offs, mask)
+            tl.store(q_ptr + base + offs, _row_codes(v, scale, QMAX), mask=mask)
         tl.store(s_ptr + row, scale)
 
     @triton.jit
@@ -891,14 +889,14 @@ def _get_int8_kernels():
         ws_ptr,
         b_ptr,
         o_ptr,
-        M, N,
+        M, N: tl.constexpr,
         HAS_BIAS: tl.constexpr,
         HAS_WEIGHT: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
     ):
-        row = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
-        col = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+        row = tl.program_id(1).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+        col = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
         offs = row[:, None] * N + col[None, :]
         mask = (row[:, None] < M) & (col[None, :] < N)
         acc = tl.load(i_ptr + offs, mask=mask, other=0).to(tl.float32)
@@ -962,11 +960,10 @@ def _launch_int8_epilogue(i32, a_scales, w_scales, bias, out_dtype):
     if not out.numel():
         return out
     _, kernel = _get_int8_kernels()
-    # Phase 0 implies ~925 GB/s of logical INT32/BF16 traffic in forward.
-    # Preserve its coalesced stripe on Ada. The backward
-    # specialization has only row scales and needs no column-scale loads.
-    block_m, block_n = (1, 1024) if w_scales is not None else (4, 256)
-    grid = (-(-m // block_m), -(-n // block_n))
+    # Specializing the matrix pitch exposes 16-byte alignment on DiT widths.
+    # The 2D tile reuses each column scale and bias across 16 token rows.
+    block_m, block_n = 16, 256
+    grid = (-(-n // block_n), -(-m // block_m))
     kernel[grid](
         i32,
         a_scales,
@@ -977,7 +974,7 @@ def _launch_int8_epilogue(i32, a_scales, w_scales, bias, out_dtype):
         HAS_BIAS=bias is not None,
         HAS_WEIGHT=w_scales is not None,
         BLOCK_M=block_m, BLOCK_N=block_n,
-        num_warps=4,
+        num_warps=4, num_stages=1,
     )
     return out
 
@@ -1014,7 +1011,26 @@ def _int8_act_quant_padded(x: torch.Tensor, qmax: int = 127):
 
 if triton is not None:
     import triton.language as tl
-    from toolkit.util.dynamic_fp8_quant import _load_fp32, _round_to
+    from triton.language.extra import libdevice
+    from toolkit.util.dynamic_fp8_quant import _load_fp32, _round_to, _transpose_tile
+
+    _INTERPRETING = tl.constexpr(os.getenv("TRITON_INTERPRET") == "1")
+
+    @triton.jit
+    def _row_scale(peak, QMAX: tl.constexpr):
+        scale = tl.div_rn(peak, QMAX * 1.)
+        return tl.where(scale > 0, scale, 1.)
+
+    @triton.jit
+    def _row_codes(v, scale, QMAX: tl.constexpr):
+        quotient = tl.div_rn(v, scale)
+        if _INTERPRETING:
+            # libdevice is unavailable in the CPU interpreter. FP32 spacing
+            # here is one, giving the same nearest-even result for INT8.
+            rounded = (quotient + 12582912.) - 12582912.
+        else:
+            rounded = libdevice.rint(quotient)
+        return tl.clamp(rounded, -QMAX, QMAX).to(tl.int8)
 
     @triton.jit
     def _regular_stage(v, WIDTH: tl.constexpr, STRIDE: tl.constexpr):
@@ -1044,10 +1060,8 @@ if triton is not None:
         v = _load_fp32(x + row * sm + col * sk, (row < m) & (col < k))
         v = _round_to(_regular_butterfly(v, WIDTH, ROT), x.dtype.element_ty).to(tl.float32)
         peak = tl.max(tl.abs(v), 0)
-        # Match the existing GPU act-quant kernel's division and RNE.
-        s = tl.where(peak > 0, peak / QMAX, 1.)
-        z = (v / s + 12582912.) - 12582912.
-        tl.store(q + row * k + col, tl.clamp(z, -QMAX, QMAX).to(tl.int8), col < k)
+        s = _row_scale(peak, QMAX)
+        tl.store(q + row * k + col, _row_codes(v, s, QMAX), col < k)
         tl.store(scales + row, s)
 
     @triton.jit
@@ -1163,43 +1177,69 @@ def _int8_linear_ste_fake(x2d, qdata, w_scales_u8, bias, act_qmax, out_dtype,
 
 def _int8_linear_ste_setup(ctx, inputs, output):
     _, qdata, scales, _, _, _, host_qdata, host_scales, ctx.int8_backward, ctx.rot = inputs
+    ctx.resident = host_qdata is None
     if ctx.needs_input_grad[0]:
         ctx.save_for_backward(host_qdata if host_qdata is not None else qdata,
                               host_scales if host_scales is not None else scales)
 
 
-_grad_quant_kernel = None
-
-
-def _get_grad_quant_kernel():
-    global _grad_quant_kernel
-    if _grad_quant_kernel is not None:
-        return _grad_quant_kernel
-    triton, tl, _ = _import_triton()
+if triton is not None:
+    @triton.jit
+    def _scaled_grad_tile(g, ws, row, col, m, k, gm, gk):
+        v = _load_fp32(g + row * gm + col * gk, (row < m) & (col < k))
+        return v * tl.load(ws + col, col < k, other=0)
 
     @triton.jit
-    def grad_quant(g, ws, q, scales, M, K, stride_m, stride_k, BLOCK: tl.constexpr,
-                   GROUP: tl.constexpr):
-        row = tl.program_id(0).to(tl.int64)
-        tile = tl.program_id(1)
+    def _grad_quant_tile_body(g, ws, q, scales, M, K, stride_m, stride_k,
+                              row, tile, BLOCK: tl.constexpr, GROUP: tl.constexpr):
+        row = row.to(tl.int64)
+        if GROUP == BLOCK and BLOCK >= 32768:
+            # Keeping an entire H3 MLP row live through the reduction spills
+            # registers on SM89. Stream wide rows in two coalesced passes.
+            base = tile * BLOCK
+            lane = base + tl.arange(0, 4096)
+            width = tl.minimum(K - base, BLOCK)
+            peak = tl.full((4096,), 0, tl.float32)
+            for start in range(0, width, 4096):
+                v = _scaled_grad_tile(g, ws, row, start + lane, M, K, stride_m, stride_k)
+                peak = tl.maximum(peak, tl.abs(v))
+            scale = _row_scale(tl.max(peak, 0), 127)
+            tl.store(scales + row * tl.cdiv(K, GROUP) + tile, scale)
+            for start in range(0, width, 4096):
+                c = start + lane
+                v = _scaled_grad_tile(g, ws, row, c, M, K, stride_m, stride_k)
+                tl.store(q + row * K + c, _row_codes(v, scale, 127), c < K)
+            return
         c = tile * BLOCK + tl.arange(0, BLOCK)
-        v = tl.load(g + row * stride_m + c * stride_k,
-                    (row < M) & (c < K), other=0).to(tl.float32)
-        v *= tl.load(ws + c, c < K, other=0)
+        v = _scaled_grad_tile(g, ws, row, c, M, K, stride_m, stride_k)
         v = tl.reshape(v, (BLOCK // GROUP, GROUP))
         amax = tl.max(tl.abs(v), 1)
-        scale = tl.div_rn(amax, 127.)
-        scale = tl.where(scale > 0, scale, 1.)
-        # At 1.5 * 2**23 FP32 has unit spacing. Addition rounds our bounded
-        # [-127,127] quotient to nearest-even; subtraction is exact.
-        code = (tl.div_rn(v, scale[:, None]) + 12582912.) - 12582912.
-        code = tl.reshape(tl.clamp(code, -127, 127).to(tl.int8), (BLOCK,))
+        scale = _row_scale(amax, 127)
+        code = tl.reshape(_row_codes(v, scale[:, None], 127), (BLOCK,))
         tl.store(q + row * K + c, code, c < K)
         groups = tl.cdiv(K, GROUP)
         gi = tile * (BLOCK // GROUP) + tl.arange(0, BLOCK // GROUP)
         tl.store(scales + row * groups + gi, scale, gi < groups)
 
-    _grad_quant_kernel = grad_quant
+    @triton.jit
+    def grad_quant(g, ws, q, scales, M, K, stride_m, stride_k, BLOCK: tl.constexpr,
+                   GROUP: tl.constexpr):
+        _grad_quant_tile_body(g, ws, q, scales, M, K, stride_m, stride_k,
+                              tl.program_id(0), tl.program_id(1), BLOCK, GROUP)
+
+    @triton.jit
+    def convrot_bwd_prepare(g, ws, q, scales, w, wt, m, k, n, gm, gk, wk, wn,
+                           padded, BLOCK: tl.constexpr):
+        pid = tl.program_id(0)
+        if pid < padded:
+            _grad_quant_tile_body(g, ws, q, scales, m, k, gm, gk, pid, 0, BLOCK, BLOCK)
+        else:
+            tile = pid - padded
+            cols = tl.cdiv(n, 128)
+            _transpose_tile(w, wt, k, n, wk, wn, tile // cols, tile % cols, 32, 128)
+
+
+def _get_grad_quant_kernel():
     return grad_quant
 
 
@@ -1207,7 +1247,12 @@ def _grad_quant_tile(cols):
     block = 1 << (cols - 1).bit_length()
     # Each lane holds the scaled values until the row reduction finishes.
     # Spread wide fused QKV/MLP rows over more warps to reduce spilling.
-    return block, min(32, max(4, block // (32 * 64)))
+    return block, 32 if block >= 32768 else max(4, block // (32 * 64))
+
+
+def _prepare_tile(cols):
+    block, warps = _grad_quant_tile(cols)
+    return block, 8 if block >= 32768 else warps
 
 
 def convrot_int8_grad_quant(grad, w_scales, group_size=None):
@@ -1218,9 +1263,7 @@ def convrot_int8_grad_quant(grad, w_scales, group_size=None):
     shape = (padded,) if group_size is None else (padded, groups)
     scales = torch.empty(shape, dtype=torch.float32, device=grad.device)
     if padded:
-        block, warps = _grad_quant_tile(cols if group_size is None else max(group_size, min(cols, 2048)))
-        if block >= 32768:
-            warps = 32  # avoids ptxas spills in the wide per-row quantizer
+        block, warps = _prepare_tile(cols if group_size is None else max(group_size, min(cols, 2048)))
         _get_grad_quant_kernel()[(padded, triton.cdiv(cols, block))](
             grad, w_scales, q, scales, rows, cols, *grad.stride(),
             BLOCK=block, GROUP=group_size or block, num_warps=warps)
@@ -1229,6 +1272,39 @@ def convrot_int8_grad_quant(grad, w_scales, group_size=None):
 
 def transpose_i8_2d(qdata):
     return _triton_transpose_bytes(qdata)
+
+
+# A cache entry lives at most as long as its frozen source. Rebuild on a
+# different CUDA stream so no cached allocation crosses a stream lifetime.
+_wt_cache = WeakTensorKeyDictionary()
+
+
+def _vendor_backward_prepare(grad, scales, weight, cache_wt):
+    stamp = None
+    if cache_wt and not torch.is_inference(weight):
+        stream = torch.cuda.current_stream(weight.device) if weight.is_cuda else None
+        stamp = (weight._version, weight.data_ptr(), weight.shape, weight.stride(), stream)
+        hit = _wt_cache.get(weight)
+        if hit is not None and hit[0] == stamp:
+            q, gs = convrot_int8_grad_quant(grad, scales)
+            return q, gs, hit[1]
+    elif _wt_cache:
+        _wt_cache.pop(weight, None)
+
+    m, k = grad.shape
+    n = weight.shape[1]
+    padded = triton.cdiv(m, 32) * 32
+    q = torch.empty((padded, k), dtype=torch.int8, device=grad.device)
+    gs = scales.new_empty(padded)
+    wt = weight.new_empty((n, k))
+    block, warps = _prepare_tile(k)
+    tiles = triton.cdiv(k, 32) * triton.cdiv(n, 128)
+    convrot_bwd_prepare[(padded + tiles,)](
+        grad, scales, q, gs, weight, wt, m, k, n, *grad.stride(), *weight.stride(),
+        padded, BLOCK=block, num_warps=warps)
+    if stamp is not None:
+        _wt_cache[weight] = (stamp, wt)
+    return q, gs, wt
 
 
 def _grouped_int8_dx(grad, qdata, scales, rot):
@@ -1246,7 +1322,7 @@ def _grouped_int8_dx(grad, qdata, scales, rot):
     return dx if rot == tile_rot else rotate(dx, rot)
 
 
-def _int8_dx(grad, qdata, scales, rot):
+def _int8_dx(grad, qdata, scales, rot, cache_wt=False):
     if _triton_available() and grad.is_cuda:
         impl = os.getenv("AITK_CONVROT_INT8_BWD_IMPL", "vendor")
         if impl not in ("vendor", "grouped"):
@@ -1255,8 +1331,7 @@ def _int8_dx(grad, qdata, scales, rot):
             fused = _fuse_rotation(grad, rot, "backward")
             dx = _grouped_int8_dx(grad, qdata, scales, rot if fused else 1)
             return dx if fused else rotate(dx, rot)
-        gq, gs = convrot_int8_grad_quant(grad, scales)
-        qt = transpose_i8_2d(qdata)
+        gq, gs, qt = _vendor_backward_prepare(grad, scales, qdata, cache_wt)
     else:
         gq, gs = _int8_act_quant_padded(grad.float() * scales, 127)
         qt = qdata.t().contiguous()
@@ -1278,7 +1353,7 @@ def _int8_dx(grad, qdata, scales, rot):
 
 @torch.library.custom_op("ostris::convrot_int8_dx", mutates_args=())
 def _int8_dx_op(grad: torch.Tensor, qdata: torch.Tensor, scales_u8: torch.Tensor,
-                int8_backward: bool, rot: int = 1) -> torch.Tensor:
+                int8_backward: bool, rot: int = 1, resident: bool = False) -> torch.Tensor:
     qdata = qdata.to(grad.device, non_blocking=True)
     scales = scales_u8.view(torch.float32).to(grad.device, non_blocking=True)
     # Accumulation must fit signed int32 even for an imported -128 code.
@@ -1287,34 +1362,36 @@ def _int8_dx_op(grad: torch.Tensor, qdata: torch.Tensor, scales_u8: torch.Tensor
             and grad.shape[1] * 127 * 128 <= torch.iinfo(torch.int32).max
             and _int8_gemm_supported(grad.device)):
         with torch.cuda.device(grad.device) if grad.is_cuda else nullcontext():
-            result = _int8_dx(grad, qdata, scales, rot)
+            result = _int8_dx(grad, qdata, scales, rot,
+                              resident and os.getenv("AITK_CONVROT_CACHE_WT", "0") == "1")
         if result is not None:
             return result
     return rotate(grad @ (qdata.to(grad.dtype) * scales.to(grad.dtype).unsqueeze(1)), rot)
 
 
 @_int8_dx_op.register_fake
-def _int8_dx_fake(grad, qdata, scales_u8, int8_backward, rot=1):
+def _int8_dx_fake(grad, qdata, scales_u8, int8_backward, rot=1, resident=False):
     return grad.new_empty((grad.shape[0], qdata.shape[1]))
 
 
 def _int8_dx_setup(ctx, inputs, output):
     ctx.save_for_backward(*inputs[1:3])
-    ctx.rot = inputs[-1]
+    ctx.rot = inputs[4]
 
 
 def _int8_dx_backward(ctx, upstream):
     q, scales = ctx.saved_tensors
     q = q.to(device=upstream.device, dtype=upstream.dtype, non_blocking=True)
     s = scales.view(torch.float32).to(device=upstream.device, dtype=upstream.dtype, non_blocking=True)
-    return F.linear(rotate(upstream, ctx.rot), q * s[:, None]), None, None, None, None
+    return F.linear(rotate(upstream, ctx.rot), q * s[:, None]), None, None, None, None, None
 
 
 _int8_dx_op.register_autograd(_int8_dx_backward, setup_context=_int8_dx_setup)
 
 
 def _int8_linear_ste_backward(ctx, grad):
-    dx = _int8_dx_op(grad, *ctx.saved_tensors, ctx.int8_backward, ctx.rot) if ctx.needs_input_grad[0] else None
+    dx = (_int8_dx_op(grad, *ctx.saved_tensors, ctx.int8_backward, ctx.rot, ctx.resident)
+          if ctx.needs_input_grad[0] else None)
     db = grad.sum(0) if ctx.needs_input_grad[3] else None
     return dx, None, None, db, None, None, None, None, None, None
 
@@ -1707,6 +1784,7 @@ class ConvRotInt8Quantizer(OstrisQuantizer):
     def requantize_(self, module, fp_weight: torch.Tensor) -> None:
         w = fp_weight.to(device=module.cr8_qdata.device, dtype=torch.float32)
         q, scales = quantize_int8_rows(rotate(w, module.cr8_rot_size))
+        _wt_cache.pop(module.cr8_qdata, None)
         module.cr8_qdata = q
         module.cr8_scales = scales.view(torch.uint8)
 
@@ -1724,6 +1802,7 @@ class ConvRotInt8Quantizer(OstrisQuantizer):
             z = torch.floor(z + torch.rand_like(z))
         else:
             z = torch.round(z)
+        _wt_cache.pop(module.cr8_qdata, None)
         module.cr8_qdata = z.clamp_(-127, 127).to(torch.int8)
 
     def _gemv_args(self, module):
@@ -1731,14 +1810,17 @@ class ConvRotInt8Quantizer(OstrisQuantizer):
         if this backend's storage isn't supported by it."""
         return module.cr8_qdata, None, 8
 
+    def uses_rotated_ste(self, x, m):
+        return (type(self) is ConvRotInt8Quantizer and (x.requires_grad or m > FUSED_GEMV_MAX_M)
+                and (not torch.is_autocast_enabled(x.device.type) or x.dtype == torch.get_autocast_dtype(x.device.type))
+                and _int8_gemm_supported(x.device))
+
     def forward(self, module, x: torch.Tensor) -> torch.Tensor:
         rot = self._rot(module)
         in_f, out_f = module.in_features, module.out_features
         m = x.numel() // in_f
 
-        if (type(self) is ConvRotInt8Quantizer and (x.requires_grad or m > FUSED_GEMV_MAX_M)
-                and (not torch.is_autocast_enabled(x.device.type) or x.dtype == torch.get_autocast_dtype(x.device.type))
-                and _int8_gemm_supported(x.device)):
+        if self.uses_rotated_ste(x, m):
             out = self._linear_ste(module, x.reshape(-1, in_f), str(x.dtype).split(".")[-1], rot)
             return out.reshape(*x.shape[:-1], out_f)
 

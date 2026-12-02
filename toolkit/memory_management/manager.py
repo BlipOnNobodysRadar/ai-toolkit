@@ -11,7 +11,7 @@ from .manager_modules import (
     OstrisLinearLayerMemoryManager,
     EmbeddingLayerMemoryManager,
     _DEVICE_STATE,
-    _bind_lookahead,
+    _configure_transfers,
     _get_device_state,
     _move_own_param,
     _storage_device,
@@ -144,6 +144,7 @@ class MemoryManager:
         process_device: torch.device = torch.device("cpu"),
     ):
         self.state = None
+        self.slab_ring = None
         self.packable = set()
         self.module: torch.nn.Module = module
         self.process_device: torch.device = process_device
@@ -210,6 +211,9 @@ class MemoryManager:
             return
 
         device = torch.device(device)
+        prefetch = os.environ.get("AITK_OFFLOAD_PREFETCH", "auto")
+        if device.type == "cuda" and prefetch not in ("auto", "1", "0"):
+            raise ValueError("AITK_OFFLOAD_PREFETCH must be auto, 1 or 0")
         if device.type == "cuda" and device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
         plan, offloaded, resident, aliases, tied_views = _offload_plan(module, offload_percent, ignore_modules)
@@ -299,11 +303,19 @@ class MemoryManager:
 
         if device.type == "cuda":
             cls._cuda_managers[device].add(manager)
-        if manager.state and os.environ.get("AITK_OFFLOAD_PREFETCH", "1") == "1":
-            _bind_lookahead([child._layer_memory_manager for child in plan
-                             if plan[child] is not EmbeddingLayerMemoryManager])
+        if manager.state:
+            _configure_transfers(manager, [child._layer_memory_manager for child in plan
+                                           if plan[child] is not EmbeddingLayerMemoryManager],
+                                 prefetch)
 
     def _close(self):
+        if self.slab_ring is not None:
+            pool = self.slab_ring
+            with pool.lock:
+                pool.trim(0)
+                pool.retries = None
+                self.state["slab_rings"].discard(pool)
+            self.slab_ring = None
         if self.state:
             self.state["forward"].discard()
             self.state["backward"].discard()
