@@ -9,8 +9,8 @@ velocity on the image tokens.
 Differences from the reference (all training-driven, numerically equivalent):
   - The trainer can compile resident block forwards after LoRA and layer
     offloading are installed. Shape policy comes from the model config.
-  - Dense attention prefers cuDNN with native SDPA fallbacks. Unmasked CUDA
-    batches can also use FlashAttention-2 for multi-head or grouped attention.
+  - Dense Raw batches prefer FlashAttention-2 when eligible. Other inputs
+    use cuDNN-first SDPA with native fallbacks.
   - ``enable_gradient_checkpointing`` / ``disable_gradient_checkpointing`` and a
     per-block ``torch.utils.checkpoint`` wrapper are added (gated on
     ``torch.is_grad_enabled()`` so eval/sampling never pays for it).
@@ -31,6 +31,7 @@ from torch import Tensor
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.checkpoint import checkpoint
 from toolkit.checkpoint_schedule import checkpoint_block, checkpoint_ratio
+from . import pointwise as pw
 
 try:
     import triton
@@ -79,6 +80,8 @@ def attention_policy(mode, device=None):
     active = tuple(_cur_sdpa_kernel_backends(with_priority=True))
     if active != _TORCH_DEFAULT:
         return active
+    if mode == "auto":
+        mode = "flash"
     if mode == "flash" and device is not None and device.type == "cuda":
         if torch.version.cuda is None or torch.cuda.get_device_capability(device)[0] < 8:
             return "cudnn"
@@ -265,12 +268,13 @@ class RMSNorm(torch.nn.Module):
             torch.zeros(features, device=device, dtype=torch.float32)
         )
 
-    def forward(self, x: Tensor) -> Tensor:
-        t, dtype = x.float(), x.dtype
-        t = F.rms_norm(
-            t, (self.features,), eps=self.eps, weight=(self.scale.float() + 1.0)
+    def normalized_fp32(self, x: Tensor) -> Tensor:
+        return F.rms_norm(
+            x.float(), (self.features,), eps=self.eps, weight=(self.scale.float() + 1.0)
         )
-        return t.to(dtype)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.normalized_fp32(x).to(x.dtype)
 
 
 @cache
@@ -307,16 +311,7 @@ def _sigmoid_gate(x, gate):
 
 
 if triton is not None:
-    @triton.jit
-    def _activation_cast(value, dtype: tl.constexpr):
-        if dtype == tl.bfloat16:
-            # Match eager round-to-nearest-even at both cast boundaries.
-            # Triton 3.7's CPU interpreter truncates ordinary FP32 -> BF16.
-            bits = value.to(tl.uint32, bitcast=True)
-            rounded = (bits + 0x7fff + ((bits >> 16) & 1)) >> 16
-            return tl.where(value != value, 0x7fc0, rounded).to(tl.uint16).to(tl.bfloat16, bitcast=True)
-        else:
-            return value.to(dtype)
+    from .pointwise import activation_cast as _activation_cast
 
     @triton.jit(do_not_specialize=["rows"])
     def _norm_rope_kernel(X, W, FREQ, DY, OUT, PARTIAL, rows, heads: tl.constexpr,
@@ -422,6 +417,23 @@ def _norm_rope(x, norm, freqs):
     return _norm_rope_forward(x.transpose(1, 2), norm.scale.contiguous(), freqs, norm.eps).transpose(1, 2)
 
 
+def _modulate(fused, x, norm, scale, shift):
+    if fused and _plain_norm(norm, RMSNorm) and pw.can_norm(x, norm.scale, scale, shift):
+        if x.dtype != torch.float32:
+            # A different RMS reduction tree can cross a BF16 rounding
+            # boundary on wide Raw layers. Preserve ATen's forward and
+            # backward reduction, then fuse conversion, gain, and shift.
+            return pw.affine(norm.normalized_fp32(x), scale, shift)
+        return pw.norm_modulate(x, norm.scale, scale, shift, None, norm.eps)[0]
+    return _pointwise(fused, _norm_modulate, x, norm, scale, shift)
+
+
+def _residual(fused, x, gate, update):
+    if fused and pw.can_residual(x, update, gate):
+        return pw.residual(x, update, gate, None)
+    return _pointwise(fused, _gate_residual, x, gate, update)
+
+
 class SwiGLU(torch.nn.Module):
     fused_pointwise = False
 
@@ -438,7 +450,10 @@ class SwiGLU(torch.nn.Module):
         self.down = torch.nn.Linear(mlpdim, features, bias=bias)
 
     def forward(self, x: Tensor) -> Tensor:
-        return self.down(_pointwise(self.fused_pointwise, _swiglu, self.gate(x), self.up(x)))
+        g, up = self.gate(x), self.up(x)
+        if self.fused_pointwise and pw.can_gate(g, up):
+            return self.down(pw.gate(g, up, True))
+        return self.down(_pointwise(self.fused_pointwise, _swiglu, g, up))
 
 
 class Attention(torch.nn.Module):
@@ -457,7 +472,7 @@ class Attention(torch.nn.Module):
         self.qknorm = QKNorm(self.headdim)
         self.gqa = self.heads != self.kvheads
         self.attn_backend = attention_backend("AITK_KREA_ATTN_BACKEND")
-        self.flash_func = _load_flash() if self.attn_backend == "flash" else None
+        self.flash_func = _load_flash() if self.attn_backend in ("flash", "auto") else None
         self.wo = torch.nn.Linear(dim, dim, bias=bias)
 
     def forward(
@@ -503,7 +518,10 @@ class Attention(torch.nn.Module):
             v = torch.cat((v, kv_cache[1]), dim=2)
         if policy is None:
             policy = attention_policy(self.attn_backend, q.device)
-        out = attention(q, k, v, mask=mask, gqa=self.gqa, policy=policy, flash_func=self.flash_func)
+        flash_func = self.flash_func if ref_span is None and kv_cache is None and kv_capture is None else None
+        out = attention(q, k, v, mask=mask, gqa=self.gqa, policy=policy, flash_func=flash_func)
+        if self.fused_pointwise and pw.can_gate(gate, out):
+            return self.wo(pw.gate(gate, out, False))
         out = self.wo(_pointwise(self.fused_pointwise, _sigmoid_gate, out, gate))
 
         return out
@@ -651,10 +669,10 @@ class SingleStreamBlock(nn.Module):
 
         prescale, preshift, pregate, postscale, postshift, postgate = self.mod(vec)
         fused = self.fused_pointwise
-        h = _pointwise(fused, _norm_modulate, x, self.prenorm, prescale, preshift)
-        x = _pointwise(fused, _gate_residual, x, pregate, self.attn(h, freqs, mask, **attn_kwargs))
-        h = _pointwise(fused, _norm_modulate, x, self.postnorm, postscale, postshift)
-        return _pointwise(fused, _gate_residual, x, postgate, self.mlp(h))
+        h = _modulate(fused, x, self.prenorm, prescale, preshift)
+        x = _residual(fused, x, pregate, self.attn(h, freqs, mask, **attn_kwargs))
+        h = _modulate(fused, x, self.postnorm, postscale, postshift)
+        return _residual(fused, x, postgate, self.mlp(h))
 
 
 class SingleStreamDiT(nn.Module, OstrisModelMixin):
@@ -797,7 +815,10 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
             mask = torch.ones(pos.shape[:2], dtype=torch.bool, device=pos.device)
         txtmask = None if mask is None else mask[:, None, None, :context.shape[1]]
 
-        policy = attention_policy(self.attn_backend, img.device)
+        mode = self.attn_backend
+        if mode == "auto" and (mask is not None or reflen or ref_kv_cache is not None or ref_kv_capture is not None):
+            mode = "cudnn"
+        policy = attention_policy(mode, img.device)
         context = self.txtfusion(context, mask=txtmask, policy=policy)
         context = self.txtmlp(context)
 

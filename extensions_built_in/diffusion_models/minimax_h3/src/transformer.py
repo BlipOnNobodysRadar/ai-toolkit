@@ -39,8 +39,10 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 from toolkit.checkpoint_schedule import checkpoint_block, checkpoint_ratio
 from extensions_built_in.diffusion_models.krea2.src.mmdit import (
-    _load_flash, _pointwise, attention_backend, attention_policy, dense_attention, fused_pointwise_enabled,
+    _load_flash, _plain_norm, _pointwise, attention_backend, attention_policy, dense_attention, fused_pointwise_enabled,
 )
+from extensions_built_in.diffusion_models.krea2.src import pointwise as pw
+from . import fused_qk
 
 MODALITY_NUM = 3  # 0 = video, 1 = text, 2 = audio; -1 marks padding rows
 
@@ -200,7 +202,13 @@ class MiniMaxH3Attention(nn.Module):
         v = v.view(b, s, self.heads, self.head_dim)
 
         if rotary_emb is not None:
-            q, k = _pointwise(self.fused_pointwise, _qk_norm_rope, q, k, self.q_norm, self.k_norm, *rotary_emb)
+            if (self.fused_pointwise and _plain_norm(self.q_norm, nn.RMSNorm) and _plain_norm(self.k_norm, nn.RMSNorm)
+                    and self.q_norm.eps is not None and self.q_norm.eps == self.k_norm.eps and
+                    fused_qk.can_fuse(q, k, self.q_norm.weight, self.k_norm.weight, *rotary_emb)):
+                q, k = fused_qk.h3_fused_qk_norm_rope(
+                    q, k, self.q_norm.weight, self.k_norm.weight, *rotary_emb, self.q_norm.eps)
+            else:
+                q, k = _pointwise(self.fused_pointwise, _qk_norm_rope, q, k, self.q_norm, self.k_norm, *rotary_emb)
         else:
             q, k = self.q_norm(q), self.k_norm(k)
 
@@ -234,6 +242,19 @@ def _gate_residual(x, update, gate, indices):
     return x + gate[indices].to(x.dtype) * update
 
 
+def _modulate(fused, x, norm, scale, shift, indices):
+    if (fused and _plain_norm(norm, nn.RMSNorm) and norm.eps is not None
+            and pw.can_norm(x, norm.weight, scale, shift, indices)):
+        return pw.norm_modulate(x, norm.weight, scale, shift, indices, norm.eps)[0]
+    return _pointwise(fused, _norm_modulate, x, norm, scale, shift, indices)
+
+
+def _residual(fused, x, update, gate, indices):
+    if fused and pw.can_residual(x, update, gate, indices):
+        return pw.residual(x, update, gate, indices)
+    return _pointwise(fused, _gate_residual, x, update, gate, indices)
+
+
 class MiniMaxH3Mlp(nn.Module):
     """SwiGLU: fc1 packs [gate | up]; silu(gate) * up -> fc2. No biases."""
 
@@ -244,7 +265,12 @@ class MiniMaxH3Mlp(nn.Module):
         self.fc2 = nn.Linear(ffn, hidden, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.fc2(_pointwise(self.fused_pointwise, _swiglu, self.fc1(x)))
+        projected = self.fc1(x)
+        if self.fused_pointwise:
+            gate, up = projected.chunk(2, dim=-1)
+            if pw.can_gate(gate, up):
+                return self.fc2(pw.gate(gate, up, True))
+        return self.fc2(_pointwise(self.fused_pointwise, _swiglu, projected))
 
 
 class MiniMaxH3AdalnProj(nn.Module):
@@ -366,11 +392,11 @@ class MiniMaxH3Block(nn.Module):
             self.adaln_proj(temb)
         )
         fused = self.fused_pointwise
-        h = _pointwise(fused, _norm_modulate, x, self.norm1, scale_msa, shift_msa, adaln_indices)
+        h = _modulate(fused, x, self.norm1, scale_msa, shift_msa, adaln_indices)
         attn = self.attn(h, rotary_emb, attn_mask, vsa, policy)
-        x = _pointwise(fused, _gate_residual, x, attn, gate_msa, adaln_indices)
-        h = _pointwise(fused, _norm_modulate, x, self.norm2, scale_mlp, shift_mlp, adaln_indices)
-        return _pointwise(fused, _gate_residual, x, self.mlp(h), gate_mlp, adaln_indices)
+        x = _residual(fused, x, attn, gate_msa, adaln_indices)
+        h = _modulate(fused, x, self.norm2, scale_mlp, shift_mlp, adaln_indices)
+        return _residual(fused, x, self.mlp(h), gate_mlp, adaln_indices)
 
 
 class MiniMaxH3FinalLayer(nn.Module):
