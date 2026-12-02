@@ -2,6 +2,7 @@
 # Source: https://github.com/kozistr/pytorch_optimizer/blob/main/pytorch_optimizer/optimizer/ademamix.py
 
 import math
+import os
 from functools import lru_cache
 from typing import Callable, Dict, Optional, Tuple, Union, List, Literal
 
@@ -1180,6 +1181,68 @@ class SimplifiedAdEMAMix(BaseOptimizer):
             if self.state_storage_device == "cpu":
                 state["kahan_comp"] = state["kahan_comp"].pin_memory()
     
+_MOMENTS = ('exp_avg', 'exp_avg_sq')
+
+
+class _MomentPipeline:
+    """Two flat storage-precision slots, owned and recycled on one copy stream."""
+    def __init__(self, device, compute, copy):
+        self.device, self.compute, self.copy = device, compute, copy
+        self.slots = [None, None]
+        self.slot = 0
+        self.pending = None
+
+    def _writeback(self):
+        if self.pending is not None:
+            done, transfers = self.pending
+            self.copy.wait_event(done)
+            for host, staged in transfers:
+                host.copy_(staged, non_blocking=True)
+            self.pending = None
+
+    def prepare(self, states):
+        # Enqueue the next upload BEFORE waiting for the last batch to finish.
+        # The previous use of this slot (two batches back) is already ordered
+        # on the copy stream. Repeated parameters must see their latest update.
+        pinned = [(i, key, state[key]) for i, state in enumerate(states) for key in _MOMENTS
+                  if state[key].device.type == 'cpu' and state[key].is_pinned()]
+        if not pinned:
+            return states, []
+        with torch.cuda.stream(self.copy):
+            if self.pending:
+                ids = {id(host) for _, _, host in pinned}
+                if any(id(h) in ids for h, _ in self.pending[1]):
+                    self._writeback()
+            size = sum(host.numel() for _, _, host in pinned)
+            buffer = self.slots[self.slot]
+            if buffer is None or buffer.numel() < size:
+                buffer = self.slots[self.slot] = torch.empty(size, dtype=pinned[0][2].dtype, device=self.device)
+            self.slot ^= 1
+            staged_states = [dict(s) for s in states]
+            transfers, offset = [], 0
+            for i, key, host in pinned:
+                view = buffer.narrow(0, offset, host.numel()).view_as(host)
+                view.copy_(host, non_blocking=True)
+                transfers.append((host, view))
+                staged_states[i][key] = view
+                offset += host.numel()
+            ready = self.copy.record_event()
+            self._writeback()
+        self.compute.wait_event(ready)
+        return staged_states, transfers
+
+    def updated(self, transfers):
+        if transfers:
+            self.pending = self.compute.record_event(), transfers
+
+    def finish(self):
+        with torch.cuda.stream(self.copy):
+            self._writeback()
+            # Cover pageable fallbacks and CPU parameters updated on compute.
+            self.copy.wait_stream(self.compute)
+            return self.copy.record_event()
+
+
 class SimplifiedAdEMAMixExM(BaseOptimizer):
     r"""Connections between Schedule-Free Optimizers, AdEMAMix, and Accelerated SGD Variants.
 
@@ -1192,6 +1255,9 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
     :param weight_decay: float. weight decay (L2 penalty).
     :param weight_decouple: bool. the optimizer uses decoupled weight decay as in AdamW.
     :param eps: float. term added to the denominator to improve numerical stability.
+    :param state_storage_gpu_fraction: For CPU moment storage, the fraction of each
+        CUDA device's moment bytes eligible for residency. Whole pairs are selected
+        in parameter order. Defaults to AITK_EXM_GPU_STATE_FRACTION or zero.
     """
 
     def __init__(
@@ -1222,6 +1288,7 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
         foreach: bool = True,
         foreach_chunk_bytes: int = 128 * 1024**2,
         use_triton: bool = True,
+        state_storage_gpu_fraction: Optional[float] = None,
         **kwargs,
     ):
         self.validate_learning_rate(lr)
@@ -1254,6 +1321,18 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
         self.use_triton = use_triton  # execution policy, never serialized
         self.state_storage_dtype = final_dtype
         self.state_storage_device = state_storage_device
+        version = os.environ.get('AITK_EXM_OPT_V2', '1')
+        if version not in ('0', '1'):
+            raise ValueError("AITK_EXM_OPT_V2 must be 0 or 1")
+        self.opt_v2 = version == '1'
+        if state_storage_gpu_fraction is None:
+            state_storage_gpu_fraction = os.environ.get('AITK_EXM_GPU_STATE_FRACTION', 0.)
+        self.state_storage_gpu_fraction = float(state_storage_gpu_fraction)
+        if not 0. <= self.state_storage_gpu_fraction <= 1.:
+            raise ValueError("state_storage_gpu_fraction must lie in [0, 1]")
+        self._resident = set()
+        self._copy_streams = {}
+        self._step_events = {}
 
         if not (0.0 <= update_strategy_scale <= 1.0):
             raise ValueError(f"update_strategy_scale ({update_strategy_scale}) must lie in [0.0, 1.0].")
@@ -1307,14 +1386,50 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
         for event in getattr(self, "_step_events", {}).values():
             event.synchronize()
 
+    def _plan_residency(self):
+        # Per-device budget in moment elements (both moments use the same dtype).
+        # Include late gradients; parameter order is stable across checkpoint IDs.
+        if not self.opt_v2 or not self.state_storage_gpu_fraction or torch.device(self.state_storage_device).type != 'cpu':
+            return
+        by_device = {}
+        for group in self.param_groups:
+            for p in group['params']:
+                if p.is_cuda:
+                    by_device.setdefault(p.device, {})[p] = p.numel()
+        for sizes in by_device.values():
+            left = int(sum(sizes.values()) * self.state_storage_gpu_fraction)
+            for p, size in sizes.items():
+                if p in self._resident:
+                    left -= size
+            for p, size in sizes.items():
+                if p not in self._resident and size <= left and not self.state.get(p):
+                    self._resident.add(p)
+                    left -= size
+
+    def _allocate_pair(self, p, pin, *, initialize=False):
+        device = p.device if p in self._resident else torch.device(self.state_storage_device)
+        options = dict(dtype=self.state_storage_dtype, device=device)
+        factory = torch.zeros_like if initialize else torch.empty_like
+        try:
+            if device.type == 'cpu' and pin:
+                try:
+                    if self.opt_v2 and p.is_cuda:
+                        return {k: factory(p, pin_memory=True, **options) for k in _MOMENTS}
+                    return {k: factory(p, **options).pin_memory() for k in _MOMENTS}
+                except RuntimeError:
+                    # A driver/OS can reject page locking. Leave both pageable.
+                    pass
+            return {k: factory(p, **options) for k in _MOMENTS}
+        except torch.OutOfMemoryError:
+            if p not in self._resident:
+                raise
+        self._resident.remove(p)
+        return self._allocate_pair(p, pin, initialize=initialize)
+
     def _moments(self, p, cuda_available):
         state = self.state[p]
         if not state:
-            for key in ('exp_avg', 'exp_avg_sq'):
-                value = torch.zeros_like(p, dtype=self.state_storage_dtype, device=self.state_storage_device)
-                if value.device.type == 'cpu' and cuda_available:
-                    value = value.pin_memory()
-                state[key] = value
+            state.update(self._allocate_pair(p, cuda_available, initialize=True))
         return state
 
     def _triton_backend(self, group, p):
@@ -1389,16 +1504,20 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
             yield last, batch, True
 
     @staticmethod
-    def _batch_spam(grad, states, step, eps):
+    def _batch_spam(grad, states, step, eps, backend=None):
         # vmap the existing tensor-only StableSPAM equation. Each row retains its
         # own maxima/norms and scalar checkpoint entries, including late gradients.
         keys = ('ssc_m_max_t', 'ssc_m_norm_t', 'ssc_v_norm_t')
-        zero = grad.new_zeros(())
+        zero = grad.new_zeros((), dtype=torch.float32)
         history = [torch.stack([s.get(k, zero).to(grad.device) for s in states]) for k in keys]
         corrections = tuple(1.0 - g ** step for g in (.999, .85, .99999))
         def clip(g, m, n, v):
             return _stable_spam_clipping_debiased(g, m, n, v, *corrections, eps=eps)
-        grad, *values = torch.vmap(clip)(grad, *history)
+        if backend is None:
+            grad, *values = torch.vmap(clip)(grad, *history)
+        else:
+            with torch.cuda.device_of(grad):
+                grad, *values = backend.stable_spam(grad, history, step, eps)
         for key, packed in zip(keys, values):
             for state, value in zip(states, packed.unbind()):
                 state[key] = value
@@ -1425,17 +1544,25 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
         dot.clamp_(-1., 1.)
         return (result, dot) if separate_scale else result.mul_(dot)
 
-    def _normalized_gradients(self, group, params, states, separate_scale=False):
+    def _normalized_gradients(self, group, params, states, separate_scale=False, spam_backend=None):
         """Batch equal-length reductions, including both orientations of a LoRA factor."""
+        fused = spam_backend is not None and group['use_stable_spam_clipping']
+        spam_eps = group['eps'] if group['eps_floor'] is None else group['eps_floor']
+        if fused:
+            raw = (params[0].grad.view(1, -1) if len(params) == 1 else
+                   torch.stack([p.grad.view(-1) for p in params]))
+            rows = self._batch_spam(raw, states, group['step'], spam_eps, spam_backend)
         if len(params) == 1 and (8 * params[0].numel() + 16) * 4 > self.foreach_chunk_bytes:
             # Wave 1 used the scalar normalization (including its epsilon cache)
             # for these larger factors. Keep its GEMM layout and peak workspace.
             p = params[0]
-            grad, eps, scale = self._scalar_gradient(p.grad.float(), None, group, states[0], {}, separate_scale)
+            grad = rows.view_as(p) if fused else p.grad.float()
+            grad, eps, scale = self._scalar_gradient(grad, None, group, states[0], {}, separate_scale, fused)
             return grad.reshape(1, -1), eps.reshape(1, 1), [scale]
-        rows = torch.stack([p.grad.view(-1) for p in params]).float()
-        if group['use_stable_spam_clipping']:
-            rows = self._batch_spam(rows, states, group['step'], group['eps_floor'])
+        if not fused:
+            rows = torch.stack([p.grad.view(-1) for p in params]).float()
+            if group['use_stable_spam_clipping']:
+                rows = self._batch_spam(rows, states, group['step'], spam_eps)
         rms = rows.square().mean(1, keepdim=True).sqrt_()
         eps = group['eps']
         if group['eps_floor'] is not None and group['eps_floor'] < eps:
@@ -1521,13 +1648,13 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
         for p, state, w, m, v in zip(params, states, weights, avg, var):
             self._write_back(p, state, w.view_as(p), m.view_as(p), v.view_as(p))
 
-    def _foreach_chunk(self, group, params, beta1, beta2, cuda_available):
-        states = [self._moments(p, cuda_available) for p in params]
+    def _foreach_chunk(self, group, params, beta1, beta2, states, moments):
         backend = self._triton_backend(group, params[0])
-        rows, eps, scales = self._normalized_gradients(group, params, states, backend is not None)
+        rows, eps, scales = self._normalized_gradients(group, params, states, backend is not None,
+                                                      backend if self.opt_v2 else None)
         if backend is not None:
             with torch.cuda.device_of(params[0]):
-                for i, (p, state) in enumerate(zip(params, states)):
+                for i, (p, state) in enumerate(zip(params, moments)):
                     backend.update(p, state, rows[i], eps[i] if torch.is_tensor(eps) else eps,
                                    group, beta1, beta2, scales[i])
             return
@@ -1537,7 +1664,7 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
         capacity = max(1, available // (4 * (7 * rows.size(1) + 16)))
         for start in range(0, len(params), capacity):
             part = slice(start, start + capacity)
-            self._update_moments_and_weights(group, params[part], states[part], rows[part],
+            self._update_moments_and_weights(group, params[part], moments[part], rows[part],
                                              eps[part] if torch.is_tensor(eps) else eps, beta1, beta2)
 
     def _write_back(self, p, state, weight, avg, var):
@@ -1553,22 +1680,51 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
 
     def load_state_dict(self, state_dict):
         self._join_state_writes()
-        # Optimizer.load_state_dict casts floating state to each parameter's
-        # dtype/device. Restore directly from the source tensors: casting back
-        # after a BF16 parameter cast cannot recover lost FP32 precision.
-        super().load_state_dict(state_dict)
-        for group, saved_group in zip(self.param_groups, state_dict['param_groups']):
-            for p, saved_id in zip(group['params'], saved_group['params']):
-                for name, value in state_dict['state'].get(saved_id, {}).items():
-                    if not isinstance(value, torch.Tensor):
-                        continue
-                    moment = name in ('exp_avg', 'exp_avg_sq')
-                    device = self.state_storage_device if moment else self.state[p][name].device
-                    dtype = self.state_storage_dtype if moment else value.dtype
-                    restored = value.detach().to(device=device, dtype=dtype).clone()
-                    if moment and str(device) == 'cpu' and torch.cuda.is_available():
-                        restored = restored.pin_memory()
-                    self.state[p][name] = restored
+        # Let PyTorch validate groups and remap IDs, but exclude moment storage
+        # from its default cast-to-parameter policy. Even a temporary full CUDA
+        # copy can OOM an otherwise viable hybrid resume. Hooks before/after the
+        # load still see complete state dictionaries.
+        tensors, saved_groups = {}, []
+
+        def extract(opt, saved):
+            stripped = dict(saved['state'])
+            saved_groups.extend(saved['param_groups'])
+            for group in saved_groups:
+                for idx in group['params']:
+                    if idx in stripped:
+                        values = stripped[idx]
+                        tensors[idx] = {k: v for k, v in values.items() if torch.is_tensor(v)}
+                        stripped[idx] = {k: v for k, v in values.items() if not torch.is_tensor(v)}
+            return dict(saved, state=stripped)
+
+        def restore(opt):
+            self._plan_residency()
+            devices = set()
+            for group, saved in zip(self.param_groups, saved_groups):
+                for p, idx in zip(group['params'], saved['params']):
+                    values = tensors.get(idx, {})
+                    if 'exp_avg' in values:
+                        pair = self._allocate_pair(p, torch.cuda.is_available())
+                        for k in _MOMENTS:
+                            pair[k].copy_(values[k].detach())
+                        self.state[p].update(pair)
+                        if pair['exp_avg'].is_cuda:
+                            devices.add(pair['exp_avg'].device)
+                    for k, value in values.items():
+                        if k not in _MOMENTS:
+                            self.state[p][k] = value.detach().to(device=p.device, copy=True)
+                            if p.is_cuda:
+                                devices.add(p.device)
+            for device in devices:
+                self._step_events[device] = torch.cuda.current_stream(device).record_event()
+
+        pre = self.register_load_state_dict_pre_hook(extract)
+        post = self.register_load_state_dict_post_hook(restore, prepend=True)
+        try:
+            super().load_state_dict(state_dict)
+        finally:
+            pre.remove()
+            post.remove()
 
     def init_group(self, group, **kwargs) -> None:
         pass
@@ -1592,25 +1748,25 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
 
         return beta_end
 
-    def _scalar_gradient(self, grad, p_fp32, group, state, spam_bias_terms, separate_scale=False):
+    def _scalar_gradient(self, grad, p_fp32, group, state, spam_bias_terms, separate_scale=False, spam_done=False):
         torch_compile = group['torch_compile']
         step = group['step']
-        eps_floor = group['eps_floor']
+        spam_eps = group['eps'] if group['eps_floor'] is None else group['eps_floor']
         if group.get('is_ortho_group') and group['use_orthograd']:
             _paper_orthograd(param=p_fp32, grad=grad)
 
-        if group['use_stable_spam_clipping']:
+        if group['use_stable_spam_clipping'] and not spam_done:
             if torch_compile:
                 grad = stable_spam_clipping_compiled(state,
                                     grad,
                                     step,
-                                    eps=eps_floor,
+                                    eps=spam_eps,
                                     bias_cache=spam_bias_terms)
             else:
                 grad = _stable_spam_clipping_impl(state,
                                     grad,
                                     step=step,
-                                    eps=eps_floor)
+                                    eps=spam_eps)
 
         # Calculate RMS of grad once
         rms_grad = torch.sqrt(torch.mean(grad.pow(2)))
@@ -1637,7 +1793,8 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
 
         return grad_normed, curr_eps, None
 
-    def _scalar_param(self, p, group, compute_device, state, beta1, beta2, corrections, wd_scalars, spam_bias_terms):
+    def _scalar_param(self, p, group, compute_device, state, beta1, beta2, corrections, wd_scalars, spam_bias_terms,
+                      moments=None):
         step = group['step']
         adopt_clip, bias_correction1, bias_correction2_sqrt = corrections
         use_compass = group['use_compass']
@@ -1648,8 +1805,9 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
         amsgrad_max_decay_rate = group['amsgrad_max_decay_rate']
         torch_compile = group['torch_compile']
         # Transfer at storage precision, then promote on the compute device.
-        exp_avg = state["exp_avg"].to(compute_device, non_blocking=True).float()
-        exp_avg_sq = state["exp_avg_sq"].to(compute_device, non_blocking=True).float()
+        moments = state if moments is None else moments
+        exp_avg = moments["exp_avg"].to(compute_device, non_blocking=True).float()
+        exp_avg_sq = moments["exp_avg_sq"].to(compute_device, non_blocking=True).float()
         grad = p.grad.to(compute_device, non_blocking=True).float()
         p_fp32 = p.to(compute_device, non_blocking=True).float()
         grad_normed, curr_eps, _ = self._scalar_gradient(grad, p_fp32, group, state, spam_bias_terms)
@@ -1729,7 +1887,7 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
             )
 
             p_fp32.add_(update, alpha=-group['lr'])
-        self._write_back(p, state, p_fp32, exp_avg, exp_avg_sq)
+        self._write_back(p, moments, p_fp32, exp_avg, exp_avg_sq)
 
     @torch.no_grad()
     def step(self, closure: Closure = None) -> Loss:
@@ -1739,74 +1897,95 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
                 loss = closure()
 
         cuda_available = torch.cuda.is_available()
-        streams = {}
-        if not hasattr(self, "_step_events"):
-            self._step_events = {}
-        for group in self.param_groups:
-            pending_host_writes = set()
-            # Per-step lr/wd tensors for the compiled weight decay, one pair per
-            # compute device. Rebuilt every step so scheduler lr changes apply.
-            wd_scalars = {}
-            # Per-step StableSPAM bias corrections for the compiled clip, per device.
-            spam_bias_terms = {}
-            if 'step' in group:
-                group['step'] += 1
-            else:
-                group['step'] = 1
-
-            step = group['step']
-
-            beta1, beta2 = group['betas']
-            if group['beta1_warmup']:
-                beta1 = self.linear_hl_warmup_scheduler(
-                    step, beta_end=beta1, beta_start=group['min_beta1'], warmup=group['beta1_warmup']
-                )
-
-            beta2 = ((beta2 ** step - beta2) / (beta2 ** step - 1.0))
-
-            corrections = ((step - 1) ** .25, 1 - beta1 ** step, (1 - beta2 ** step) ** .5)
-            for i, batch, use_foreach in self._batches(group, cuda_available):
-                p = batch[0]
-
-                device = p.device
-                if p.grad.is_sparse:
-                    raise NoSparseGradientError(str(self))
-
-                # ========= Asynchronously queue all operations for this parameter =========
-                # Retain CUDA offload when available; CPU-only runs must never
-                # initialize CUDA just because their parameters live on CPU.
-                if device.type == "cpu" and cuda_available:
-                    compute_device = torch.device("cuda", torch.cuda.current_device())
+        self._plan_residency()
+        streams, pipelines, host_devices = {}, {}, set()
+        try:
+            for group in self.param_groups:
+                legacy_writes = set()
+                # Per-step lr/wd tensors for the compiled weight decay, one pair per
+                # compute device. Rebuilt every step so scheduler lr changes apply.
+                wd_scalars = {}
+                # Per-step StableSPAM bias corrections for the compiled clip, per device.
+                spam_bias_terms = {}
+                if 'step' in group:
+                    group['step'] += 1
                 else:
-                    compute_device = device
-                if compute_device.type == "cuda" and compute_device not in streams:
-                    stream = streams[compute_device] = torch.cuda.current_stream(compute_device)
-                    previous = self._step_events.get(compute_device)
-                    if previous is not None:
-                        stream.wait_event(previous)
+                    group['step'] = 1
 
-                if use_foreach:
-                    self._foreach_chunk(group, batch, beta1, beta2, cuda_available)
-                else:
-                    state = self._moments(p, cuda_available)
-                    self._scalar_param(p, group, compute_device, state, beta1, beta2, corrections,
-                                       wd_scalars, spam_bias_terms)
+                step = group['step']
 
-                if compute_device.type == "cuda" and (
-                    device.type == "cpu" or self.state[p]["exp_avg"].device.type == "cpu"
-                ):
-                    pending_host_writes.add(compute_device)
-                    if (i + 1) % self.sync_chunk_size == 0:
-                        streams[compute_device].synchronize()
-                        pending_host_writes.discard(compute_device)
+                beta1, beta2 = group['betas']
+                if group['beta1_warmup']:
+                    beta1 = self.linear_hl_warmup_scheduler(
+                        step, beta_end=beta1, beta_start=group['min_beta1'], warmup=group['beta1_warmup']
+                    )
 
-            for compute_device in pending_host_writes:
-                streams[compute_device].synchronize()
+                beta2 = ((beta2 ** step - beta2) / (beta2 ** step - 1.0))
 
-        # CUDA-resident updates stay asynchronous. Checkpoint readers and a
-        # later step on a different stream can join just the optimizer work.
-        for device, stream in streams.items():
-            self._step_events[device] = stream.record_event(self._step_events.get(device))
+                corrections = ((step - 1) ** .25, 1 - beta1 ** step, (1 - beta2 ** step) ** .5)
+                for i, batch, use_foreach in self._batches(group, cuda_available):
+                    p = batch[0]
+
+                    device = p.device
+                    if p.grad.is_sparse:
+                        raise NoSparseGradientError(str(self))
+
+                    # ========= Asynchronously queue all operations for this parameter =========
+                    # Retain CUDA offload when available; CPU-only runs must never
+                    # initialize CUDA just because their parameters live on CPU.
+                    if device.type == "cpu" and cuda_available:
+                        compute_device = torch.device("cuda", torch.cuda.current_device())
+                    else:
+                        compute_device = device
+                    if compute_device.type == "cuda" and compute_device not in streams:
+                        stream = streams[compute_device] = torch.cuda.current_stream(compute_device)
+                        previous = self._step_events.get(compute_device)
+                        if previous is not None:
+                            stream.wait_event(previous)
+
+                    states = [self._moments(param, cuda_available) for param in batch]
+                    writes_host = compute_device.type == "cuda" and (
+                        device.type == "cpu" or any(s["exp_avg"].device.type == "cpu" for s in states))
+                    pipe, moments, transfers = None, states, []
+                    async_host = self.opt_v2 and p.is_cuda and writes_host
+                    if async_host:
+                        host_devices.add(compute_device)
+                        pipe = pipelines.get(compute_device)
+                        if pipe is None:
+                            if compute_device not in self._copy_streams:
+                                self._copy_streams[compute_device] = torch.cuda.Stream(device=compute_device)
+                            pipe = pipelines[compute_device] = _MomentPipeline(
+                                compute_device, streams[compute_device], self._copy_streams[compute_device])
+                        moments, transfers = pipe.prepare(states)
+
+                    try:
+                        if use_foreach:
+                            self._foreach_chunk(group, batch, beta1, beta2, states, moments)
+                        else:
+                            self._scalar_param(p, group, compute_device, states[0], beta1, beta2, corrections,
+                                               wd_scalars, spam_bias_terms, moments[0])
+                    finally:
+                        if pipe is not None:
+                            pipe.updated(transfers)
+
+                    if writes_host and not async_host:
+                        legacy_writes.add(compute_device)
+                        if (i + 1) % self.sync_chunk_size == 0:
+                            streams[compute_device].synchronize()
+                            legacy_writes.discard(compute_device)
+
+                for compute_device in legacy_writes:
+                    streams[compute_device].synchronize()
+        finally:
+            # One host visibility barrier per device, also on exceptional exits.
+            # Fully resident updates stay asynchronous until a checkpoint reader.
+            events = {}
+            for device, stream in streams.items():
+                events[device] = (pipelines[device].finish() if device in pipelines else
+                                  stream.record_event(self._step_events.get(device)))
+            self._step_events.update(events)
+            for device in host_devices:
+                events[device].synchronize()
 
         return loss
 

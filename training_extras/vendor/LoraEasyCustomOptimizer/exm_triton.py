@@ -14,6 +14,70 @@ BLOCK = 1024
 
 
 @triton.jit
+def _spam_max(G, PART, n, tiles, B: tl.constexpr):
+    tile, row = tl.program_id(0), tl.program_id(1)
+    i = tile.to(tl.int64) * B + tl.arange(0, B)
+    g = tl.load(G + row.to(tl.int64) * n + i, i < n, other=0.).to(tl.float32)
+    # Nonnegative IEEE words sort in magnitude order, with NaNs above +inf.
+    bits = tl.abs(g).to(tl.int32, bitcast=True)
+    maximum = tl.max(bits, 0).to(tl.float32, bitcast=True)
+    tl.store(PART + row.to(tl.int64) * tiles + tile, maximum)
+
+
+@triton.jit
+def _spam_clip(G, OUT, MAX, OLD, NEW, n, bc3, B: tl.constexpr):
+    tile, row = tl.program_id(0), tl.program_id(1)
+    i = tile.to(tl.int64) * B + tl.arange(0, B)
+    offset = row.to(tl.int64) * n + i
+    g = tl.load(G + offset, i < n, other=0.).to(tl.float32)
+    maximum = tl.load(MAX + row)
+    ema = .999 * tl.load(OLD + row) + .001 * maximum
+    threshold = tl.div_rn(ema, bc3)
+    clipped = tl.where(tl.abs(g) > threshold, tl.div_rn(g, maximum) * threshold, g)
+    tl.store(OUT + offset, clipped, i < n)
+    if tile == 0:
+        tl.store(NEW + row, ema)
+
+
+@triton.jit
+def _spam_normalize(G, NORM, OLD_M, OLD_V, NEW_M, NEW_V, n, bc1, bc2, eps, B: tl.constexpr):
+    tile, row = tl.program_id(0), tl.program_id(1)
+    i = tile.to(tl.int64) * B + tl.arange(0, B)
+    offset = row.to(tl.int64) * n + i
+    norm = tl.load(NORM + row)
+    m = .85 * tl.load(OLD_M + row) + .15 * norm
+    v = .99999 * tl.load(OLD_V + row) + .00001 * (norm * norm)
+    scale = tl.div_rn(tl.div_rn(m, bc1), tl.sqrt_rn(tl.div_rn(v, bc2)) + eps)
+    g = tl.load(G + offset, i < n, other=0.)
+    tl.store(G + offset, tl.where(norm > 0., tl.div_rn(g, norm) * scale, g), i < n)
+    if tile == 0:
+        tl.store(NEW_M + row, m)
+        tl.store(NEW_V + row, v)
+
+
+def stable_spam(rows, history, step, eps):
+    """Read private or borrowed storage-precision rows, write private FP32 rows."""
+    count, n = rows.shape
+    block = min(BLOCK, triton.next_power_of_2(n))
+    tiles = triton.cdiv(n, block)
+    grid = (tiles, count)
+    part = torch.empty((count, tiles), dtype=torch.float32, device=rows.device)
+    out = torch.empty_like(rows, dtype=torch.float32)
+    m_max, m_norm, v_norm = (torch.empty_like(v) for v in history)
+    _spam_max[grid](rows, part, n, tiles, block)
+    maxima = part.view(-1) if tiles == 1 else part.amax(1)
+    _spam_clip[grid](rows, out, maxima, history[0], m_max, n, 1. - .999 ** step,
+                     block, enable_fp_fusion=False)
+    # Reuse PyTorch's FP32 L2 reduction order. A small difference here can
+    # change a cautious sign after six Newton-Schulz iterations.
+    norms = torch.linalg.vector_norm(out, dim=1)
+    _spam_normalize[grid](out, norms, history[1], history[2], m_norm, v_norm, n,
+                          1. - .85 ** step, 1. - .99999 ** step, eps, block,
+                          enable_fp_fusion=False)
+    return out, m_max, m_norm, v_norm
+
+
+@triton.jit
 def _store_value(target, offsets, value, valid, noise):
     if target.dtype.element_ty == tl.bfloat16:
         # Same PyTorch random words and bit truncation as copy_stochastic_.

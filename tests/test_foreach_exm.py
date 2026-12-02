@@ -2,7 +2,9 @@
 
 Full-shape timing: python -m testing.bench_foreach_exm --count-dispatch
 """
-from types import SimpleNamespace
+from contextlib import contextmanager, nullcontext
+from types import MethodType, SimpleNamespace
+import weakref
 from unittest.mock import Mock
 
 import pytest
@@ -57,14 +59,14 @@ def test_ten_step_moss_parity(dtype, storage, wd, monkeypatch):
         for p, q in zip(params, refs):
             diff = (p.float() - q.float()).abs().max().item()
             maxima['weights'] = max(maxima['weights'], diff)
-            assert diff < (1e-5 if dtype == torch.float32 else 1e-3)
+            assert diff < (1e-6 if dtype == torch.float32 else 1e-5)
             assert fast.state[p].keys() == scalar.state[q].keys()
             for key, value in fast.state[p].items():
                 ref = scalar.state[q][key]
                 assert value.dtype == ref.dtype and value.shape == ref.shape
                 diff = (value.float() - ref.float()).abs().max().item()
                 maxima['state'] = max(maxima['state'], diff)
-                assert diff < (1e-3 if value.dtype == torch.bfloat16 else 1e-5), key
+                assert diff < (1e-5 if value.dtype == torch.bfloat16 else 1e-6), key
     assert any(len(call.args[0]) > 1 for call in observed.call_args_list)
     print(f'{dtype=} {storage=} {wd=} {maxima=}')
 
@@ -73,9 +75,10 @@ def test_ten_step_moss_parity(dtype, storage, wd, monkeypatch):
                                           (torch.bfloat16, torch.float32),
                                           (torch.bfloat16, torch.bfloat16)])
 @pytest.mark.parametrize('save_fast', [True, False])
-def test_rawr_resume_after_five_updates_with_pending_gradient(tmp_path, dtype, storage, save_fast):
+def test_rawr_resume_after_five_updates_with_pending_gradient(tmp_path, dtype, storage, save_fast,
+                                                             gpu_fraction=0.):
     torch.manual_seed(493)
-    opts = dict(weight_decay=.01, state_storage_dtype=storage)
+    opts = dict(weight_decay=.01, state_storage_dtype=storage, state_storage_gpu_fraction=gpu_fraction)
     schedule = dict(warmup_steps=2, first_cycle_max_steps=7, d=.9, gamma=.9, min_lr=1e-6)
     accumulation = SimpleNamespace(gradient_accumulation_steps=2, gradient_accumulation=1)
     params = parameters(dtype)
@@ -213,6 +216,215 @@ def test_sparse_keeps_scalar_error():
     p.grad = torch.sparse_coo_tensor([[1]], [2.], (3,))
     with pytest.raises(NoSparseGradientError):
         optimizer([p]).step()
+
+
+@contextmanager
+def _cpu_cuda_storage(monkeypatch, placed, pins):
+    """Virtualize placement only while the real optimizer runs. Math stays on CPU."""
+    cuda, cpu = torch.device("cuda:0"), torch.device("cpu")
+    device, to = torch.Tensor.device, torch.Tensor.to
+    empty_like, zeros_like, empty = torch.empty_like, torch.zeros_like, torch.empty
+
+    def allocate(factory, p, **kw):
+        target = kw["device"]
+        pinned = kw.pop("pin_memory", False)
+        value = factory(p, **dict(kw, device=cpu))
+        if target == cuda:
+            placed[id(value)] = value
+        if pinned:
+            pins[id(value)] = value
+        return value
+
+    def pin(value):
+        pins[id(value)] = value
+        return value
+
+    def move(t, *args, **kw):
+        if args and isinstance(args[0], torch.device) and args[0] == cuda:
+            args = (cpu, *args[1:])
+        if kw.get("device") == cuda:
+            kw["device"] = cpu
+        return to(t, *args, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.Tensor, "device", property(lambda t: cuda if id(t) in placed else device.__get__(t)))
+        mp.setattr(torch.Tensor, "is_cuda", property(lambda t: id(t) in placed))
+        mp.setattr(torch.Tensor, "is_pinned", lambda t: id(t) in pins)
+        mp.setattr(torch.Tensor, "to", move)
+        mp.setattr(torch.Tensor, "pin_memory", pin)
+        mp.setattr(torch, "empty_like", lambda *a, **kw: allocate(empty_like, *a, **kw))
+        mp.setattr(torch, "zeros_like", lambda *a, **kw: allocate(zeros_like, *a, **kw))
+        mp.setattr(torch, "empty", lambda *a, **kw: empty(*a, **dict(kw, device=cpu)))
+        mp.setattr(torch.cuda, "is_available", lambda: True)
+        mp.setattr(torch.cuda, "current_stream", lambda device: Mock())
+        mp.setattr(torch.cuda, "Stream", lambda **kw: Mock())
+        mp.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+        yield
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_hybrid_pending_gradient_resume(tmp_path, monkeypatch, dtype):
+    factory = optimizer
+    runs = []
+
+    def virtual_optimizer(params, **options):
+        placed = weakref.WeakValueDictionary({id(p): p for p in params})
+        pins = weakref.WeakValueDictionary()
+        opt = factory(params, **options)
+        opt._triton_backend = lambda *_: None
+        step, load = opt.step, opt.load_state_dict
+
+        def run(fn, *args, **kw):
+            with _cpu_cuda_storage(monkeypatch, placed, pins):
+                return fn(*args, **kw)
+
+        def checked_step(self, *a, **kw):
+            device = torch.device("cuda:0")
+            copy = opt._copy_streams.get(device)
+            previous = copy.record_event.return_value.synchronize.call_count if copy else 0
+            result = run(step, *a, **kw)
+            done = opt._step_events[device]
+            assert done.synchronize.call_count == previous + 1
+            opt._copy_streams[device].synchronize.assert_not_called()
+            return result
+
+        opt.step = MethodType(checked_step, opt)
+        opt.load_state_dict = lambda *a, **kw: run(load, *a, **kw)
+        runs.append((opt, placed, pins))
+        return opt
+
+    monkeypatch.setitem(globals(), "optimizer", virtual_optimizer)
+    test_rawr_resume_after_five_updates_with_pending_gradient(tmp_path, dtype, dtype, True, gpu_fraction=.5)
+    for opt, placed, pins in runs:
+        params = opt.param_groups[0]["params"]
+        assert 0 < sum(p.numel() for p in opt._resident) <= .5 * sum(p.numel() for p in params)
+        for p in params:
+            registry = placed if p in opt._resident else pins
+            assert all(id(opt.state[p][k]) in registry for k in ("exp_avg", "exp_avg_sq"))
+        assert "state_storage_gpu_fraction" not in opt.state_dict()["param_groups"][0]
+
+
+def test_pin_failure_falls_back_as_a_pair(monkeypatch):
+    p = torch.nn.Parameter(torch.randn(3))
+    opt = optimizer([p])
+    zeros = torch.zeros_like
+
+    def no_pin(*args, **kw):
+        if kw.get("pin_memory"):
+            raise RuntimeError("pin allocation unavailable")
+        return zeros(*args, **kw)
+
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t is p))
+    monkeypatch.setattr(torch, "zeros_like", no_pin)
+    state = opt._moments(p, True)
+    assert all(v.device.type == "cpu" and not v.is_pinned() and v.count_nonzero() == 0 for v in state.values())
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_hybrid_matches_all_host_and_loads_old_state(monkeypatch, dtype):
+    torch.manual_seed(81)
+    ps = parameters(dtype)
+    qs = [torch.nn.Parameter(p.detach().clone()) for p in ps]
+    with monkeypatch.context() as mp:
+        mp.setenv("AITK_EXM_OPT_V2", "0")
+        mp.setenv("AITK_EXM_GPU_STATE_FRACTION", ".5")
+        old = optimizer(qs, state_storage_dtype=dtype)
+    hybrid = optimizer(ps, state_storage_gpu_fraction=.5, state_storage_dtype=dtype)
+    placed = weakref.WeakValueDictionary({id(p): p for p in ps + qs})
+    pins = weakref.WeakValueDictionary()
+    hybrid._triton_backend = old._triton_backend = lambda *_: None
+    for step in range(10):
+        for p, q in zip(ps, qs):
+            p.grad = torch.randn_like(p)
+            q.grad = p.grad.clone()
+        with _cpu_cuda_storage(monkeypatch, placed, pins):
+            rng = torch.get_rng_state()
+            old.step()
+            end = torch.get_rng_state()
+            torch.set_rng_state(rng)
+            hybrid.step()
+            assert torch.equal(end, torch.get_rng_state())
+            if step == 4:
+                hybrid.load_state_dict(old.state_dict())
+        a, b = hybrid.state_dict(), old.state_dict()
+        assert a["param_groups"] == b["param_groups"] and not old._resident
+        for i, (p, q) in enumerate(zip(ps, qs)):
+            assert torch.equal(p, q)
+            assert a["state"][i].keys() == b["state"][i].keys()
+            assert all(torch.equal(v, b["state"][i][k]) for k, v in a["state"][i].items())
+            assert id(hybrid.state[p]["exp_avg"]) in (placed if p in hybrid._resident else pins)
+            assert id(old.state[q]["exp_avg"]) in pins
+
+
+def test_double_buffer_overlap_dependencies_and_last_write(monkeypatch):
+    from training_extras.vendor.LoraEasyCustomOptimizer.ademamix import _MomentPipeline
+
+    class Event:
+        def __init__(self, dependencies=(), action=None):
+            self.dependencies, self.action = dependencies, action
+            self.complete = False
+
+        def run(self):
+            if not self.complete:
+                for event in self.dependencies:
+                    event.run()
+                if self.action:
+                    self.action()
+                self.complete = True
+
+        def follows(self, event):
+            return self is event or any(dep.follows(event) for dep in self.dependencies)
+
+    class Stream:
+        def __init__(self):
+            self.tail = Event()
+
+        def enqueue(self, action):
+            self.tail = Event((self.tail,), action)
+            return self.tail
+
+        def wait_event(self, event):
+            self.tail = Event((self.tail, event))
+
+        def wait_stream(self, other):
+            self.wait_event(other.tail)
+
+        def record_event(self):
+            return self.tail
+
+    compute, copy = Stream(), Stream()
+    pipe = _MomentPipeline(torch.device("cpu"), compute, copy)
+    states = [dict(exp_avg=torch.tensor([i]), exp_avg_sq=torch.tensor([i])) for i in range(3)]
+    pinned = {id(v) for s in states for v in s.values()}
+    real_copy = torch.Tensor.copy_
+    uploads, downloads = [], []
+
+    def deferred(dst, src, *, non_blocking):
+        assert non_blocking
+        event = copy.enqueue(lambda: real_copy(dst, src))
+        (downloads if id(dst) in pinned else uploads).append(event)
+        return dst
+
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda t: id(t) in pinned)
+    monkeypatch.setattr(torch.Tensor, "copy_", deferred)
+    computations, buffers = [], []
+    for i in (0, 1, 2, 2):  # repeated tensor must observe its pending write
+        staged, transfers = pipe.prepare([states[i]])
+        buffers.append(staged[0]["exp_avg"].data_ptr())
+        computations.append(compute.enqueue(lambda s=staged[0]: [v.add_(10) for v in s.values()]))
+        pipe.updated(transfers)
+    join = pipe.finish()
+    assert buffers[0] == buffers[2] and buffers[1] == buffers[3] and buffers[0] != buffers[1]
+    assert not uploads[2].follows(computations[0])  # H1 can overlap C0
+    assert not computations[1].follows(downloads[0])  # D0 can overlap C1
+    assert uploads[4].follows(downloads[1])  # slot 0 is safe to reuse
+    assert uploads[6].follows(downloads[5])  # repeated host pair
+    assert all(computations[i].follows(uploads[i * 2 + 1]) for i in range(4))
+    assert all(downloads[i * 2].follows(computations[i]) for i in range(4))
+    assert all(not event.complete and join.follows(event) for event in downloads)
+    join.run()
+    assert [[v.item() for v in s.values()] for s in states] == [[10, 10], [11, 11], [22, 22]]
 
 
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
