@@ -117,7 +117,7 @@ def test_writer_failure_propagates_before_another_save_or_prune(tmp_path, monkey
         t._async_saver.close()
 
 
-@pytest.mark.parametrize('available', [1, 8 * 2**30 - 1])
+@pytest.mark.parametrize('available', [0, 1])
 def test_low_ram_saves_synchronously(job, tmp_path, monkeypatch, capsys, available):
     monkeypatch.setattr(psutil, 'virtual_memory', lambda: SimpleNamespace(available=available))
     periodic(job, 10)
@@ -130,7 +130,7 @@ def test_ram_gate_accounts_for_optimizer_bytes(job, monkeypatch, capsys):
     # Stop at the synchronous writer; serializing this synthetic view would materialize it.
     p = next(job.network.parameters())
     job.optimizer.state[p]['moment'] = torch.zeros(1).expand(2**30)
-    monkeypatch.setattr(psutil, 'virtual_memory', lambda: SimpleNamespace(available=9 * 2**30))
+    monkeypatch.setattr(psutil, 'virtual_memory', lambda: SimpleNamespace(available=3 * 2**30))
     monkeypatch.setattr(rc, 'atomic_save', lambda *args: None)
     periodic(job, 4)
     assert 'Saving synchronously' in capsys.readouterr().out
@@ -237,7 +237,7 @@ def test_failed_partial_model_write_keeps_existing_file_and_removes_temp(job, tm
     assert set(tmp_path.iterdir()) == files
 
 
-@pytest.mark.parametrize('boundary', ['final', 'hub-enabled periodic', 'publish', 'manual', 'opt-out', 'sample'])
+@pytest.mark.parametrize('boundary', ['final', 'hub-enabled periodic', 'publish', 'manual', 'opt-out', 'sample', 'prune'])
 def test_synchronous_boundaries_drain(job, tmp_path, monkeypatch, boundary):
     started, release, finished = delayed_disk(monkeypatch)
     periodic(job, 1)
@@ -251,6 +251,8 @@ def test_synchronous_boundaries_drain(job, tmp_path, monkeypatch, boundary):
     elif boundary == 'sample':
         with pytest.raises(AttributeError, match='sample_config'):
             job.sample(2)
+    elif boundary == 'prune':
+        assert job.clean_up_saves() == str(tmp_path / 'run_000000001.safetensors')
     elif boundary == 'final':
         job.save()
         assert (tmp_path / 'run.safetensors').exists()
@@ -399,14 +401,18 @@ def test_rawr_async_interruption_and_exact_next_update(tmp_path, monkeypatch, fa
         monkeypatch.setattr(rawr_pair, '_write_manifest', fail)
     else:
         original = rawr_pair._publish
-        def fail_alias(source, target, *args):
+        def fail_alias(source, target, *args, **kwargs):
             if target.endswith('tiny_000000001.safetensors'):
                 fail()
-            return original(source, target, *args)
+            return original(source, target, *args, **kwargs)
         monkeypatch.setattr(rawr_pair, '_publish', fail_alias)
     periodic(t, 1)
-    with pytest.raises(OSError, match='injected interruption'):
-        t._async_saver.close()
+    if failure == 'public alias':
+        with pytest.warns(RuntimeWarning, match='pair committed'):
+            t._async_saver.close()
+    else:
+        with pytest.raises(OSError, match='injected interruption'):
+            t._async_saver.close()
     selected = rawr_pair.select(str(tmp_path), 'tiny')
     assert (tmp_path / 'tiny_000000000.safetensors').exists()
     if failure == 'public alias':

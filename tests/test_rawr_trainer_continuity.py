@@ -178,7 +178,7 @@ def test_actual_save_keeps_previous_optimizer_on_interrupted_write(tmp_path, mon
     else:
         def fail_replace(*args):
             raise OSError('injected rename failure')
-        monkeypatch.setattr(rc.os, 'replace', fail_replace)
+        monkeypatch.setattr(rc, 'durable_replace', fail_replace)
     with pytest.raises(RuntimeError, match='Could not save RAWR'):
         f.save(0)
     assert path.read_bytes() == previous

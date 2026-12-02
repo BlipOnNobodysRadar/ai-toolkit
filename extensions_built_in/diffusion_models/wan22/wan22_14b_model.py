@@ -23,7 +23,7 @@ from toolkit.data_transfer_object.data_loader import DataLoaderBatchDTO
 from torchvision.transforms import functional as TF
 
 from toolkit.metadata import get_meta_for_safetensors
-from toolkit.lora_scalar_export import write_folded_sibling
+from toolkit.lora_scalar_export import previous_source, write_folded_sibling
 from toolkit.models.wan21.wan21 import Wan21
 from .wan22_5b_model import (
     scheduler_config,
@@ -447,21 +447,16 @@ class Wan2214bModel(Wan21):
                 low_noise_lora[new_key] = state_dict[key]
 
         # loras have either LORA_MODEL_NAME_000005000.safetensors or LORA_MODEL_NAME.safetensors
-        if len(high_noise_lora.keys()) > 0:
-            # save the high noise LoRA
-            high_noise_lora_path = output_path.replace(
-                ".safetensors", "_high_noise.safetensors"
-            )
-            save_file(high_noise_lora, high_noise_lora_path, metadata=metadata)
-            write_folded_sibling(high_noise_lora_path, high_noise_lora, metadata)
-
-        if len(low_noise_lora.keys()) > 0:
-            # save the low noise LoRA
-            low_noise_lora_path = output_path.replace(
-                ".safetensors", "_low_noise.safetensors"
-            )
-            save_file(low_noise_lora, low_noise_lora_path, metadata=metadata)
-            write_folded_sibling(low_noise_lora_path, low_noise_lora, metadata)
+        exports = []
+        stem = os.path.splitext(output_path)[0]
+        for suffix, weights in (('_high_noise', high_noise_lora), ('_low_noise', low_noise_lora)):
+            if weights:
+                path = stem + suffix + '.safetensors'
+                previous = previous_source(path)
+                save_file(weights, path, metadata=metadata)
+                exports.append((path, weights, previous))
+        for path, weights, previous in exports:
+            write_folded_sibling(path, weights, metadata, previous)
 
     def load_lora(self, file: str):
         # if it doesnt have high_noise or low_noise, it is a combo LoRA

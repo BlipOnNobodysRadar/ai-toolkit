@@ -1,3 +1,4 @@
+import copy
 import json
 import math
 import os
@@ -14,7 +15,7 @@ from tqdm import tqdm
 from toolkit.config_modules import NetworkConfig
 from toolkit.lorm import extract_conv, extract_linear, count_parameters
 from toolkit.metadata import add_model_hash_to_meta
-from toolkit.lora_scalar_export import write_folded_sibling
+from toolkit.lora_scalar_export import defer_sibling, previous_source, write_folded_sibling
 from toolkit.paths import KEYMAPS_ROOT
 from toolkit.saving import get_lora_keymap_from_model_keymap
 from optimum.quanto import QBytesTensor
@@ -374,6 +375,15 @@ class ToolkitModuleMixin:
             lx = self.dropout(lx)
         elif self.dropout is not None and self.training:
             lx = torch.nn.functional.dropout(lx, p=self.dropout)
+        # Scaling the bottleneck changes the FP16 backward intermediate. A finite
+        # post-up gradient can overflow before it reaches the scalar or down factor.
+        if hasattr(self, 'scalar') or (lx.dtype == torch.float16 and not (self._unit_rank_scale and self._unit_multiplier)):
+            lx = self._lora_up_in(lx, compute_dtype)
+            if hasattr(self, 'scalar'):
+                lx = lx * self.scalar.to(device=lx.device, dtype=lx.dtype, non_blocking=True)
+            lx = lx * self._runtime_scale
+            lx = lx * network.torch_multiplier[0].to(lx.device)
+            return org_forwarded + lx.to(org_forwarded.dtype)
         if not self._unit_rank_scale:
             scale = self._runtime_scale
             if not self._unit_multiplier:
@@ -382,8 +392,6 @@ class ToolkitModuleMixin:
                 scale = scale * network.torch_multiplier[0].to(lx.device)
             lx = lx * scale
         if isinstance(up, nn.Linear):
-            if hasattr(self, 'scalar'):
-                lx = lx * self.scalar.to(device=lx.device, dtype=lx.dtype, non_blocking=True)
             weight = up.weight if compute_dtype is None else up.weight.to(compute_dtype)
             if (org_forwarded.dtype == lx.dtype == weight.dtype and lx.is_floating_point()
                     and org_forwarded.device == lx.device == weight.device
@@ -396,13 +404,6 @@ class ToolkitModuleMixin:
             # The effective weight may be an explicitly requested compute-dtype copy.
             return org_forwarded + nn.functional.linear(lx, weight).to(org_forwarded.dtype)
         lx = self._lora_up_in(lx, compute_dtype)
-        # handle trainable scaler method locon does
-        if hasattr(self, 'scalar'):
-            # under network layer offloading the scalar is a pinned CPU master
-            # (_cpu_master_parameter_names). The copy can be async: the CPU writes the
-            # master only in optimizer.step, after backward's blocking grad copy to the
-            # host has drained the stream. Any new in-place write must sync first.
-            lx = lx * self.scalar.to(device=lx.device, dtype=lx.dtype, non_blocking=True)
         return org_forwarded + lx.to(org_forwarded.dtype)
 
     def lorm_forward(self: Network, x, *args, **kwargs):
@@ -867,8 +868,12 @@ class ToolkitNetworkMixin:
         metadata = add_model_hash_to_meta(save_dict, metadata)
         # let the model handle the saving
         
+        previous = previous_source(file) if not defer_fold else None
         if self.base_model_ref is not None and hasattr(self.base_model_ref(), 'save_lora'):
             # call the base model save lora method
+            if defer_fold:
+                with defer_sibling():
+                    return self.base_model_ref().save_lora(save_dict, file, metadata)
             save_dict = self.base_model_ref().save_lora(save_dict, file, metadata)
         elif os.path.splitext(file)[1] == ".safetensors":
             from safetensors.torch import save_file
@@ -879,7 +884,7 @@ class ToolkitNetworkMixin:
         if defer_fold:
             # A RAWR writer targets a private slot or a temporary export name.
             return save_dict
-        write_folded_sibling(file, save_dict, metadata)
+        write_folded_sibling(file, save_dict, metadata, previous)
 
     def load_weights(self: Network, file, force_weight_mapping=False):
         # allows us to save and load to and from ldm weights
@@ -1067,20 +1072,15 @@ class ToolkitNetworkMixin:
                 tensor_multiplier = multiplier.clone().detach().to(device, dtype=dtype)
 
             self.torch_multiplier = tensor_multiplier.clone().detach()
-            # a plain float, or a flat list with one repeated value (the trainer's [1.0] * batch),
-            # lets LoRA modules fold the multiplier into their rank-side scale. Tensors, nested
-            # lists and mixed values keep the per-sample path. The source tensor is remembered so
-            # a torch_multiplier assigned directly elsewhere never pairs with a stale value.
+            # A multi-element device tensor remains independently mutable by sample.
             uniform = None
             if isinstance(multiplier, (int, float)) and not isinstance(multiplier, bool):
                 uniform = float(multiplier)
-            elif isinstance(multiplier, list) and len(multiplier) > 0 and all(
-                    isinstance(v, (int, float)) and not isinstance(v, bool) for v in multiplier
-            ) and all(v == multiplier[0] for v in multiplier):
+            elif isinstance(multiplier, list) and len(multiplier) == 1 and isinstance(multiplier[0], (int, float)):
                 uniform = float(multiplier[0])
             self._uniform_multiplier = uniform if uniform and math.isfinite(uniform) else None
             self._uniform_multiplier_src = self.torch_multiplier
-            self._zero_multiplier = None if isinstance(multiplier, torch.Tensor) else multiplier == 0
+            self._zero_multiplier = False if isinstance(multiplier, torch.Tensor) else multiplier == 0
             for module in modules:
                 if module.__class__.__name__ == 'LoRAModule' and isinstance(module, ToolkitModuleMixin):
                     module._update_rank_scale(self._uniform_multiplier)
@@ -1092,11 +1092,30 @@ class ToolkitNetworkMixin:
     @multiplier.setter
     def multiplier(self, value: Union[float, List[float], List[List[float]]]):
         # it takes time to update all the multipliers, so we only do it if the value has changed
-        if self._multiplier == value:
+        if not isinstance(value, torch.Tensor) and not isinstance(self._multiplier, torch.Tensor) and self._multiplier == value:
             return
-        # if we are setting a single value but have a list, keep the list if every item is the same as value
-        self._multiplier = value
-        self._update_torch_multiplier()
+        # Keep the exact previous device object and cached flags. Rebuilding them
+        # in a rollback could hit the same allocation/conversion failure again.
+        missing = object()
+        previous = {key: getattr(self, key, missing) for key in
+                    ('_multiplier', 'torch_multiplier', '_uniform_multiplier', '_uniform_multiplier_src', '_zero_multiplier')}
+        flags = [(module, {key: getattr(module, key, missing) for key in
+                           ('_fold_rank_scale', '_unit_rank_scale', '_unit_multiplier')})
+                 for module in self.get_all_modules() if isinstance(module, ToolkitModuleMixin)]
+        try:
+            self._multiplier = copy.deepcopy(value) if isinstance(value, list) else value
+            self._update_torch_multiplier()
+        except BaseException as primary:
+            for owner, attrs in [(self, previous), *flags]:
+                for key, old in attrs.items():
+                    try:
+                        if old is not missing:
+                            setattr(owner, key, old)
+                        elif hasattr(owner, key):
+                            delattr(owner, key)
+                    except BaseException as rollback:
+                        primary.add_note(f'Could not restore multiplier cache {key}: {rollback!r}')
+            raise
 
     # called when the context manager is entered
     # ie: with network:

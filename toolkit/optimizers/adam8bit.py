@@ -4,7 +4,37 @@ from torch.optim import Optimizer
 from toolkit.optimizers.optimizer_utils import copy_stochastic, Auto8bitTensor, stochastic_grad_accummulation
 from toolkit.optimizers.pending_grads import PendingGradZeroGradMixin
 
-class Adam8bit(PendingGradZeroGradMixin, Optimizer):
+class Auto8bitStateMixin:
+    def state_dict(self):
+        result = super().state_dict()
+        result['state'] = {
+            pid: {key: {'_type': 'Auto8bitTensor', 'state': value.state_dict()}
+                  if isinstance(value, Auto8bitTensor) else value for key, value in entry.items()}
+            for pid, entry in result['state'].items()
+        }
+        return result
+
+    def load_state_dict(self, state_dict):
+        # Let PyTorch validate the groups and cast ordinary state. Quantized
+        # moments must move to the destination device without a dtype cast.
+        ordinary = {}
+        moments = {}
+        for pid, entry in state_dict['state'].items():
+            ordinary[pid] = {}
+            for key, value in entry.items():
+                if isinstance(value, dict) and value.get('_type') == 'Auto8bitTensor':
+                    moments.setdefault(pid, {})[key] = value['state']
+                else:
+                    ordinary[pid][key] = value
+        super().load_state_dict({**state_dict, 'state': ordinary})
+        for saved, live in zip(state_dict['param_groups'], self.param_groups):
+            for pid, param in zip(saved['params'], live['params']):
+                for key, encoded in moments.get(pid, {}).items():
+                    data = encoded['quantized'].to(device=param.device, dtype=torch.int8)
+                    self.state[param][key] = Auto8bitTensor({**encoded, 'quantized': data})
+
+
+class Adam8bit(Auto8bitStateMixin, PendingGradZeroGradMixin, Optimizer):
     """
     Implements Adam optimizer with 8-bit state storage and stochastic rounding.
     
@@ -131,33 +161,9 @@ class Adam8bit(PendingGradZeroGradMixin, Optimizer):
                 state['exp_avg_sq'] = Auto8bitTensor(exp_avg_sq)
                 
                 # Apply stochastic rounding to parameters
-                copy_stochastic(p.data, p_fp32.data)
+                if p.dtype == torch.float32:
+                    p.copy_(p_fp32)
+                else:
+                    copy_stochastic(p.data, p_fp32.data)
 
         return loss
-    
-    def state_dict(self):
-        """Returns the state of the optimizer as a dict."""
-        state_dict = super().state_dict()
-        
-        # Convert Auto8bitTensor objects to regular state dicts
-        for param_id, param_state in state_dict['state'].items():
-            for key, value in param_state.items():
-                if isinstance(value, Auto8bitTensor):
-                    param_state[key] = {
-                        '_type': 'Auto8bitTensor',
-                        'state': value.state_dict()
-                    }
-        
-        return state_dict
-
-    def load_state_dict(self, state_dict):
-        """Loads the optimizer state."""
-        # First, load the basic state
-        super().load_state_dict(state_dict)
-        
-        # Then convert any Auto8bitTensor states back to objects
-        for param_id, param_state in self.state.items():
-            for key, value in param_state.items():
-                if isinstance(value, dict) and value.get('_type') == 'Auto8bitTensor':
-                    param_state[key] = Auto8bitTensor(value['state'])
-

@@ -28,7 +28,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   // find all safetensors files in the job folder
   let files = (await fs.promises.readdir(jobFolder, { withFileTypes: true }))
     .filter(file => {
-      return file.isFile() && file.name.endsWith('.safetensors');
+      return file.isFile() && !file.name.startsWith('.aitk-stage-') && !file.name.startsWith('.aitk-export.') && file.name.endsWith('.safetensors');
     })
     .map(file => {
       return path.join(jobFolder, file.name);

@@ -8,6 +8,7 @@ from pathlib import Path
 import os
 import re
 import traceback
+from contextlib import contextmanager, ExitStack
 from functools import partial
 from typing import Union, List, Optional
 
@@ -83,7 +84,7 @@ from toolkit.util.blended_blur_noise import get_blended_blur_noise
 from toolkit.util.get_model import get_model_class
 from toolkit.basic import flush
 from toolkit import async_saver, checkpoint_identity
-from toolkit.lora_scalar_export import write_folded_sibling
+from toolkit.lora_scalar_export import fold_saved_file, previous_source, remove_owned_sibling
 from toolkit.optimizers import pending_grads
 
 
@@ -568,6 +569,9 @@ class BaseSDTrainProcess(BaseTrainProcess):
         incomplete one included; a newer incomplete one (an interrupted save) stays for the next save to replace."""
         if not self.accelerator.is_main_process:
             return
+        BaseSDTrainProcess.flush_async_saves(self)
+        from training_extras import rawr_pair
+        rawr_pair.recover_ordinary(self.save_root)
         return BaseSDTrainProcess._prune_saves(self.save_root, self.save_config.max_step_saves_to_keep,
                                               BaseSDTrainProcess._save_artifact_kinds(self))
 
@@ -592,11 +596,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     if os.path.isdir(item):
                         shutil.rmtree(item)
                     else:
-                        if kind == 'LoRA' and item.endswith('.safetensors'):
-                            sibling = os.path.splitext(item)[0] + '-comfy.safetensors'
-                            if os.path.isfile(sibling):
-                                os.remove(sibling)
-                        # Keeping the primary until last makes an interrupted sibling removal retryable.
+                        if kind == 'LoRA' and item.endswith('.safetensors') and not remove_owned_sibling(item):
+                            continue  # Retry a locked sibling while its parent still proves ownership.
                         os.remove(item)
                     # see if a yaml file with same name exists
                     yaml_file = os.path.splitext(item)[0] + ".yaml"
@@ -803,11 +804,15 @@ class BaseSDTrainProcess(BaseTrainProcess):
         fused = pending_grads.steps_in_backward(optimizer)
         if fused:
             # a fused optimizer updates each parameter inside backward; the first gradient marks the commit
+            def before_fused_update(grad):
+                if not torch.isfinite(grad).all():
+                    raise FloatingPointError('Non-finite training gradient before fused backward update')
+                mark_update_commit(self, 'a fused backward update')
+
             for group in optimizer.param_groups:
                 for p in group['params']:
                     if p.requires_grad:
-                        handles.append(p.register_hook(
-                            lambda grad: mark_update_commit(self, 'a fused backward update')))
+                        handles.append(p.register_hook(before_fused_update))
         register = getattr(getattr(optimizer, 'optimizer', optimizer), 'register_step_pre_hook', None)
         if register is not None:
             handles.append(register(lambda *args: mark_update_commit(self, 'optimizer.step()')))
@@ -825,6 +830,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
         optimizer.zero_grad(set_to_none=True)
         pending_grads.discard(optimizer)
         self._dpo_metric_totals = None
+        self.additional_logs = {}
         if getattr(self, 'training_extras', None) is not None:
             self.training_extras.edm.zero_grad()
         if self.train_config.gradient_accumulation_steps == -1:
@@ -862,6 +868,14 @@ class BaseSDTrainProcess(BaseTrainProcess):
         self.num_consecutive_oom += 1
         if self.num_consecutive_oom > 3:
             raise RuntimeError("OOM during training step 3 times in a row, aborting training") from oom
+        for managers in list(MemoryManager._cuda_managers.values()):
+            for manager in list(managers):
+                trim = getattr(manager, 'trim_prefetch_on_oom', None)
+                if callable(trim):
+                    try:
+                        trim()
+                    except Exception as exc:
+                        print_acc(f'Could not trim prefetch after OOM: {exc}')
         del oom  # its traceback pins the failed step's activations; release them before flushing
         self._discard_accumulation_window(optimizer)
         self._checkpoint_completed_step = step + 1
@@ -899,13 +913,19 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
     def _load_optimizer_state(self, optimizer, rawr_resume_enabled):
         """Load optimizer.pt (RAWR: the one paired with the selected model). Returns the RAWR capture or None."""
-        from training_extras import rawr_checkpoint
+        from training_extras import rawr_checkpoint, rawr_pair
+        rawr_pair.recover_ordinary(self.save_root)
         rawr_resume = None
         # check if it exists
         optimizer_state_filename = f'optimizer.pt'
         optimizer_state_file_path = os.path.join(self.save_root, optimizer_state_filename)
         if rawr_resume_enabled:
             optimizer_state_file_path = getattr(self, '_rawr_paired_optimizer_path', optimizer_state_file_path)
+        record = getattr(self, '_resume_record', None) or {}
+        stamped = (max(self.step_num, record.get('completed_steps', 0)) > 0
+                   and any(generation for _, generation in record.get('artifacts', ())))
+        if stamped and not os.path.isfile(optimizer_state_file_path):
+            raise RuntimeError(f'Stamped checkpoint requires its matching optimizer.pt: {optimizer_state_file_path}')
         if rawr_resume_enabled and self.step_num > 0 and not os.path.exists(optimizer_state_file_path):
             raise RuntimeError('RAWR resume requires the optimizer.pt paired with the selected model; start a new run for weights-only training')
         if os.path.exists(optimizer_state_file_path):
@@ -921,6 +941,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 if self.network.did_change_weights:
                     # do not load optimizer if the network changed, it will result in
                     # a double state that will oom.
+                    if stamped:
+                        raise ValueError('Changed network shape cannot resume a stamped checkpoint with fresh moments')
                     load_optimizer = False
                     print_acc("The LoRA rank changed since this checkpoint: continuing with fresh optimizer state "
                               "(not an exact continuation)")
@@ -936,8 +958,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 except Exception as e:
                     if rawr_resume_enabled:
                         raise RuntimeError('Could not load RAWR optimizer/scheduler checkpoint; refusing a partial resume') from e
+                    if stamped:
+                        raise RuntimeError('Could not read the optimizer.pt paired with the stamped checkpoint') from e
                     print_acc(f"Failed to load optimizer state from {optimizer_state_file_path}")
                     print_acc(e)
+                if stamped and not isinstance(optimizer_state_dict, dict):
+                    raise RuntimeError('Stamped checkpoint requires a valid optimizer.pt state dictionary')
                 if optimizer_state_dict is not None:
                     # checked before loading: torch maps saved state onto parameters by position only
                     identity = optimizer_state_dict.pop(checkpoint_identity.KEY, None)
@@ -1011,8 +1037,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
             if any(generation is not None for _, generation in record['artifacts']):
                 raise ValueError(f"{path} has no save record (an older version wrote it), so it cannot belong to "
                                  f"{checkpoint}, which has one: that save was probably stopped before its optimizer "
-                                 f"state was written. Move {path} out of the folder to continue with fresh optimizer "
-                                 f"state, or restore the checkpoint it was saved with")
+                                 f"state was written. Restore the optimizer saved with this checkpoint")
             print_acc(f"Legacy optimizer state: {path} does not record which checkpoint and parameters it belongs to, "
                       f"so pairing it with {checkpoint} cannot be verified. Resuming, but not certified as an exact "
                       f"continuation; the next save records it")
@@ -1136,11 +1161,10 @@ class BaseSDTrainProcess(BaseTrainProcess):
         rawr_pair_save = rawr_pair.begin(self)
         # the EMA weights are installed only while saving, also when the save fails (docs/STATE_MACHINES.md, P-04)
         ema_was_training = self.ema is not None and self.ema._is_train_mode
-        if self.ema is not None:
-            # always save params as ema
-            self.ema.eval()
         give_back = [self.ema.train] if ema_was_training else []
         try:
+            if self.ema is not None:
+                self.ema.eval()
             # through the class: callers (and tests) may run save() unbound on a trainer-like namespace
             BaseSDTrainProcess._save_checkpoint(self, step, rawr_pair_save)
         except BaseException as primary:
@@ -1166,6 +1190,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
     def _optimizer_state_for_save(self):
         try:
             return unwrap_model(self.optimizer).state_dict()
+        except MemoryError:
+            raise
         except Exception:
             return self.optimizer.state_dict()
 
@@ -1191,6 +1217,19 @@ class BaseSDTrainProcess(BaseTrainProcess):
             state_dict['aitk_merge_restart'] = [p.detach().cpu() for p in self.network.restart_params()]
         return state_dict
 
+    @staticmethod
+    @contextmanager
+    def _save_multiplier(network):
+        previous = network.multiplier
+        restore = [lambda: setattr(network, 'multiplier', previous)]
+        try:
+            network.multiplier = 1.0
+            yield previous
+        except BaseException as primary:
+            sampling_state.settle(restore, primary, 'the training multiplier')
+            raise
+        sampling_state.settle(restore)
+
     def _queue_periodic_lora(self, step, pair, path, name, metadata, checkpoint_step, generation):
         if (step is None or not getattr(self, '_periodic_save', False)
                 or os.environ.get('AITK_ASYNC_SAVE', '1') == '0'
@@ -1209,39 +1248,67 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 or getattr(self.post_save_hook, '__func__', None) is not BaseSDTrainProcess.post_save_hook
                 or getattr(self.clean_up_saves, '__func__', None) is not BaseSDTrainProcess.clean_up_saves):
             return False
+        try:
+            snapshot = BaseSDTrainProcess._snapshot_periodic_lora(self, pair, path, name, metadata, checkpoint_step, generation)
+        except MemoryError as error:
+            print_acc(f'Saving synchronously after host snapshot allocation failed: {error}')
+            # Leave the exception scope before retrying so its traceback releases partial copies.
+            snapshot = None
+        if snapshot is None:
+            return False
+        prune = partial(BaseSDTrainProcess._prune_saves, self.save_root, self.save_config.max_step_saves_to_keep,
+                        BaseSDTrainProcess._save_artifact_kinds(self), path)
+        writer = getattr(self, '_async_saver', None)
+        if writer is None:
+            self._async_saver = writer = async_saver.AsyncCheckpointWriter()
+        writer.submit(snapshot, prune)
+        return True
+
+    def _snapshot_periodic_lora(self, pair, path, name, metadata, checkpoint_step, generation):
         dtype = get_torch_dtype(self.save_config.dtype)
         state = BaseSDTrainProcess._optimizer_state_for_save(self) if self.optimizer is not None else None
         params = list(self.network.parameters()) + list(self.network.buffers())
         export_size = sum(p.numel() for p in params) * dtype.itemsize
-        estimate = export_size + async_saver.tensor_bytes(state)
+        model = self.network.base_model_ref() if self.network.base_model_ref is not None else None
+        # MOSS exports each shared QKV down factor/alpha three times. Use the
+        # conversion contract before taking copies (serialized names may be remapped).
+        shared = tuple(getattr(model, '_QKV_SHARED', ()))
+        shared_params = [v for k, v in self.network.state_dict().items() if k.endswith(shared)] if shared else []
+        converted_size = export_size + 2 * sum(v.numel() for v in shared_params) * dtype.itemsize
+        # Conversion source, owned converted export and serialization/hash workspace.
+        required = export_size + 3 * converted_size + async_saver.tensor_bytes(state)
         if pair is not None:
-            # Training precision model plus possibly a full unfinished accumulation window.
-            estimate += async_saver.tensor_bytes(params)
-            estimate += sum(async_saver.tensor_bytes(g['params']) for g in self.optimizer.param_groups)
+            native_size = async_saver.tensor_bytes(params)
+            converted_native = native_size + 2 * async_saver.tensor_bytes(shared_params)
+            required += native_size + 3 * converted_native
+            required += sum(async_saver.tensor_bytes(g['params']) for g in self.optimizer.param_groups)
         if self.ema is not None:
-            estimate += 2 * async_saver.tensor_bytes(self.ema.shadow_params)
+            required += 2 * async_saver.tensor_bytes(self.ema.shadow_params)
         available = async_saver.available_ram()
-        required = max(8 * 2**30, (5 * estimate + 1) // 2)
         if available < required:
             print_acc(f"Saving synchronously: {available / 2**30:.1f} GiB host RAM available, "
                       f"{required / 2**30:.1f} GiB required for async save")
-            return False
-        previous = self.network.multiplier
-        self.network.multiplier = 1.0
+            return None
         resume_weights = None
-        try:
+        with BaseSDTrainProcess._save_multiplier(self.network) as previous:
+            unit = isinstance(previous, (int, float)) and previous == 1.0
             if pair is None:
                 weights = self.network.get_state_dict(dtype=dtype)
-            elif previous == 1.0:
+            elif unit:
                 resume_weights, weights = self.network.get_pair_state_dicts(dtype)
             else:
                 resume_weights = self.network.get_state_dict(dtype=None)
-        finally:
-            self.network.multiplier = previous
-        if pair is not None and previous != 1.0:
+        if pair is not None and not unit:
             # An extension can consult the restored multiplier during public export conversion.
             weights = self.network.get_state_dict(dtype=dtype)
         if self.network.base_model_ref is not None:
+            # External hooks can inject or expand tensors beyond the parameter-based estimate.
+            remaining = async_saver.tensor_bytes(weights) + async_saver.tensor_bytes(state)
+            if resume_weights is not weights:
+                remaining += async_saver.tensor_bytes(resume_weights)
+            if remaining > async_saver.available_ram():
+                print_acc('Saving synchronously: converted LoRA exceeds remaining host RAM')
+                return None
             # The built-in conversion owns its CPU storage. Reestablish ownership after external model hooks.
             shared_precision = resume_weights is weights
             weights = async_saver.own_converted_weights(weights)
@@ -1253,19 +1320,18 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     self, checkpoint_step, generation, {}, state))
             except async_saver.UnsupportedSnapshot as error:
                 print_acc(f"Saving synchronously: {error}")
-                return False
-        snapshot = async_saver.CheckpointSnapshot(self.save_root, name, path, checkpoint_step, metadata,
+                return None
+        return async_saver.CheckpointSnapshot(self.save_root, name, path, checkpoint_step, metadata,
                                                   weights, state, pair, resume_weights)
-        prune = partial(BaseSDTrainProcess._prune_saves, self.save_root, self.save_config.max_step_saves_to_keep,
-                        BaseSDTrainProcess._save_artifact_kinds(self), path)
-        writer = getattr(self, '_async_saver', None)
-        if writer is None:
-            self._async_saver = writer = async_saver.AsyncCheckpointWriter()
-        writer.submit(snapshot, prune)
-        return True
 
     def _save_checkpoint(self, step, rawr_pair_save):
+        with ExitStack() as cleanup:
+            BaseSDTrainProcess._write_checkpoint(self, step, rawr_pair_save, cleanup)
+
+    def _write_checkpoint(self, step, rawr_pair_save, cleanup):
         from training_extras import rawr_pair
+        stage = None
+        folds = {}
         rawr_model_alias = None
         rawr_model_export = None
         flush()
@@ -1321,32 +1387,31 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 if BaseSDTrainProcess._queue_periodic_lora(
                         self, step, rawr_pair_save, file_path, lora_name, save_meta, checkpoint_step, resume_generation):
                     return
-                save_options = {}
+                toolkit_writer = getattr(self.network.save_weights, '__func__', None) is ToolkitNetworkMixin.save_weights
+                raw_paths = [os.path.splitext(file_path)[0] + suffix + '.safetensors'
+                             for suffix in BaseSDTrainProcess._lora_save_suffixes(self)]
+                if toolkit_writer:
+                    folds = {path: previous_source(path) for path in raw_paths}
+                save_options = {'defer_fold': True} if toolkit_writer else {}
                 if rawr_pair_save is not None:
                     rawr_model_alias = file_path
                     file_path = rawr_pair_save['model']
-                    if getattr(self.network.save_weights, '__func__', None) is ToolkitNetworkMixin.save_weights:
-                        save_options['defer_fold'] = True
-                prev_multiplier = self.network.multiplier
-                self.network.multiplier = 1.0
-                try:
-                    # if we are doing embedding training as well, add that
+                elif (self.optimizer is not None and self.embedding is None and self.decorator is None
+                      and not (self.adapter is not None and self.adapter_config.train) and not self.snr_gos):
+                    stage = cleanup.enter_context(rawr_pair.ordinary_stage(self.save_root))
+                    file_path = os.path.join(stage, os.path.basename(file_path))
+                with BaseSDTrainProcess._save_multiplier(self.network):
                     embedding_dict = self.embedding.state_dict() if self.embedding else None
-                    self.network.save_weights(
-                        file_path,
-                        # Preserve training precision in the committed resume pair.
-                        dtype=None if rawr_pair_save is not None else get_torch_dtype(self.save_config.dtype),
-                        metadata=save_meta,
-                        extra_state_dict=embedding_dict, **save_options,
-                    )
-                finally:
-                    self.network.multiplier = prev_multiplier
+                    write_model = partial(self.network.save_weights,
+                                          dtype=None if rawr_pair_save is not None else get_torch_dtype(self.save_config.dtype),
+                                          metadata=save_meta, extra_state_dict=embedding_dict, **save_options)
+                    if rawr_pair_save is not None:
+                        rawr_pair.publish_file(file_path, write_model)
+                    else:
+                        write_model(file_path)
                 if rawr_pair_save is not None:
-                    alias_weights = None
-
                     def rawr_model_export(path):
-                        nonlocal alias_weights
-                        alias_weights = self.network.save_weights(
+                        self.network.save_weights(
                             path, dtype=get_torch_dtype(self.save_config.dtype),
                             metadata=save_meta, extra_state_dict=embedding_dict, **save_options)
                 # if we have an embedding as well, pair it with the network
@@ -1494,7 +1559,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
             with open(path_to_save, 'w') as f:
                 json.dump(json_data, f, indent=4)
         
-        print_acc(f"Saved checkpoint to {file_path}")
+        if stage is None:
+            print_acc(f"Saved checkpoint to {file_path}")
 
         # save optimizer
         optimizer_failed = False
@@ -1509,18 +1575,22 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     if getattr(self, 'training_extras', None) is not None:
                         # The auxiliary loss state (EDM2 etc.) belongs to the same step as the pair; commit hashes it.
                         rawr_extras = rawr_pair.extras_path(rawr_pair_save)
-                        self.training_extras.checkpoint(rawr_extras, curve_dir=self.save_root,
-                                                        step=self.meta['training_info']['completed_steps'])
+                        rawr_pair.publish_file(rawr_extras, partial(
+                            self.training_extras.checkpoint, curve_dir=self.save_root,
+                            step=self.meta['training_info']['completed_steps']))
                     published = rawr_pair.commit(self.save_root, rawr_pair_save, state_dict,
                                                  rawr_model_alias, lora_name, checkpoint_step, rawr_model_export,
                                                  extras=rawr_extras)
-                    if published:
-                        write_folded_sibling(rawr_model_alias, alias_weights, save_meta)
+                    if not published:
+                        folds.clear()
                 else:
                     # Write a new file and swap the name, never rewrite in place: an interrupted save keeps the
                     # previous optimizer.pt, and in a folder that once held RAWR pairs optimizer.pt may be a hard
                     # link to a committed slot (rawr_pair._hard_link), which an in-place write would corrupt.
-                    rawr_checkpoint.atomic_save(state_dict, file_path)
+                    rawr_checkpoint.atomic_save(state_dict, os.path.join(stage, filename) if stage else file_path)
+                    if stage:
+                        rawr_pair.commit_ordinary(self.save_root, stage, [os.path.basename(path) for path in raw_paths])
+                        print_acc(f'Saved checkpoint to {self.save_root}')
                 print_acc(f"Saved optimizer to {file_path}")
             except Exception as e:
                 if getattr(self, '_rawr_checkpoint_config', None) is not None:
@@ -1539,6 +1609,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
             # pair with it (OPUS-RES-02). The next successful save prunes.
             print_acc("Keeping older saves: this save's optimizer state was not written")
         else:
+            for raw_path, previous in folds.items():
+                fold_saved_file(raw_path, previous)
             self.clean_up_saves()
         self.post_save_hook(file_path)
 
@@ -1663,6 +1735,9 @@ class BaseSDTrainProcess(BaseTrainProcess):
         if name == None:
             name = self.job.name
         from training_extras import rawr_checkpoint, rawr_pair
+        if getattr(getattr(self, 'accelerator', None), 'is_main_process', True):
+            BaseSDTrainProcess.flush_async_saves(self)
+            rawr_pair.recover_ordinary(self.save_root)
         if rawr_checkpoint.is_rawr_name(getattr(self.train_config, 'lr_scheduler', None)) and not post:
             selected = rawr_pair.select(self.save_root, name)
             if selected is not None:
@@ -1738,6 +1813,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
         record = getattr(self, '_resume_record', None)
         if record is None:
             record = self._resume_record = {'path': path, 'artifacts': []}
+        info = (meta or {}).get('training_info', {})
+        record['completed_steps'] = max(record.get('completed_steps', 0), info.get('completed_steps', info.get('step', 0)))
         generation = (meta or {}).get(checkpoint_identity.META_GENERATION)
         record['artifacts'].append((path, generation if isinstance(generation, str) else None))
 
@@ -1882,14 +1959,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
     def get_sigmas(self, timesteps, n_dim=4, dtype=torch.float32):
         sigmas = self.sd.noise_scheduler.sigmas.to(device=self.device, dtype=dtype)
         schedule_timesteps = self.sd.noise_scheduler.timesteps.to(self.device)
-        timesteps = timesteps.to(self.device)
+        timesteps = timesteps.to(device=self.device, dtype=schedule_timesteps.dtype)
 
         matches = timesteps.reshape(-1, 1) == schedule_timesteps
         unique = (matches.sum(dim=1) == 1).all()
         message = "Each training timestep must match exactly one sigma"
-        if matches.is_cuda:
-            torch._assert_async(unique, message)
-        elif not unique:
+        if not unique.item():
             raise RuntimeError(message)
         sigma = sigmas.index_select(0, matches.int().argmax(dim=1)).flatten()
         while len(sigma.shape) < n_dim:
@@ -2724,13 +2799,14 @@ class BaseSDTrainProcess(BaseTrainProcess):
         finally:
             # the loop's commit observers hold this trainer; an error, KeyboardInterrupt or failed save/sample must
             # not leave them on an optimizer a later job in this process may reuse (docs/STATE_MACHINES.md, R01)
-            try:
-                BaseSDTrainProcess.flush_async_saves(self, close=True)
-            finally:
+            with async_saver.defer_sigint():
                 try:
-                    self._remove_update_commit_observers()
+                    BaseSDTrainProcess.flush_async_saves(self, close=True)
                 finally:
-                    BaseTrainProcess.release_save_root(self)
+                    try:
+                        self._remove_update_commit_observers()
+                    finally:
+                        BaseTrainProcess.release_save_root(self)
 
     def _check_trainer_accumulation_capability(self):
         """Refuse accumulation settings this trainer's hook_train_loop does not implement, before any model loads.
@@ -3779,49 +3855,19 @@ class BaseSDTrainProcess(BaseTrainProcess):
                         if self.progress_bar is not None:
                             self.progress_bar.unpause()
 
-                    if self.logging_config.log_every and self.step_num % self.logging_config.log_every == 0:
-                        with self.timer('log_to_tensorboard'):
-                            # log to tensorboard
-                            if self.accelerator.is_main_process:
-                                if self.writer is not None:
-                                    if loss_dict is not None:
-                                        for key, value in loss_dict.items():
-                                            self.writer.add_scalar(f"{key}", value, self.step_num)
-                                        self.writer.add_scalar(f"lr", learning_rate, self.step_num)
-
-                        if self.accelerator.is_main_process:
-                            # log to logger
-                            self.logger.log({
-                                'learning_rate': learning_rate,
-                            })
-                            if loss_dict is not None:
+                    if log_now and loss_dict is not None:
+                        if log_every and self.writer is not None:
+                            with self.timer('log_to_tensorboard'):
                                 for key, value in loss_dict.items():
-                                    self.logger.log({
-                                        f'loss/{key}': value,
-                                    })
-                            if self.additional_logs is not None:
-                                for key, value in self.additional_logs.items():
-                                    self.logger.log({
-                                        key: value,
-                                    })
-                                self.additional_logs = {}
-                    elif self.logging_config.log_every is None:
-                        if self.accelerator.is_main_process:
-                            # log every step
-                            self.logger.log({
-                                'learning_rate': learning_rate,
-                            })
-                            for key, value in loss_dict.items():
-                                self.logger.log({
-                                    f'loss/{key}': value,
-                                })
-                            if self.additional_logs is not None:
-                                for key, value in self.additional_logs.items():
-                                    self.logger.log({
-                                        key: value,
-                                    })
-                                self.additional_logs = {}
-
+                                    self.writer.add_scalar(key, value, self.step_num)
+                                self.writer.add_scalar('lr', learning_rate, self.step_num)
+                        self.logger.log({'learning_rate': learning_rate})
+                        for key, value in loss_dict.items():
+                            self.logger.log({f'loss/{key}': value})
+                        if self.additional_logs is not None:
+                            for key, value in self.additional_logs.items():
+                                self.logger.log({key: value})
+                            self.additional_logs = {}
 
                     if self.performance_log_every > 0 and self.step_num % self.performance_log_every == 0:
                         # print the timers and clear them

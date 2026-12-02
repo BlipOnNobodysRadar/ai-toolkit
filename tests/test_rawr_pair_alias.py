@@ -32,8 +32,13 @@ def save_steps(f, steps):
         f.grad_accumulation_step += 1
 
 
-def failing_publish(*args):
-    raise OSError('alias locked')
+def fail_aliases(monkeypatch):
+    publish = pair._publish
+    def fail(source, *args, **kwargs):
+        if source is not None:
+            raise OSError('alias locked')
+        return publish(source, *args, **kwargs)
+    monkeypatch.setattr(pair, '_publish', fail)
 
 
 def test_optimizer_alias_is_the_committed_slot_file(tmp_path):
@@ -53,7 +58,7 @@ def test_slot_rewrites_never_reach_an_older_alias(tmp_path, monkeypatch):
     alias = tmp_path / 'optimizer.pt'
     before = alias.read_bytes()
     with monkeypatch.context() as patch:
-        patch.setattr(pair, '_publish', failing_publish)
+        fail_aliases(patch)
         with pytest.warns(RuntimeWarning, match='pair committed'):
             save_steps(f, [1, 2])  # slots b then a are rewritten while the alias stays on the first a
     assert alias.read_bytes() == before
@@ -99,14 +104,14 @@ def test_failed_alias_replace_keeps_the_old_alias_and_leaves_no_temp(tmp_path, m
     save_steps(f, [0])
     alias = tmp_path / 'optimizer.pt'
     before = alias.read_bytes()
-    real_replace = pair.os.replace
+    real_replace = pair.rc.durable_replace
 
     def fail_alias(source, target):
         if Path(target) == alias:
             raise OSError('alias replace interrupted')
         return real_replace(source, target)
 
-    monkeypatch.setattr(pair.os, 'replace', fail_alias)
+    monkeypatch.setattr(pair.rc, 'durable_replace', fail_alias)
     with pytest.warns(RuntimeWarning, match='pair committed'):
         save_steps(f, [1])
     assert alias.read_bytes() == before

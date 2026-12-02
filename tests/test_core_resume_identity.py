@@ -195,13 +195,11 @@ def test_a_save_stopped_before_its_optimizer_state_resumes_from_the_last_complet
         stop_during_optimizer_save(m)
         with pytest.raises(KeyboardInterrupt):
             save(a)
-    assert (tmp_path / 'run_000000004.safetensors').exists()
-    os.utime(tmp_path / 'run_000000004.safetensors')  # newest on any clock
+    assert not (tmp_path / 'run_000000004.safetensors').exists()
     b = trainer(tmp_path)
     assert resume(b) == str(tmp_path / 'run_000000002.safetensors')
     assert b.step_num == 2 and same(moments(b), moments_two)
     assert all(torch.equal(x.half(), y.half()) for x, y in zip(weights(b), at_two))
-    assert 'has no optimizer state' in capsys.readouterr().out
 
 
 def test_reading_the_saved_generation_does_not_pin_optimizer_pt(tmp_path):
@@ -229,7 +227,7 @@ def test_an_optimizer_state_of_no_remaining_checkpoint_is_refused(tmp_path, monk
             save(a)
     os.remove(tmp_path / 'run_000000002.safetensors')  # pruned or deleted
     b = trainer(tmp_path)
-    with pytest.raises(ValueError, match='does not belong to'):
+    with pytest.raises(ValueError, match='no checkpoint'):
         resume(b)
     assert b.optimizer.state_dict()['state'] == {}
 
@@ -603,8 +601,7 @@ def test_a_failed_optimizer_save_prunes_nothing_and_the_resume_falls_back(tmp_pa
         m.setattr(rawr_checkpoint, 'atomic_save', disk_full)
         save(a)
     assert 'Keeping older saves' in capsys.readouterr().out
-    assert sorted(os.listdir(tmp_path)) == ['optimizer.pt', 'run_000000002.safetensors', 'run_000000004.safetensors']
-    os.utime(tmp_path / 'run_000000004.safetensors')
+    assert sorted(os.listdir(tmp_path)) == ['optimizer.pt', 'run_000000002.safetensors']
     b = trainer(tmp_path)
     assert resume(b) == str(tmp_path / 'run_000000002.safetensors')
     assert b.step_num == 2 and same(moments(b), moments_two)

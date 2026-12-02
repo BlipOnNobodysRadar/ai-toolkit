@@ -124,12 +124,12 @@ def test_manifest_failure_preserves_bytes_and_two_slots_are_reused(tmp_path, mon
     assert sorted(x.name for x in (tmp_path / pair.DIRECTORY).iterdir()) == ['a', 'b']
     manifest_path = tmp_path / pair.MANIFEST
     before = manifest_path.read_bytes()
-    original_replace = pair.os.replace
+    original_replace = pair.rc.durable_replace
     def fail_manifest_replace(source, target):
         if str(target) == str(manifest_path):
             raise OSError('manifest rename interrupted')
         return original_replace(source, target)
-    monkeypatch.setattr(pair.os, 'replace', fail_manifest_replace)
+    monkeypatch.setattr(pair.rc, 'durable_replace', fail_manifest_replace)
     with pytest.raises(RuntimeError, match='Could not save RAWR'):
         f.save(4)
     assert manifest_path.read_bytes() == before
@@ -154,7 +154,8 @@ def test_alias_publish_failure_is_committed_and_unpaired_exports_are_rejected(tm
     f, _, _ = paired_trainer(tmp_path)
     advance(f, 0)
     with monkeypatch.context() as patch:
-        patch.setattr(pair, '_publish', lambda *a: (_ for _ in ()).throw(OSError('alias locked')))
+        from test_rawr_pair_alias import fail_aliases
+        fail_aliases(patch)
         with pytest.warns(RuntimeWarning, match='pair committed'):
             f.save(0)
     selected = base.get_latest_save_path(f)

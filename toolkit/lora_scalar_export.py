@@ -15,7 +15,10 @@ That one scalar is folded into all three up factors.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
+import warnings
 import sys
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -26,6 +29,20 @@ SCALAR_SUFFIX = ".scalar"
 UP_SUFFIXES = ("lora_B.weight", "lora_up.weight")
 FUSED_QKV = ".proj.qkv"
 QKV_PARTS = ("q", "k", "v")
+SOURCE_STEM = 'aitk_scalar_source_stem'
+SOURCE_DIGEST = 'aitk_scalar_source_sha256'
+GENERATION = 'aitk_resume_generation'
+_deferred = ContextVar('defer_scalar_export', default=False)
+
+
+@contextmanager
+def defer_sibling():
+    token = _deferred.set(True)
+    try:
+        yield
+    finally:
+        _deferred.reset(token)
+
 
 
 def _up_keys(state_dict, prefix: str) -> list:
@@ -61,27 +78,107 @@ def fold_scalars(state_dict) -> tuple:
         for up_key in ups:
             up = state_dict[up_key]
             out[up_key] = (up.detach().float() * scalar).to(up.dtype)
+            bias_key = up_key.removesuffix('weight') + 'bias'
+            if bias_key in state_dict:
+                bias = state_dict[bias_key]
+                out[bias_key] = (bias.detach().float() * scalar).to(bias.dtype)
         folded[key] = scalar
     return out, folded
 
 
-def _write_folded(dst, state, metadata):
+def _sibling(path):
+    return os.path.splitext(path)[0] + '-comfy.safetensors'
+
+
+def _source_id(path, meta):
+    from toolkit.checkpoint_identity import sha256
+    return (GENERATION, meta[GENERATION]) if meta.get(GENERATION) else (SOURCE_DIGEST, sha256(path))
+
+
+def previous_source(path):
+    """Capture the raw generation before replacing the parent of an existing sibling."""
+    from safetensors import safe_open
+    if os.path.isfile(_sibling(path)) and os.path.isfile(path):
+        try:
+            with safe_open(path, framework='pt') as f:
+                return _source_id(path, f.metadata() or {})
+        except Exception:
+            pass  # An unreadable raw file cannot establish ownership.
+    return None
+
+
+def _owned(dst, path, identities):
+    from safetensors import safe_open
+    if os.path.islink(dst):
+        return False
+    with safe_open(dst, framework='pt') as f:
+        meta = f.metadata() or {}
+    return (meta.get(SOURCE_STEM) == os.path.splitext(os.path.basename(path))[0]
+            and any(i and meta.get(i[0]) == i[1] for i in identities))
+
+
+def remove_owned_sibling(path):
+    dst = _sibling(path)
+    try:
+        if os.path.isfile(dst) and _owned(dst, path, [previous_source(path)]):
+            os.unlink(dst)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        warnings.warn(f'Could not prune scalar export {dst}: {exc}', RuntimeWarning)
+        return False
+    except Exception as exc:
+        warnings.warn(f'Preserving unreadable scalar export {dst}: {exc}', RuntimeWarning)
+    return True
+
+
+def _write_folded(dst, state, metadata, trainer_owned=False, replace_owned=None):
     from safetensors.torch import save_file
     from training_extras.rawr_pair import publish_file
     out, folded = fold_scalars(state)
     meta = dict(metadata or {})
-    # The sibling has different weights and is for inference only.
-    for key in ('sshs_model_hash', 'sshs_legacy_hash', 'aitk_resume_generation', 'aitk_rawr_generation'):
+    for key in ('sshs_model_hash', 'sshs_legacy_hash', 'aitk_rawr_generation'):
         meta.pop(key, None)
     meta.update(scalar_folded=str(len(folded)), aitk_scalar_folded=str(len(folded)))
-    publish_file(dst, lambda temp: save_file(out, temp, meta))
+    publish_file(dst, lambda temp: save_file(out, temp, meta), trainer_owned=trainer_owned, replace_owned=replace_owned)
     return folded
 
 
-def write_folded_sibling(path, state, metadata):
-    if (isinstance(state, Mapping) and os.environ.get('AITK_AUTO_FOLD_SCALAR', '1') != '0'
-            and any(key.endswith(SCALAR_SUFFIX) for key in state)):
-        _write_folded(os.path.splitext(path)[0] + '-comfy.safetensors', state, metadata)
+def write_folded_sibling(path, state, metadata, previous=None):
+    if _deferred.get() or not isinstance(state, Mapping):
+        return
+    dst = _sibling(path)
+    try:
+        fold = os.environ.get('AITK_AUTO_FOLD_SCALAR', '1') != '0' and any(k.endswith(SCALAR_SUFFIX) for k in state)
+        occupied = os.path.lexists(dst)
+        if not occupied and not fold:
+            return
+        meta = dict(metadata or {})
+        source = _source_id(path, meta)
+        if occupied and not _owned(dst, path, [source, previous]):
+            warnings.warn(f'Preserving scalar export with unverified ownership: {dst}', RuntimeWarning)
+            return
+        if fold:
+            meta[SOURCE_STEM] = os.path.splitext(os.path.basename(path))[0]
+            meta[source[0]] = source[1]
+            _write_folded(dst, state, meta, True, lambda: _owned(dst, path, [source, previous]))
+        elif occupied:
+            os.unlink(dst)
+    except Exception as exc:
+        warnings.warn(f'Raw checkpoint saved; could not update scalar export {dst}: {exc}', RuntimeWarning)
+
+
+def fold_saved_file(path, previous):
+    from safetensors import safe_open
+    try:
+        with safe_open(path, framework='pt', device='cpu') as f:
+            keys = f.keys()
+            state = ({key: f.get_tensor(key) for key in keys}
+                     if os.environ.get('AITK_AUTO_FOLD_SCALAR', '1') != '0' and any(k.endswith(SCALAR_SUFFIX) for k in keys)
+                     else {})
+            write_folded_sibling(path, state, f.metadata(), previous)
+    except Exception as exc:
+        warnings.warn(f'Could not read raw checkpoint for scalar export {path}: {exc}', RuntimeWarning)
 
 
 def export_file(src: str, dst: str | None = None) -> tuple:
@@ -98,7 +195,15 @@ def export_file(src: str, dst: str | None = None) -> tuple:
         meta = dict(f.metadata() or {})
         for k in f.keys():
             state[k] = f.get_tensor(k)
-    folded = _write_folded(dst, state, meta)
+    replace_owned = None
+    if os.path.basename(dst).endswith('-comfy.safetensors'):
+        source = _source_id(src, meta)
+        replace_owned = lambda: _owned(dst, src, [source])
+        if os.path.lexists(dst) and not replace_owned():
+            raise FileExistsError(f'Unverified scalar export ownership: {dst}')
+        meta[SOURCE_STEM] = os.path.splitext(os.path.basename(src))[0]
+        meta[source[0]] = source[1]
+    folded = _write_folded(dst, state, meta, False, replace_owned)
     vals = list(folded.values())
     return dst, len(vals), (min(vals) if vals else None), (max(vals) if vals else None)
 

@@ -14,8 +14,8 @@ case, trailing dots, junctions, symlinks) canonicalize like resources.ts canonic
 This covers cooperating writers of that exact root, not nested roots or other programs. Stdlib only.
 """
 import hashlib
+import ntpath
 import os
-import re
 import sqlite3
 import sys
 import threading
@@ -64,12 +64,21 @@ def _physical(path):
             current = parent
 
 
+def _windows_key(path):
+    path = ntpath.normpath(path)
+    if path[:8].lower() == '\\\\?\\unc\\':
+        path = '\\\\' + path[8:]
+    elif path.startswith('\\\\?\\'):
+        path = path[4:]
+    drive, tail = ntpath.splitdrive(path)
+    return (drive + '\\'.join(part.rstrip('. ') for part in tail.split('\\'))).lower()
+
+
 def canonical_root(root, platform=sys.platform):
     """resources.ts canonicalFolder(dirname(root), basename(root)) for this platform."""
     absolute = _physical(os.path.abspath(root))
     if platform == 'win32':
-        parts = re.split(r'[\\/]+', absolute)
-        return '\\'.join(p if i == 0 else re.sub(r'[. ]+$', '', p) for i, p in enumerate(parts)).lower()
+        return _windows_key(absolute)
     if platform == 'darwin':
         return unicodedata.normalize('NFC', absolute).lower()
     return absolute
@@ -125,16 +134,6 @@ def release(lease, holder):
             lease.connection.execute('ROLLBACK')
         finally:
             lease.connection.close()
-        # Best-effort cleanup of empty lock files/.aitk_locks directory once released.
-        # On Windows, if another process opened the file concurrently, unlink raises OSError and is safely skipped.
-        try:
-            os.unlink(lease.path)
-        except OSError:
-            pass
-        try:
-            os.rmdir(os.path.dirname(lease.path))
-        except OSError:
-            pass
 
 
 def release_owner(owner):
