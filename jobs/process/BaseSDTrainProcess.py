@@ -3205,12 +3205,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 inner_unet_check = unwrap_model(self.sd.unet)
                 is_unet_offloaded = hasattr(inner_unet_check, '_memory_manager')
 
-                text_encoder = getattr(self.sd, "text_encoder", None)
-                text_encoder_check = unwrap_model(text_encoder) if text_encoder is not None else None
-                is_te_offloaded = hasattr(text_encoder_check, '_memory_manager') if text_encoder_check is not None else False
-
                 is_unet_quantized = getattr(self.model_config, 'quantize', False)
-                is_quantized = is_unet_quantized or getattr(self.model_config, 'quantize_te', False)
 
                 if not is_unet_offloaded:
                     self.sd.unet.to(self.device_torch)
@@ -3233,7 +3228,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 block_compile = getattr(self.model_config, 'block_compile', False)
 
                 # quantized + offloaded unet is incompatible with fullgraph; force it off
-                if is_unet_quantized and is_unet_offloaded and compile_fullgraph:
+                if not block_compile and is_unet_quantized and is_unet_offloaded and compile_fullgraph:
                     print_acc(
                         "Quantized offloaded Transformer detected: fullgraph=True is incompatible, "
                         "switching to fullgraph=False."
@@ -3245,48 +3240,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 # BLOCK COMPILE
                 # ====================================================
                 if block_compile:
-                    from toolkit.regional_compile import compile_block
-                    BLOCK_LIST_ATTRS = self.sd.get_transformer_block_names()
-
-                    if BLOCK_LIST_ATTRS is None or len(BLOCK_LIST_ATTRS) == 0:
-                        BLOCK_LIST_ATTRS = [
-                            'layers',
-                            'transformer_blocks',
-                            'single_transformer_blocks',
-                            'double_stream_blocks',
-                            'single_stream_blocks',
-                            'double_blocks',
-                            'single_blocks',
-                            'blocks',
-                        ]
-                    inner_unet = unwrap_model(self.sd.unet)
-
-                    compiled_block_count = 0
-
-                    for attr_name in BLOCK_LIST_ATTRS:
-                        # attr_name may be a dotted path for models that nest their
-                        # blocks (e.g. hidream_o1's "model.language_model.layers").
-                        block_list = inner_unet
-                        for part in attr_name.split('.'):
-                            block_list = getattr(block_list, part, None)
-                            if block_list is None:
-                                break
-
-                        if block_list is None:
-                            continue
-
-                        if not hasattr(block_list, '__len__'):
-                            continue
-
-                        for i, block in enumerate(block_list):
-                            if not isinstance(block, torch.nn.Module):
-                                continue
-
-                            original = block.forward
-                            if compile_block(block, f"{attr_name}.{i}", mode=compile_mode,
-                                             dynamic=compile_dynamic, fullgraph=compile_fullgraph):
-                                compiled_refs.append((block, original))
-                                compiled_block_count += 1
+                    from toolkit.regional_compile import compile_transformer_blocks
+                    compiled_refs = compile_transformer_blocks(
+                        inner_unet_check, self.sd.get_transformer_block_names(),
+                        mode=compile_mode, dynamic=compile_dynamic, fullgraph=compile_fullgraph,
+                    )
+                    compiled_block_count = len(compiled_refs)
 
                     if compiled_block_count > 0:
                         if not user_set_cache_limit:

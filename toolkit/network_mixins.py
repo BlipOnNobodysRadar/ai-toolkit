@@ -234,6 +234,7 @@ class ToolkitModuleMixin:
     def _set_runtime_scale(self: Module, value) -> None:
         """Keep float metadata while using a device tensor in compiled math."""
         self.scale = float(value)
+        self._scale_is_power_of_two = _is_power_of_two(self.scale)
         runtime_scale = getattr(self, "_runtime_scale", None)
         if runtime_scale is None:
             reference = next(self.parameters(), None)
@@ -342,7 +343,7 @@ class ToolkitModuleMixin:
         if self.training and (self.module_dropout is not None
                               or (self.rank_dropout is not None and self.rank_dropout > 0)):
             return None
-        if not (_is_power_of_two(self.scale) and _is_power_of_two(m)):
+        if not getattr(self, "_scale_is_power_of_two", False):
             return None  # folding a non power of two scale would change rounding
         factor = self.scale * m
 
@@ -1028,7 +1029,9 @@ class ToolkitNetworkMixin:
                     isinstance(v, (int, float)) and not isinstance(v, bool) for v in multiplier
             ) and all(v == multiplier[0] for v in multiplier):
                 uniform = float(multiplier[0])
-            self._uniform_multiplier = uniform
+            # Eligibility changes only when the multiplier/alpha changes. Doing
+            # frexp/isfinite inside the block forces a graph break on SymFloat.
+            self._uniform_multiplier = uniform if uniform is not None and _is_power_of_two(uniform) else None
             self._uniform_multiplier_src = self.torch_multiplier
 
     @property

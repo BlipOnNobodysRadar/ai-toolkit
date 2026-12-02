@@ -10,6 +10,7 @@ import torchaudio
 
 from toolkit.audio.album_artwork import add_album_artwork
 from toolkit.config import config_flag
+from toolkit.checkpoint_schedule import checkpoint_ratio
 from toolkit.prompt_utils import PromptEmbeds
 from torchao.quantization.quant_primitives import _DTYPE_TO_BIT_WIDTH
 
@@ -457,8 +458,7 @@ class TrainConfig:
         self.force_first_sample = kwargs.get('force_first_sample', False)
         self.gradient_checkpointing = kwargs.get('gradient_checkpointing', True)
         self.checkpoint_every_n = kwargs.get('checkpoint_every_n', 1)
-        if type(self.checkpoint_every_n) is not int or self.checkpoint_every_n < 1:
-            raise ValueError("train.checkpoint_every_n must be a positive integer")
+        checkpoint_ratio(self.checkpoint_every_n)
         self.compile_blocks = kwargs.get('compile_blocks', False)
         self.empty_cache_between_microbatches = kwargs.get('empty_cache_between_microbatches', False)
         self.weight_jitter = kwargs.get('weight_jitter', 0.0)
