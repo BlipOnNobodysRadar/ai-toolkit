@@ -23,6 +23,7 @@ from toolkit.data_transfer_object.data_loader import DataLoaderBatchDTO
 from torchvision.transforms import functional as TF
 
 from toolkit.metadata import get_meta_for_safetensors
+from toolkit.lora_scalar_export import write_folded_sibling
 from toolkit.models.wan21.wan21 import Wan21
 from .wan22_5b_model import (
     scheduler_config,
@@ -426,7 +427,7 @@ class Wan2214bModel(Wan21):
         if not self.network.network_config.split_multistage_loras:
             # just save as a combo lora
             save_file(state_dict, output_path, metadata=metadata)
-            return
+            return state_dict
 
         # we need to build out both dictionaries for high and low noise LoRAs
         high_noise_lora = {}
@@ -452,6 +453,7 @@ class Wan2214bModel(Wan21):
                 ".safetensors", "_high_noise.safetensors"
             )
             save_file(high_noise_lora, high_noise_lora_path, metadata=metadata)
+            write_folded_sibling(high_noise_lora_path, high_noise_lora, metadata)
 
         if len(low_noise_lora.keys()) > 0:
             # save the low noise LoRA
@@ -459,6 +461,7 @@ class Wan2214bModel(Wan21):
                 ".safetensors", "_low_noise.safetensors"
             )
             save_file(low_noise_lora, low_noise_lora_path, metadata=metadata)
+            write_folded_sibling(low_noise_lora_path, low_noise_lora, metadata)
 
     def load_lora(self, file: str):
         # if it doesnt have high_noise or low_noise, it is a combo LoRA

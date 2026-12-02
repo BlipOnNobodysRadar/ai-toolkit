@@ -55,6 +55,7 @@ original_save=BaseSDTrainProcess.save
 class AcceptedStop(Exception): pass
 def observed_save(self,step=None):
     original_save(self,step)
+    self.flush_async_saves()  # The observations below read the committed files.
     opt_path=Path(self.save_root)/'optimizer.pt'
     opt=torch.load(opt_path,weights_only=True,map_location='cpu')
     assert KEY in opt,'RAWR metadata missing from actual disk save'

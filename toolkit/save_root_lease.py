@@ -27,6 +27,16 @@ _registry_lock = threading.Lock()
 _held = {}  # lock path -> _Lease
 
 
+def windows_extended_path(path):
+    """Allow native file APIs to open deep save paths, including UNC shares."""
+    if os.name != 'nt':
+        return path
+    path = os.path.abspath(path)
+    if path.startswith('\\\\?\\'):
+        return path
+    return '\\\\?\\UNC\\' + path[2:] if path.startswith('\\\\') else '\\\\?\\' + path
+
+
 class SaveRootBusy(RuntimeError):
     pass
 
@@ -87,7 +97,9 @@ def acquire(root, owner, holder):
             lease.holders.add(id(holder))
             return lease
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        connection = sqlite3.connect(path, timeout=0, isolation_level=None, check_same_thread=False)
+        # SQLite's Windows VFS needs the extended-length spelling in deep worktrees.
+        # Keep the canonical lock name and registry key identical for all cooperating writers.
+        connection = sqlite3.connect(windows_extended_path(path), timeout=0, isolation_level=None, check_same_thread=False)
         try:
             connection.execute('BEGIN EXCLUSIVE')
         except sqlite3.OperationalError as e:

@@ -14,6 +14,7 @@ import uuid
 import warnings
 
 from training_extras import rawr_checkpoint as rc
+from toolkit.save_root_lease import windows_extended_path
 
 MANIFEST = 'rawr-resume.json'
 DIRECTORY = '.rawr-checkpoints'
@@ -106,13 +107,14 @@ def _write_manifest(value, path):
     temp = None
     try:
         with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', prefix='.rawr.', suffix='.tmp',
-                                         dir=os.path.dirname(path), delete=False) as f:
+                                         dir=windows_extended_path(os.path.dirname(path)), delete=False) as f:
             temp = f.name
             json.dump(value, f, sort_keys=True)
             f.flush()
             os.fsync(f.fileno())
         os.replace(temp, path)
         temp = None
+        rc.sync_directory(os.path.dirname(path))
     finally:
         if temp is not None:
             os.unlink(temp)
@@ -135,8 +137,10 @@ def _publish(source, target, writer=None, link=False):
     temp = None
     temp_is_link = False
     try:
-        with tempfile.NamedTemporaryFile(mode='wb', prefix='.rawr-export.', suffix=os.path.splitext(target)[1],
-                                         dir=os.path.dirname(target), delete=False) as f:
+        # A standalone scalar CLI export can run alongside training. begin() only reaps RAWR-owned alias temps.
+        prefix = '.aitk-export.' if source is None else '.rawr-export.'
+        with tempfile.NamedTemporaryFile(mode='wb', prefix=prefix, suffix=os.path.splitext(target)[1],
+                                         dir=windows_extended_path(os.path.dirname(target)), delete=False) as f:
             temp = f.name
         # Close the temporary handle before serializers reopen it on Windows.
         if writer is not None:
@@ -152,6 +156,7 @@ def _publish(source, target, writer=None, link=False):
                 os.fsync(f.fileno())
         os.replace(temp, target)
         temp = None
+        rc.sync_directory(os.path.dirname(target))
     finally:
         if temp is not None and os.path.lexists(temp):
             os.unlink(temp)
@@ -161,7 +166,12 @@ def extras_path(pair):
     return os.path.join(os.path.dirname(pair['model']), 'training_extras.pt')
 
 
-def commit(root, pair, state, model_alias, name, step, export_model=None, extras=None):
+def publish_file(target, writer):
+    """Close the serializer and fsync its temporary file before replacing the destination."""
+    _publish(None, target, writer)
+
+
+def commit(root, pair, state, model_alias, name, step, export_model=None, extras=None, strict_aliases=False):
     # Model serializers close their file before returning. Explicitly flush it
     # before publishing a pointer that promises both files are complete.
     # Windows fsync requires a writable descriptor, even though no bytes change.
@@ -169,14 +179,16 @@ def commit(root, pair, state, model_alias, name, step, export_model=None, extras
         with open(path, 'r+b') as f:
             os.fsync(f.fileno())
     model_hash = _hash(pair['model'])
-    state[rc.KEY]['generation'] = pair['generation']
-    state[rc.KEY]['model_sha256'] = model_hash
+    state = {**state, rc.KEY: {**state[rc.KEY], 'generation': pair['generation'], 'model_sha256': model_hash}}
     rc.atomic_save(state, pair['optimizer'])
     manifest = {'version': 1, 'slot': pair['slot'], 'generation': pair['generation'],
                 'name': name, 'step': int(step), 'model_sha256': model_hash,
                 'optimizer_sha256': _hash(pair['optimizer'])}
     if extras is not None:
         manifest['training_extras_sha256'] = _hash(extras)
+    # On the first use of a slot the directories themselves are new entries.
+    rc.sync_directory(os.path.join(root, DIRECTORY))
+    rc.sync_directory(root)
     _write_manifest(manifest, os.path.join(root, MANIFEST))
     # The transaction is committed. Alias errors must not turn a committed save
     # into a reported failed transaction; native resume uses the manifest.
@@ -187,11 +199,20 @@ def commit(root, pair, state, model_alias, name, step, export_model=None, extras
                (pair['optimizer'], os.path.join(root, 'optimizer.pt'), None, True)]
     if extras is not None:
         aliases.append((extras, os.path.join(root, 'training_extras.pt'), None, True))
+    alias_error = None
+    model_published = False
     for source, target, writer, link in aliases:
         try:
             _publish(source, target, writer, link)
+            if target == model_alias:
+                model_published = True
         except Exception as exc:
             warnings.warn(f'RAWR pair committed, but export alias {target} could not be updated: {exc}', RuntimeWarning)
+            if alias_error is None:
+                alias_error = exc
+    if strict_aliases and alias_error is not None:
+        raise alias_error
+    return model_published
 
 
 def select(root, name):

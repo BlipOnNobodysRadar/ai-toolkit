@@ -4,6 +4,8 @@ import os
 import tempfile
 import warnings
 
+from toolkit.save_root_lease import windows_extended_path
+
 KEY = '_aitk_rawr_checkpoint'
 FIELDS = ('lr', 'warmup_steps', 'current_cycle_max_steps', 'min_lr',
           'current_cycle', 'current_cycle_step', 'initial_lr', 'current_max_lr')
@@ -275,6 +277,16 @@ def restore_training_state(optimizer, captured, config, trainer_step):
     return counter
 
 
+def sync_directory(directory):
+    """Persist renamed entries on POSIX. Windows fsync uses the writable file handle."""
+    if os.name == 'posix':
+        fd = os.open(directory or '.', os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def atomic_save(optimizer_state, path):
     """Replace a complete optimizer file, preserving the previous one on error.
 
@@ -284,13 +296,14 @@ def atomic_save(optimizer_state, path):
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(mode='wb', prefix='.optimizer.', suffix='.tmp',
-                                         dir=os.path.dirname(os.path.abspath(path)), delete=False) as f:
+                                         dir=windows_extended_path(os.path.dirname(os.path.abspath(path))), delete=False) as f:
             tmp_path = f.name
             torch.save(optimizer_state, f)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, path)
         tmp_path = None
+        sync_directory(os.path.dirname(path))
     finally:
         if tmp_path is not None:
             os.unlink(tmp_path)

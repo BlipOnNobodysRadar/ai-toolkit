@@ -8,6 +8,7 @@ from pathlib import Path
 import os
 import re
 import traceback
+from functools import partial
 from typing import Union, List, Optional
 
 import numpy as np
@@ -40,7 +41,7 @@ from toolkit.lorm import convert_diffusers_unet_to_lorm, count_parameters, print
     lorm_ignore_if_contains, lorm_parameter_threshold, LORM_TARGET_REPLACE_MODULE
 from toolkit.lycoris_special import LycorisSpecialNetwork
 from toolkit.models.decorator import Decorator
-from toolkit.network_mixins import Network
+from toolkit.network_mixins import Network, ToolkitNetworkMixin
 from toolkit.optimizer import get_optimizer
 from toolkit.paths import CONFIG_ROOT
 from toolkit.progress_bar import ToolkitProgressBar
@@ -81,7 +82,8 @@ import hashlib
 from toolkit.util.blended_blur_noise import get_blended_blur_noise
 from toolkit.util.get_model import get_model_class
 from toolkit.basic import flush
-from toolkit import checkpoint_identity
+from toolkit import async_saver, checkpoint_identity
+from toolkit.lora_scalar_export import write_folded_sibling
 from toolkit.optimizers import pending_grads
 
 
@@ -403,6 +405,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
     def sample(self, step=None, is_first=False):
         if not self.accelerator.is_main_process:
             return
+        BaseSDTrainProcess.flush_async_saves(self)
         flush()
         sample_folder = os.path.join(self.save_root, 'samples')
         gen_img_config_list = []
@@ -565,13 +568,16 @@ class BaseSDTrainProcess(BaseTrainProcess):
         incomplete one included; a newer incomplete one (an interrupted save) stays for the next save to replace."""
         if not self.accelerator.is_main_process:
             return
-        latest_item = None
-        if not os.path.exists(self.save_root):
-            return latest_item
-        keep = self.save_config.max_step_saves_to_keep
+        return BaseSDTrainProcess._prune_saves(self.save_root, self.save_config.max_step_saves_to_keep,
+                                              BaseSDTrainProcess._save_artifact_kinds(self))
+
+    @staticmethod
+    def _prune_saves(root, keep, kinds, protected_path=None):
+        if not os.path.exists(root):
+            return None
         newest = None
-        for kind, name, suffixes in BaseSDTrainProcess._save_artifact_kinds(self):
-            sets = [s for s in find_save_sets(self.save_root, name, suffixes) if s.step is not None]
+        for kind, name, suffixes in kinds:
+            sets = [s for s in find_save_sets(root, name, suffixes) if s.step is not None]
             if sets and (newest is None or sets[-1].rank > newest.rank):
                 newest = sets[-1]
             kept = [s for s in sets if s.complete][-keep:] if keep else []
@@ -579,21 +585,24 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 continue
             oldest_kept = min(s.rank for s in kept)
             for save in sets:
-                if save in kept or save.rank >= oldest_kept:
+                if save in kept or save.rank >= oldest_kept or protected_path in save.files.values():
                     continue
                 for item in save.files.values():
-                    print_acc(f"Removing old save: {item}")
+                    print(f"Removing old save: {item}")
                     if os.path.isdir(item):
                         shutil.rmtree(item)
                     else:
+                        if kind == 'LoRA' and item.endswith('.safetensors'):
+                            sibling = os.path.splitext(item)[0] + '-comfy.safetensors'
+                            if os.path.isfile(sibling):
+                                os.remove(sibling)
+                        # Keeping the primary until last makes an interrupted sibling removal retryable.
                         os.remove(item)
                     # see if a yaml file with same name exists
                     yaml_file = os.path.splitext(item)[0] + ".yaml"
                     if os.path.exists(yaml_file):
                         os.remove(yaml_file)
-        if newest is not None:
-            latest_item = newest.path
-        return latest_item
+        return newest.path if newest is not None else None
 
     # Artifact names: the one source for the writers in _save_checkpoint, resume discovery and pruning. Called through
     # the class, so trainer-like namespaces (tests) work.
@@ -876,7 +885,11 @@ class BaseSDTrainProcess(BaseTrainProcess):
         if self.progress_bar is not None:
             self.progress_bar.pause()
         print_acc(f"\nSaving at step {self.step_num}")
-        self.save(self.step_num)
+        self._periodic_save = True
+        try:
+            self.save(self.step_num)
+        finally:
+            self._periodic_save = False
         self.ensure_params_requires_grad()
         # Saving must not discard the unfinished accumulation window, for any scheduler (RAWR checkpoints also
         # carry it). With gradient_accumulation_steps 1 nothing is pending here.
@@ -1111,6 +1124,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
         if not self.accelerator.is_main_process:
             return
         from training_extras import rawr_pair
+        BaseSDTrainProcess.flush_async_saves(self)
         # Identify exactly what the final writer produces, including model extensions that save a
         # directory at a .safetensors path. Prior exports sharing the job name stay local.
         publishing = step is None and getattr(getattr(self, 'save_config', None), 'push_to_hub', False)
@@ -1137,6 +1151,118 @@ class BaseSDTrainProcess(BaseTrainProcess):
             after = hub_publish.file_state(self.save_root, kinds, self.sd.arch)
             self._hub_files = {name: stamp for name, stamp in after.items() if before.get(name) != stamp}
         flush()
+
+    def flush_async_saves(self, *, close=False):
+        writer = getattr(self, '_async_saver', None)
+        if writer is not None:
+            if close:
+                try:
+                    writer.close()
+                finally:
+                    self._async_saver = None
+            else:
+                writer.wait_for_pending()
+
+    def _optimizer_state_for_save(self):
+        try:
+            return unwrap_model(self.optimizer).state_dict()
+        except Exception:
+            return self.optimizer.state_dict()
+
+    def _optimizer_checkpoint(self, checkpoint_step, resume_generation, unstamped, state_dict=None):
+        if state_dict is None:
+            state_dict = BaseSDTrainProcess._optimizer_state_for_save(self)
+        from training_extras import rawr_checkpoint
+        state_dict = rawr_checkpoint.add_state(
+            state_dict, self.lr_scheduler,
+            getattr(self, '_rawr_checkpoint_config', None), checkpoint_step,
+            training_state=(rawr_checkpoint.training_state(self, checkpoint_step)
+                            if getattr(self, '_rawr_checkpoint_config', None) is not None else None))
+        # which save, step, optimizer and parameters this state belongs to, checked before any resume loads it
+        state_dict[checkpoint_identity.KEY] = checkpoint_identity.record(
+            self, resume_generation, self.meta['training_info']['completed_steps'], content=unstamped)
+        # the checkpoint above holds the EMA weights (the export); the raw training weights and the shadow
+        # travel here, in the same file and generation, so a resume continues training exactly (OPUS-EMA-01)
+        ema_state = checkpoint_identity.ema_record(getattr(self, 'ema', None))
+        if ema_state is not None:
+            state_dict[checkpoint_identity.EMA_KEY] = ema_state
+        elif getattr(self, 'network', None) is not None and getattr(self.train_config, 'merge_network_on_save', False):
+            # The model file holds the merged base, not the newly drawn down factors.
+            state_dict['aitk_merge_restart'] = [p.detach().cpu() for p in self.network.restart_params()]
+        return state_dict
+
+    def _queue_periodic_lora(self, step, pair, path, name, metadata, checkpoint_step, generation):
+        if (step is None or not getattr(self, '_periodic_save', False)
+                or os.environ.get('AITK_ASYNC_SAVE', '1') == '0'
+                or getattr(self.save_config, 'push_to_hub', False)
+                or self.embedding is not None or self.decorator is not None
+                or (self.adapter is not None and self.adapter_config.train)
+                or self.snr_gos is not None or getattr(self, 'training_extras', None) is not None
+                or (getattr(self, '_rawr_checkpoint_config', None) is not None and pair is None)
+                or (pair is not None and self.optimizer is None)):
+            return False
+        # Extension writers and post-save hooks may require the live trainer or produce extra files.
+        if (getattr(self.network.save_weights, '__func__', None) is not ToolkitNetworkMixin.save_weights
+                or getattr(self.network.get_state_dict, '__func__', None) is not ToolkitNetworkMixin.get_state_dict
+                or (self.network.base_model_ref and hasattr(self.network.base_model_ref(), 'save_lora'))
+                or BaseSDTrainProcess._lora_save_suffixes(self) != ('',)
+                or getattr(self.post_save_hook, '__func__', None) is not BaseSDTrainProcess.post_save_hook
+                or getattr(self.clean_up_saves, '__func__', None) is not BaseSDTrainProcess.clean_up_saves):
+            return False
+        dtype = get_torch_dtype(self.save_config.dtype)
+        state = BaseSDTrainProcess._optimizer_state_for_save(self) if self.optimizer is not None else None
+        params = list(self.network.parameters()) + list(self.network.buffers())
+        export_size = sum(p.numel() for p in params) * dtype.itemsize
+        estimate = export_size + async_saver.tensor_bytes(state)
+        if pair is not None:
+            # Training precision model plus possibly a full unfinished accumulation window.
+            estimate += async_saver.tensor_bytes(params)
+            estimate += sum(async_saver.tensor_bytes(g['params']) for g in self.optimizer.param_groups)
+        if self.ema is not None:
+            estimate += 2 * async_saver.tensor_bytes(self.ema.shadow_params)
+        available = async_saver.available_ram()
+        required = max(8 * 2**30, (5 * estimate + 1) // 2)
+        if available < required:
+            print_acc(f"Saving synchronously: {available / 2**30:.1f} GiB host RAM available, "
+                      f"{required / 2**30:.1f} GiB required for async save")
+            return False
+        previous = self.network.multiplier
+        self.network.multiplier = 1.0
+        resume_weights = None
+        try:
+            if pair is None:
+                weights = self.network.get_state_dict(dtype=dtype)
+            elif previous == 1.0:
+                resume_weights, weights = self.network.get_pair_state_dicts(dtype)
+            else:
+                resume_weights = self.network.get_state_dict(dtype=None)
+        finally:
+            self.network.multiplier = previous
+        if pair is not None and previous != 1.0:
+            # An extension can consult the restored multiplier during public export conversion.
+            weights = self.network.get_state_dict(dtype=dtype)
+        if self.network.base_model_ref is not None:
+            # The built-in conversion owns its CPU storage. Reestablish ownership after external model hooks.
+            shared_precision = resume_weights is weights
+            weights = async_saver.own_converted_weights(weights)
+            if resume_weights is not None:
+                resume_weights = weights if shared_precision else async_saver.own_converted_weights(resume_weights)
+        if state is not None:
+            try:
+                state = async_saver.cpu_snapshot(BaseSDTrainProcess._optimizer_checkpoint(
+                    self, checkpoint_step, generation, {}, state))
+            except async_saver.UnsupportedSnapshot as error:
+                print_acc(f"Saving synchronously: {error}")
+                return False
+        snapshot = async_saver.CheckpointSnapshot(self.save_root, name, path, checkpoint_step, metadata,
+                                                  weights, state, pair, resume_weights)
+        prune = partial(BaseSDTrainProcess._prune_saves, self.save_root, self.save_config.max_step_saves_to_keep,
+                        BaseSDTrainProcess._save_artifact_kinds(self), path)
+        writer = getattr(self, '_async_saver', None)
+        if writer is None:
+            self._async_saver = writer = async_saver.AsyncCheckpointWriter()
+        writer.submit(snapshot, prune)
+        return True
 
     def _save_checkpoint(self, step, rawr_pair_save):
         from training_extras import rawr_pair
@@ -1192,9 +1318,15 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
                 filename = f'{lora_name}{step_num}.safetensors'
                 file_path = os.path.join(self.save_root, filename)
+                if BaseSDTrainProcess._queue_periodic_lora(
+                        self, step, rawr_pair_save, file_path, lora_name, save_meta, checkpoint_step, resume_generation):
+                    return
+                save_options = {}
                 if rawr_pair_save is not None:
                     rawr_model_alias = file_path
                     file_path = rawr_pair_save['model']
+                    if getattr(self.network.save_weights, '__func__', None) is ToolkitNetworkMixin.save_weights:
+                        save_options['defer_fold'] = True
                 prev_multiplier = self.network.multiplier
                 self.network.multiplier = 1.0
                 try:
@@ -1205,15 +1337,18 @@ class BaseSDTrainProcess(BaseTrainProcess):
                         # Preserve training precision in the committed resume pair.
                         dtype=None if rawr_pair_save is not None else get_torch_dtype(self.save_config.dtype),
                         metadata=save_meta,
-                        extra_state_dict=embedding_dict
+                        extra_state_dict=embedding_dict, **save_options,
                     )
                 finally:
                     self.network.multiplier = prev_multiplier
                 if rawr_pair_save is not None:
+                    alias_weights = None
+
                     def rawr_model_export(path):
-                        self.network.save_weights(
+                        nonlocal alias_weights
+                        alias_weights = self.network.save_weights(
                             path, dtype=get_torch_dtype(self.save_config.dtype),
-                            metadata=save_meta, extra_state_dict=embedding_dict)
+                            metadata=save_meta, extra_state_dict=embedding_dict, **save_options)
                 # if we have an embedding as well, pair it with the network
 
             # even if added to lora, still save the trigger version
@@ -1367,27 +1502,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
             try:
                 filename = f'optimizer.pt'
                 file_path = os.path.join(self.save_root, filename)
-                try:
-                    state_dict = unwrap_model(self.optimizer).state_dict()
-                except Exception as e:
-                    state_dict = self.optimizer.state_dict()
-                from training_extras import rawr_checkpoint
-                state_dict = rawr_checkpoint.add_state(
-                    state_dict, self.lr_scheduler,
-                    getattr(self, '_rawr_checkpoint_config', None), checkpoint_step,
-                    training_state=(rawr_checkpoint.training_state(self, checkpoint_step)
-                                    if getattr(self, '_rawr_checkpoint_config', None) is not None else None))
-                # which save, step, optimizer and parameters this state belongs to, checked before any resume loads it
-                state_dict[checkpoint_identity.KEY] = checkpoint_identity.record(
-                    self, resume_generation, self.meta['training_info']['completed_steps'], content=unstamped)
-                # the checkpoint above holds the EMA weights (the export); the raw training weights and the shadow
-                # travel here, in the same file and generation, so a resume continues training exactly (OPUS-EMA-01)
-                ema_state = checkpoint_identity.ema_record(getattr(self, 'ema', None))
-                if ema_state is not None:
-                    state_dict[checkpoint_identity.EMA_KEY] = ema_state
-                elif getattr(self, 'network', None) is not None and getattr(self.train_config, 'merge_network_on_save', False):
-                    # The model file holds the merged base, not the newly drawn down factors.
-                    state_dict['aitk_merge_restart'] = [p.detach().cpu() for p in self.network.restart_params()]
+                state_dict = BaseSDTrainProcess._optimizer_checkpoint(
+                    self, checkpoint_step, resume_generation, unstamped)
                 if rawr_pair_save is not None:
                     rawr_extras = None
                     if getattr(self, 'training_extras', None) is not None:
@@ -1395,9 +1511,11 @@ class BaseSDTrainProcess(BaseTrainProcess):
                         rawr_extras = rawr_pair.extras_path(rawr_pair_save)
                         self.training_extras.checkpoint(rawr_extras, curve_dir=self.save_root,
                                                         step=self.meta['training_info']['completed_steps'])
-                    rawr_pair.commit(self.save_root, rawr_pair_save, state_dict,
-                                     rawr_model_alias, lora_name, checkpoint_step, rawr_model_export,
-                                     extras=rawr_extras)
+                    published = rawr_pair.commit(self.save_root, rawr_pair_save, state_dict,
+                                                 rawr_model_alias, lora_name, checkpoint_step, rawr_model_export,
+                                                 extras=rawr_extras)
+                    if published:
+                        write_folded_sibling(rawr_model_alias, alias_weights, save_meta)
                 else:
                     # Write a new file and swap the name, never rewrite in place: an interrupted save keeps the
                     # previous optimizer.pt, and in a folder that once held RAWR pairs optimizer.pt may be a hard
@@ -2606,9 +2724,13 @@ class BaseSDTrainProcess(BaseTrainProcess):
         finally:
             # the loop's commit observers hold this trainer; an error, KeyboardInterrupt or failed save/sample must
             # not leave them on an optimizer a later job in this process may reuse (docs/STATE_MACHINES.md, R01)
-            self._remove_update_commit_observers()
-            # this run no longer writes its folder (OPUS-ONEWRITER-01); the job releases whatever is left
-            BaseTrainProcess.release_save_root(self)
+            try:
+                BaseSDTrainProcess.flush_async_saves(self, close=True)
+            finally:
+                try:
+                    self._remove_update_commit_observers()
+                finally:
+                    BaseTrainProcess.release_save_root(self)
 
     def _check_trainer_accumulation_capability(self):
         """Refuse accumulation settings this trainer's hook_train_loop does not implement, before any model loads.
@@ -3773,6 +3895,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
     def push_to_hub(self, repo_id: str, private: bool = True):
         if not self.accelerator.is_main_process:
             return
+        BaseSDTrainProcess.flush_async_saves(self)
         saved = getattr(self, '_hub_files', {})
         now = hub_publish.file_state(self.save_root, self._save_artifact_kinds(), self.sd.arch)
         if not saved or any(now.get(name) != stamp for name, stamp in saved.items()):

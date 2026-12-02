@@ -18,6 +18,7 @@ from __future__ import annotations
 import os
 import sys
 from collections import OrderedDict
+from collections.abc import Mapping
 
 import torch
 
@@ -64,10 +65,28 @@ def fold_scalars(state_dict) -> tuple:
     return out, folded
 
 
+def _write_folded(dst, state, metadata):
+    from safetensors.torch import save_file
+    from training_extras.rawr_pair import publish_file
+    out, folded = fold_scalars(state)
+    meta = dict(metadata or {})
+    # The sibling has different weights and is for inference only.
+    for key in ('sshs_model_hash', 'sshs_legacy_hash', 'aitk_resume_generation', 'aitk_rawr_generation'):
+        meta.pop(key, None)
+    meta.update(scalar_folded=str(len(folded)), aitk_scalar_folded=str(len(folded)))
+    publish_file(dst, lambda temp: save_file(out, temp, meta))
+    return folded
+
+
+def write_folded_sibling(path, state, metadata):
+    if (isinstance(state, Mapping) and os.environ.get('AITK_AUTO_FOLD_SCALAR', '1') != '0'
+            and any(key.endswith(SCALAR_SUFFIX) for key in state)):
+        _write_folded(os.path.splitext(path)[0] + '-comfy.safetensors', state, metadata)
+
+
 def export_file(src: str, dst: str | None = None) -> tuple:
     """Write the folded copy of a .safetensors LoRA. Returns (dst, number of scalars folded, their min, their max)."""
     from safetensors import safe_open
-    from safetensors.torch import save_file
 
     if dst is None:
         root, ext = os.path.splitext(src)
@@ -79,9 +98,7 @@ def export_file(src: str, dst: str | None = None) -> tuple:
         meta = dict(f.metadata() or {})
         for k in f.keys():
             state[k] = f.get_tensor(k)
-    out, folded = fold_scalars(state)
-    meta["scalar_folded"] = str(len(folded))
-    save_file(out, dst, meta)
+    folded = _write_folded(dst, state, meta)
     vals = list(folded.values())
     return dst, len(vals), (min(vals) if vals else None), (max(vals) if vals else None)
 

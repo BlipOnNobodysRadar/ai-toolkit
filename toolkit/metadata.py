@@ -2,7 +2,7 @@ import json
 from collections import OrderedDict
 from io import BytesIO
 
-import psutil
+from toolkit.async_saver import available_ram
 import safetensors
 from safetensors import safe_open
 
@@ -46,7 +46,7 @@ def add_model_hash_to_meta(state_dict, meta: OrderedDict) -> OrderedDict:
     meta.pop("sshs_model_hash", None)
     meta.pop("sshs_legacy_hash", None)
     size = sum(t.numel() * t.element_size() for t in state_dict.values())
-    available = psutil.virtual_memory().available
+    available = available_ram()
     if size * 2 > available:
         print(f"Skipping the model hash: it would serialise {size / 2**30:.1f} GiB in RAM "
               f"with {available / 2**30:.1f} GiB available")

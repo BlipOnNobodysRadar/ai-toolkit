@@ -14,6 +14,7 @@ from tqdm import tqdm
 from toolkit.config_modules import NetworkConfig
 from toolkit.lorm import extract_conv, extract_linear, count_parameters
 from toolkit.metadata import add_model_hash_to_meta
+from toolkit.lora_scalar_export import write_folded_sibling
 from toolkit.paths import KEYMAPS_ROOT
 from toolkit.saving import get_lora_keymap_from_model_keymap
 from optimum.quanto import QBytesTensor
@@ -766,6 +767,18 @@ class ToolkitNetworkMixin:
         return keymap
     
     def get_state_dict(self: Network, extra_state_dict=None, dtype=torch.float16):
+        return self._format_save_weights(self._cpu_save_weights(extra_state_dict, dtype))
+
+    def get_pair_state_dicts(self: Network, dtype):
+        """Stage the native tensors once. PEFT alpha scaling and model conversion follow each dtype cast."""
+        native = self._cpu_save_weights(None, None)
+        if all(value.dtype == dtype for value in native.values()):
+            formatted = self._format_save_weights(native)
+            return formatted, formatted
+        export = OrderedDict((key, value.to(dtype=dtype, copy=True)) for key, value in native.items())
+        return self._format_save_weights(native), self._format_save_weights(export)
+
+    def _cpu_save_weights(self: Network, extra_state_dict, dtype):
         keymap = self.get_keymap()
 
         save_keymap = {}
@@ -777,9 +790,15 @@ class ToolkitNetworkMixin:
         state_dict = self.state_dict()
         save_dict = OrderedDict()
 
+        def cpu_weight(value):
+            # Preserve the legacy CPU dtype conversion (including device-specific rounding).
+            value = value.detach()
+            if value.device.type == 'cpu':
+                return value.to(dtype=dtype, copy=True, memory_format=torch.contiguous_format)
+            return value.to('cpu', memory_format=torch.contiguous_format).to(dtype)
+
         for key in list(state_dict.keys()):
-            v = state_dict[key]
-            v = v.detach().clone().to("cpu").to(dtype)
+            v = cpu_weight(state_dict[key])
             save_key = save_keymap[key] if key in save_keymap else key
             save_dict[save_key] = v
             del state_dict[key]
@@ -787,10 +806,11 @@ class ToolkitNetworkMixin:
         if extra_state_dict is not None:
             # add extra items to state dict
             for key in list(extra_state_dict.keys()):
-                v = extra_state_dict[key]
-                v = v.detach().clone().to("cpu").to(dtype)
-                save_dict[key] = v
+                save_dict[key] = cpu_weight(extra_state_dict[key])
 
+        return save_dict
+
+    def _format_save_weights(self: Network, save_dict):
         if self.peft_format:
             # lora_down = lora_A
             # lora_up = lora_B
@@ -826,13 +846,16 @@ class ToolkitNetworkMixin:
         
         if self.base_model_ref is not None:
             save_dict = self.base_model_ref().convert_lora_weights_before_save(save_dict)
+        for key, value in save_dict.items():
+            save_dict[key] = value.contiguous()
         return save_dict
 
     def save_weights(
             self: Network,
             file, dtype=torch.float16,
             metadata=None,
-            extra_state_dict: Optional[OrderedDict] = None
+            extra_state_dict: Optional[OrderedDict] = None,
+            *, defer_fold=False,
     ):
         save_dict = self.get_state_dict(extra_state_dict=extra_state_dict, dtype=dtype)
         
@@ -846,14 +869,17 @@ class ToolkitNetworkMixin:
         
         if self.base_model_ref is not None and hasattr(self.base_model_ref(), 'save_lora'):
             # call the base model save lora method
-            self.base_model_ref().save_lora(save_dict, file, metadata)
-            return
-        
-        if os.path.splitext(file)[1] == ".safetensors":
+            save_dict = self.base_model_ref().save_lora(save_dict, file, metadata)
+        elif os.path.splitext(file)[1] == ".safetensors":
             from safetensors.torch import save_file
             save_file(save_dict, file, metadata)
         else:
             torch.save(save_dict, file)
+            return
+        if defer_fold:
+            # A RAWR writer targets a private slot or a temporary export name.
+            return save_dict
+        write_folded_sibling(file, save_dict, metadata)
 
     def load_weights(self: Network, file, force_weight_mapping=False):
         # allows us to save and load to and from ldm weights
