@@ -2,6 +2,7 @@
 # Source: https://github.com/kozistr/pytorch_optimizer/blob/main/pytorch_optimizer/optimizer/ademamix.py
 
 import math
+from functools import lru_cache
 from typing import Callable, Dict, Optional, Tuple, Union, List, Literal
 
 import torch
@@ -16,6 +17,17 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+@lru_cache(None)
+def _exm_cuda_backend(device):
+    if torch.version.cuda and torch.cuda.get_device_capability(device)[0] >= 8:
+        try:
+            from . import exm_triton
+        except (ImportError, OSError):
+            return None
+        return exm_triton
+    return None
+
+
 _NS_COEFFICIENTS = (
     (3955/1024, -8306/1024, 5008/1024),
     (3735/1024, -6681/1024, 3463/1024),
@@ -28,7 +40,7 @@ _NS_COEFFICIENTS = (
 
 # https://github.com/kozistr/pytorch_optimizer/blob/6397d56279ad80b26c4bba7fb4b04852b517fdeb/pytorch_optimizer/optimizer/shampoo_utils.py#L533
 @torch.no_grad()
-def zero_power_via_newton_schulz_6(grad: torch.Tensor) -> torch.Tensor:
+def zero_power_via_newton_schulz_6(grad: torch.Tensor, separate_scale=False):
     r"""Compute the zeroth power / orthogonalization of G.
 
     Newton-Schulz iteration to compute the zeroth power / orthogonalization of G. We opt to use a quintic iteration
@@ -59,7 +71,10 @@ def zero_power_via_newton_schulz_6(grad: torch.Tensor) -> torch.Tensor:
         X = X.T
 
     # Gradient scaling adaptation from: https://github.com/leloykun/adaptive-muon
-    X = torch.einsum('ij,ij->', grad.type_as(X), X).clamp(-1.0, 1.0) * X
+    scale = torch.einsum('ij,ij->', grad.type_as(X), X).clamp(-1.0, 1.0)
+    if separate_scale:
+        return X.reshape(G_shape), scale
+    X = scale * X
 
     return X.view(G_shape)
 
@@ -1206,6 +1221,7 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
         state_storage_device: str|torch.device = "cpu",
         foreach: bool = True,
         foreach_chunk_bytes: int = 128 * 1024**2,
+        use_triton: bool = True,
         **kwargs,
     ):
         self.validate_learning_rate(lr)
@@ -1235,6 +1251,7 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
         self.foreach = foreach and not any(kwargs.get(k) for k in
                                            ('stochastic_rounding', 'd_coef', 'kahan_sum'))
         self.foreach_chunk_bytes = foreach_chunk_bytes
+        self.use_triton = use_triton  # execution policy, never serialized
         self.state_storage_dtype = final_dtype
         self.state_storage_device = state_storage_device
 
@@ -1300,6 +1317,14 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
                 state[key] = value
         return state
 
+    def _triton_backend(self, group, p):
+        if (self.use_triton and group.get('use_triton', True) and p.is_cuda
+                and p.dtype in (torch.float32, torch.bfloat16)
+                and self.state_storage_dtype in (torch.float32, torch.bfloat16)
+                and isinstance(group['alpha'], (int, float))):
+            return _exm_cuda_backend(p.device)
+        return None
+
     def _batches(self, group, cuda_available):
         """Yield (original last index, parameters, use foreach) in RNG/writeback order."""
         enabled = (
@@ -1325,9 +1350,10 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
                 continue
             # StableSPAM, RMS and packing use at most five full FP32 rows at
             # once. Newton-Schulz and the moment update subdivide this window
-            # independently. Keep oversized singleton work on the scalar path.
+            # independently. Oversized fused singletons retain scalar normalization.
             cost = (5 * p.numel() + 16) * 4
-            eligible = ((8 * p.numel() + 16) * 4 <= self.foreach_chunk_bytes
+            fits = (8 * p.numel() + 16) * 4 <= self.foreach_chunk_bytes
+            eligible = ((fits or self._triton_backend(group, p) is not None)
                         and type(p) in (torch.Tensor, torch.nn.Parameter) and type(p.grad) is torch.Tensor
                         and p.dtype in (torch.float32, torch.float16, torch.bfloat16)
                         and p.device.type in ('cpu', 'cuda') and not (cuda_available and p.device.type == 'cpu')
@@ -1341,7 +1367,8 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
                 eligible = (p_store != g_store and p_store not in weights
                             and p_store not in gradients and g_store not in weights)
                 state = self.state.get(p)
-                if state and not (state['exp_avg'].is_contiguous() and state['exp_avg_sq'].is_contiguous()):
+                if state and not all(state[k].is_contiguous() and state[k].shape == p.shape
+                                     for k in ('exp_avg', 'exp_avg_sq')):
                     eligible = False
             host_writes = p.device.type == 'cuda' and torch.device(self.state_storage_device).type == 'cpu'
             key = (p.device, p.dtype, p.numel(), bool(p.ndim), i // self.sync_chunk_size if host_writes else None)
@@ -1378,7 +1405,7 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
         return grad
 
     @staticmethod
-    def _batch_newton_schulz(rows, n):
+    def _batch_newton_schulz(rows, n, separate_scale=False):
         # Match the reference GEMM strides for tall and wide inputs. Packing a
         # transposed tall input as a contiguous wide matrix can flip cautious
         # signs on rank-512 gradients. Explicit BMM avoids per-iteration vmap views.
@@ -1395,10 +1422,17 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
         result = (x.mT if n > matrices.size(2) else x).reshape_as(rows)
         # Same per-matrix dot in the original flattened order, including tall factors.
         dot = torch.bmm(rows.unsqueeze(1), result.unsqueeze(2)).view(-1, 1)
-        return result.mul_(dot.clamp_(-1., 1.))
+        dot.clamp_(-1., 1.)
+        return (result, dot) if separate_scale else result.mul_(dot)
 
-    def _normalized_gradients(self, group, params, states):
+    def _normalized_gradients(self, group, params, states, separate_scale=False):
         """Batch equal-length reductions, including both orientations of a LoRA factor."""
+        if len(params) == 1 and (8 * params[0].numel() + 16) * 4 > self.foreach_chunk_bytes:
+            # Wave 1 used the scalar normalization (including its epsilon cache)
+            # for these larger factors. Keep its GEMM layout and peak workspace.
+            p = params[0]
+            grad, eps, scale = self._scalar_gradient(p.grad.float(), None, group, states[0], {}, separate_scale)
+            return grad.reshape(1, -1), eps.reshape(1, 1), [scale]
         rows = torch.stack([p.grad.view(-1) for p in params]).float()
         if group['use_stable_spam_clipping']:
             rows = self._batch_spam(rows, states, group['step'], group['eps_floor'])
@@ -1406,7 +1440,11 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
         eps = group['eps']
         if group['eps_floor'] is not None and group['eps_floor'] < eps:
             eps = (rms * group['eps2']).clamp_(group['eps_floor'], eps)
-        rows.div_(rms.clamp_min_(1.))
+        rms.clamp_min_(1.)
+        scales = [None] * len(params)
+        if separate_scale and not (group['use_newton_schulz'] and params[0].ndim):
+            return rows, eps, rms.unbind()
+        rows.div_(rms)
         if group['use_newton_schulz'] and params[0].ndim:
             orientations = {}
             for i, p in enumerate(params):
@@ -1418,19 +1456,33 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
                 # intermediate Gram matrices. Singles use the scalar workspace.
                 capacity = max(1, available // (4 * (4 * rows.size(1) + 4 * gram_size)))
                 if len(indices) == len(rows) and len(rows) <= capacity:
-                    rows = self._batch_newton_schulz(rows, n)
+                    result = self._batch_newton_schulz(rows, n, separate_scale)
+                    if separate_scale:
+                        rows, factors = result
+                        scales = factors.unbind()
+                    else:
+                        rows = result
                     break
                 for start in range(0, len(indices), capacity):
                     subset = indices[start:start + capacity]
                     if len(subset) == 1:
                         row = rows[subset[0]]
-                        row.copy_(zero_power_via_newton_schulz_6(row.view(n, -1)).reshape(-1))
+                        result = zero_power_via_newton_schulz_6(row.view(n, -1), separate_scale)
+                        if separate_scale:
+                            result, scales[subset[0]] = result
+                        row.copy_(result.reshape(-1))
+                        del result
                     else:
                         batch = torch.stack([rows[i] for i in subset])
-                        for i, out in zip(subset, self._batch_newton_schulz(batch, n)):
+                        result = self._batch_newton_schulz(batch, n, separate_scale)
+                        if separate_scale:
+                            result, factors = result
+                            for i, factor in zip(subset, factors):
+                                scales[i] = factor
+                        for i, out in zip(subset, result):
                             rows[i].copy_(out)
-                        del batch, out
-        return rows, eps
+                        del batch, out, result
+        return rows, eps, scales
 
     def _update_moments_and_weights(self, group, params, states, rows, eps, beta1, beta2):
         step, device = group['step'], params[0].device
@@ -1471,7 +1523,14 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
 
     def _foreach_chunk(self, group, params, beta1, beta2, cuda_available):
         states = [self._moments(p, cuda_available) for p in params]
-        rows, eps = self._normalized_gradients(group, params, states)
+        backend = self._triton_backend(group, params[0])
+        rows, eps, scales = self._normalized_gradients(group, params, states, backend is not None)
+        if backend is not None:
+            with torch.cuda.device_of(params[0]):
+                for i, (p, state) in enumerate(zip(params, states)):
+                    backend.update(p, state, rows[i], eps[i] if torch.is_tensor(eps) else eps,
+                                   group, beta1, beta2, scales[i])
+            return
         # Keep the packed gradients, but page through moment and weight
         # workspaces in source order so stochastic writeback consumes the same RNG.
         available = self.foreach_chunk_bytes - rows.nbytes
@@ -1533,43 +1592,14 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
 
         return beta_end
 
-    def _scalar_param(self, p, group, compute_device, state, beta1, beta2, corrections, wd_scalars, spam_bias_terms):
-        step = group['step']
-        adopt_clip, bias_correction1, bias_correction2_sqrt = corrections
-        use_orthograd = group['use_orthograd']
-        use_compass = group['use_compass']
-        use_adabelief = group['use_adabelief']
-        use_newton_schulz = group['use_newton_schulz']
-        update_strategy = group['update_strategy']
-        update_strategy_scale = group['update_strategy_scale']
-        amsgrad_min_decay_rate = group['amsgrad_min_decay_rate']
-        amsgrad_max_decay_rate = group['amsgrad_max_decay_rate']
+    def _scalar_gradient(self, grad, p_fp32, group, state, spam_bias_terms, separate_scale=False):
         torch_compile = group['torch_compile']
-        use_stable_spam_clipping = group['use_stable_spam_clipping']
+        step = group['step']
         eps_floor = group['eps_floor']
-        apply_ortho_to_group = group.get('is_ortho_group', False)
-        grad = p.grad
-        # 1. Queue Host-to-Device copy
-        # Move first, then cast on the compute device: a combined
-        # device+dtype .to() converts on the CPU into a pageable temp,
-        # which makes the H2D host-synchronous and doubles bf16 bytes.
-        # bf16/fp16 -> fp32 is exact, so results are unchanged.
-        exp_avg = state["exp_avg"].to(
-            compute_device, non_blocking=True
-        ).to(torch.float32)
-        exp_avg_sq = state["exp_avg_sq"].to(
-            compute_device, non_blocking=True
-        ).to(torch.float32)
-
-        grad = grad.to(compute_device, non_blocking=True).to(torch.float32)
-        p_fp32 = (
-            p.to(compute_device, non_blocking=True).to(torch.float32)
-        )
-
-        if apply_ortho_to_group and use_orthograd:
+        if group.get('is_ortho_group') and group['use_orthograd']:
             _paper_orthograd(param=p_fp32, grad=grad)
 
-        if use_stable_spam_clipping:
+        if group['use_stable_spam_clipping']:
             if torch_compile:
                 grad = stable_spam_clipping_compiled(state,
                                     grad,
@@ -1587,12 +1617,16 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
         curr_eps = adaptive_eps(grad, group, rms_grad=rms_grad)
 
         # RMS Norm
-        grad_normed = grad.div(rms_grad.clamp_min_(1))
+        rms_grad.clamp_min_(1)
+        grad_normed = grad.div(rms_grad)
 
-        if use_newton_schulz:
+        if group['use_newton_schulz']:
             if grad_normed.ndim > 0:
                 if torch_compile:
                     grad_normed = zero_power_via_newton_schulz_6_compile(grad_normed)
+                elif separate_scale:
+                    matrix, scale = zero_power_via_newton_schulz_6(grad_normed, True)
+                    return matrix, curr_eps, scale
                 else:
                     grad_normed = zero_power_via_newton_schulz_6(grad_normed)
             elif grad_normed.numel() > 1:
@@ -1600,6 +1634,25 @@ class SimplifiedAdEMAMixExM(BaseOptimizer):
                     grad_normed = bias_rms_compile(grad_normed)
                 else:
                     grad_normed = bias_rms(grad_normed)
+
+        return grad_normed, curr_eps, None
+
+    def _scalar_param(self, p, group, compute_device, state, beta1, beta2, corrections, wd_scalars, spam_bias_terms):
+        step = group['step']
+        adopt_clip, bias_correction1, bias_correction2_sqrt = corrections
+        use_compass = group['use_compass']
+        use_adabelief = group['use_adabelief']
+        update_strategy = group['update_strategy']
+        update_strategy_scale = group['update_strategy_scale']
+        amsgrad_min_decay_rate = group['amsgrad_min_decay_rate']
+        amsgrad_max_decay_rate = group['amsgrad_max_decay_rate']
+        torch_compile = group['torch_compile']
+        # Transfer at storage precision, then promote on the compute device.
+        exp_avg = state["exp_avg"].to(compute_device, non_blocking=True).float()
+        exp_avg_sq = state["exp_avg_sq"].to(compute_device, non_blocking=True).float()
+        grad = p.grad.to(compute_device, non_blocking=True).float()
+        p_fp32 = p.to(compute_device, non_blocking=True).float()
+        grad_normed, curr_eps, _ = self._scalar_gradient(grad, p_fp32, group, state, spam_bias_terms)
 
         # Adaptive ema
         mask = (grad_normed * exp_avg > 0).to(grad_normed.dtype)
