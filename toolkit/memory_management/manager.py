@@ -1,5 +1,7 @@
 import ctypes
 import gc
+import os
+import weakref
 from collections import defaultdict
 
 import torch
@@ -9,6 +11,7 @@ from .manager_modules import (
     OstrisLinearLayerMemoryManager,
     EmbeddingLayerMemoryManager,
     _DEVICE_STATE,
+    _ExecutionOrder,
     _move_own_param,
     _storage_device,
     _ensure_cpu_pinned,
@@ -131,11 +134,15 @@ def _offload_plan(root, fraction, ignore):
 
 
 class MemoryManager:
+    _cuda_managers = defaultdict(weakref.WeakSet)
+
     def __init__(
         self,
         module: torch.nn.Module,
         process_device: torch.device = torch.device("cpu"),
     ):
+        self.order = None
+        self.packable = set()
         self.module: torch.nn.Module = module
         self.process_device: torch.device = process_device
         self.resident_modules: list[torch.nn.Module] = []
@@ -155,12 +162,11 @@ class MemoryManager:
                     target_device = torch.device(arg)
                 except (TypeError, RuntimeError):
                     pass
-            elif isinstance(arg, torch.device):
-                target_device = arg
-        move_resident = target_device is not None and (
-            torch.device(target_device) == torch.device(self.process_device)
-        )
-        if move_resident:
+        if target_device is not None:
+            target_device = torch.device(target_device)
+            if target_device.type == self.process_device.type == "cuda" and target_device.index is None:
+                target_device = torch.device("cuda", torch.cuda.current_device())
+        if target_device == self.process_device:
             self._place_resident(self.process_device)
         # check for a dtype argument
         dtype = None
@@ -201,6 +207,9 @@ class MemoryManager:
             # already attached
             return
 
+        device = torch.device(device)
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
         plan, offloaded, resident, aliases, tied_views = _offload_plan(module, offload_percent, ignore_modules)
         module._memory_manager = cls(module, device)
 
@@ -238,6 +247,13 @@ class MemoryManager:
             module._mm_orig_class = None
 
         manager = module._memory_manager
+        prefetch = bool(plan) and device.type == "cuda" and os.environ.get("AITK_OFFLOAD_PREFETCH", "1") != "0"
+        if prefetch:
+            # Shared registrations and aliased views must keep their storage topology.
+            tied = {id(table[name]) for refs in aliases for table, name in refs}
+            tied.update(id(table[name]) for _, layouts in tied_views for table, name, *_ in layouts)
+            manager.packable = {m for m, kind in plan.items() if kind is OstrisLinearLayerMemoryManager
+                                and not any(id(t) in tied for t in (*m._buffers.values(), m.bias))}
         manager.offloaded_bytes, manager.resident_bytes = offloaded, resident
         print_acc(f"Layer offload: {offloaded:,} offloaded bytes, {resident:,} resident bytes "
                   f"({len(plan)} managed layers)")
@@ -273,6 +289,29 @@ class MemoryManager:
             for alias_table, alias_name in registrations[1:]:
                 alias_table[alias_name] = canonical
 
+        if device.type == "cuda":
+            cls._cuda_managers[device].add(manager)
+        if prefetch:
+            manager.order = _ExecutionOrder(module)
+
+    def _close(self):
+        if self.order is not None:
+            self.order.close()
+        device = self.process_device
+        owners = self._cuda_managers.get(device)
+        if owners is not None:
+            owners.discard(self)
+            if not owners:
+                del self._cuda_managers[device]
+                state = _DEVICE_STATE.pop(device, {})
+                transfer = state.get("transfer_stream")
+                if transfer is not None:
+                    # On-demand slots can still be in use on a compute stream.
+                    for event in (*state["fwd_slot_free"], *state["bwd_slot_free"]):
+                        transfer.wait_event(event)
+                    transfer.synchronize()
+                    state["transfer_grad_stream"].synchronize()
+
     @classmethod
     def detach(cls, module: torch.nn.Module):
         """
@@ -289,6 +328,7 @@ class MemoryManager:
             module.__class__ = module._mm_orig_class
             del module._mm_orig_class
 
+        module._memory_manager._close()
         module._memory_manager._place_resident(torch.device("cpu"))
 
         if hasattr(module, "_mm_to"):
@@ -343,13 +383,6 @@ class MemoryManager:
             if hasattr(child, "_is_memory_managed"):
                 del child._is_memory_managed
 
-        keys_to_delete = [
-            dev for dev in _DEVICE_STATE
-            if isinstance(dev, torch.device) and dev.type == "cuda"
-        ]
-        for key in keys_to_delete:
-            del _DEVICE_STATE[key]
-
         torch.cuda.empty_cache()
 
     @classmethod
@@ -366,6 +399,7 @@ class MemoryManager:
         call release_cached_memory() afterward to get the RSS back.
         """
         if hasattr(module, "_memory_manager"):
+            module._memory_manager._close()
             if hasattr(module, "_mm_to"):
                 module.to = module._mm_to
                 del module._mm_to
@@ -391,13 +425,6 @@ class MemoryManager:
                     del child._memory_management_device
                 if hasattr(child, "_is_memory_managed"):
                     del child._is_memory_managed
-
-            keys_to_delete = [
-                dev for dev in _DEVICE_STATE
-                if isinstance(dev, torch.device) and dev.type == "cuda"
-            ]
-            for key in keys_to_delete:
-                del _DEVICE_STATE[key]
 
         # bypass any overridden/nopped-out .to() so the storages are actually freed
         torch.nn.Module.to(module, "meta")

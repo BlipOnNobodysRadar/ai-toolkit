@@ -82,12 +82,15 @@ def preference_logits(policy_errors, reference_errors, beta):
 
 
 def pair_weights(logits, multipliers):
-    weights = logits.new_tensor(multipliers)
+    # Loader multipliers are host scalars. Validate them before H2D, so the
+    # validity check does not fence all preceding policy work on CUDA.
+    device = multipliers.device if isinstance(multipliers, torch.Tensor) else 'cpu'
+    weights = torch.as_tensor(multipliers, device=device, dtype=logits.dtype).detach()
     if logits.ndim != 1 or weights.shape != logits.shape:
         raise ValueError('DPO loss_multiplier requires one scalar per pair')
     if not (torch.isfinite(weights) & (weights >= 0)).all():
         raise ValueError('DPO loss_multiplier must be finite and nonnegative')
-    return weights
+    return weights.to(logits.device, non_blocking=True)
 
 
 def composite_loss(config, preference_loss, positive_drift, chosen_error):
@@ -101,9 +104,11 @@ def composite_loss(config, preference_loss, positive_drift, chosen_error):
 
 
 @torch.no_grad()
-def accumulate_dpo_metrics(trainer, weights, logits, chosen_delta, rejected_delta):
+def accumulate_dpo_metrics(trainer, weights, logits, chosen_delta, rejected_delta, positive_drift=None):
     # Normalize telemetry by total pair weight. A zero-weight window contributes zero.
-    values = torch.stack((logits, logits > 0, chosen_delta, rejected_delta, chosen_delta.relu()))
+    if positive_drift is None:
+        positive_drift = chosen_delta.relu()
+    values = torch.stack((logits, logits > 0, chosen_delta, rejected_delta, positive_drift))
     if weights.device.type != 'mps':
         weights = weights.double()
     totals = torch.cat(((values * weights).sum(dim=1), weights.sum().reshape(1)))
@@ -181,20 +186,20 @@ def train_dpo_accumulation(trainer, batch, accum_scale):
         with network:
             with trainer.timer('dpo_policy'):
                 policy_errors = prediction_errors(trainer.predict_noise(noisy, timesteps, conditioning), target)
-                chosen_err, _rejected_err = policy_errors.chunk(2)
-                chosen_delta, rejected_delta = (policy_errors - frozen_errors.detach()).chunk(2)
+                chosen_delta, rejected_delta = (policy_errors - frozen_errors).chunk(2)
                 logits = (0.5 * trainer.train_config.dpo_beta) * (rejected_delta - chosen_delta)
                 weights = pair_weights(logits, batch.loss_multiplier_list)
                 dpo_loss = -F.logsigmoid(logits)
-                total_loss = composite_loss(trainer.train_config, dpo_loss, chosen_delta.relu(), chosen_err)
+                positive_drift = chosen_delta.relu()
+                total_loss = composite_loss(trainer.train_config, dpo_loss, positive_drift, policy_errors[:logits.shape[0]])
                 loss = (total_loss * weights).mean()
                 if not torch.isfinite(loss):
                     raise FloatingPointError('Non-finite DPO loss')
             with trainer.timer('backward'):
-                trainer.accelerator.backward(loss * accum_scale)
+                trainer.accelerator.backward(loss if accum_scale == 1.0 else loss * accum_scale)
     finally:
         network.is_active = previous_active
         network.multiplier = previous_multiplier
 
-    accumulate_dpo_metrics(trainer, weights, logits, chosen_delta, rejected_delta)
+    accumulate_dpo_metrics(trainer, weights, logits, chosen_delta, rejected_delta, positive_drift)
     return loss.detach()

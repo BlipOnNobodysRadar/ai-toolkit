@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 import torch.nn.functional as F
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from .optim import evaluation_optimizer
 from toolkit.noise_augmentation import disable_noise_augmentation
@@ -487,6 +488,33 @@ def _check_validation_disjoint(trainer):
         warnings.warn(msg, UserWarning, stacklevel=2)
 
 
+def _config_revision(config):
+    # Take a value snapshot, including nested dataset/model options that can be
+    # edited in place. Toolkit configs contain JSON values, paths and dtype names.
+    return json.dumps(config, sort_keys=True, default=lambda obj: vars(obj) if hasattr(obj, '__dict__') else str(obj))
+
+
+def _setup_revision(cfg):
+    # setup() freezes a loader draw. Rebuild it if either arm, its captions, or
+    # a JSON dataset index changes on disk between validation passes.
+    files = set()
+    for dataset in cfg.datasets:
+        for root in (_config_path(dataset), _raw_value(dataset, 'rejected_path')):
+            if root:
+                files.update(_collect_files_from_root(root))
+                if os.path.isfile(root):
+                    files.add(os.fspath(root))
+    manifest = []
+    for path in sorted(files):
+        try:
+            stat = os.stat(path)
+        except FileNotFoundError:
+            continue
+        manifest.append((path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    return (_config_revision(cfg.datasets), cfg.seed, cfg.max_batches,
+            getattr(cfg, 'resolution', None), tuple(manifest))
+
+
 def setup(trainer):
     _check_validation_disjoint(trainer)
     from toolkit.data_loader import get_dataloader_from_datasets
@@ -575,22 +603,36 @@ def setup(trainer):
     trainer._validation_cache = {'native_batches': cache}
     if paired_validation:
         trainer._validation_cache['paired'] = True
+        trainer._validation_cache['setup_revision'] = _setup_revision(cfg)
 
 
 def _tensor_revision(tensor):
     # Held-out tensors are immutable snapshots from setup. Track replacement and
     # in-place edits without reading image-sized payloads on every validation.
     version = object() if torch.is_inference(tensor) else tensor._version
-    return (id(tensor), version, tensor.dtype, tensor.device)
+    # Ostris._apply can recreate typed FP8 views on a no-op device move.
+    # A weak storage handle survives re-wrapping and prevents address reuse
+    # from aliasing a previous checkpoint, without retaining the weight bytes.
+    if hasattr(tensor, "__tensor_flatten__"):
+        names, _ = tensor.__tensor_flatten__()
+        storage = tuple(_tensor_revision(getattr(tensor, name)) for name in names)
+    else:
+        storage = StorageWeakRef(tensor.untyped_storage())
+    return (type(tensor), tensor.dtype, tensor.device, tensor.shape, tensor.stride(),
+            tensor.storage_offset(), version, storage)
 
 
-def _reference_revision(trainer):
+def _reference_revision(trainer, cfg):
     sd = trainer.sd
     assistant = getattr(sd, "assistant_lora", None)
     modules = [m for m in (sd.unet, assistant) if isinstance(m, torch.nn.Module)]
     policy_ids = {id(p) for p in trainer.network.parameters()} if isinstance(trainer.network, torch.nn.Module) else set()
     predictor = trainer.predict_noise
-    return (id(sd), id(sd.unet), id(getattr(predictor, "__func__", predictor)),
+    model = getattr(trainer, 'model_config', getattr(sd, 'model_config', None))
+    return (_config_revision(model), _config_revision(cfg), getattr(sd, 'is_flow_matching', None),
+            tuple(getattr(trainer.train_config, k, None) for k in ('dtype', 'cfg_scale', 'cfg_rescale', 'bypass_guidance_embedding')),
+            _config_revision(sd.noise_scheduler.config),
+            torch.get_float32_matmul_precision(), id(sd), id(sd.unet), id(getattr(predictor, "__func__", predictor)),
             id(sd.noise_scheduler), sd.noise_scheduler.config.num_train_timesteps,
             getattr(sd, "prediction_type", None), getattr(trainer, "_merged_base_generation", 0),
             id(assistant), getattr(assistant, "is_active", None), repr(getattr(assistant, "multiplier", None)),
@@ -607,7 +649,8 @@ def _conditioning_revision(embeds):
         return None
 
     if hasattr(embeds, "keys"):
-        return tuple((key, revision(embeds[key])) for key in embeds.keys())
+        return (tuple(getattr(embeds, "frozen_dtype_keys", ())),
+                tuple((key, revision(embeds[key])) for key in embeds.keys()))
     return tuple(revision(getattr(embeds, key, None)) for key in ("text_embeds", "pooled_embeds", "attention_mask"))
 
 
@@ -643,10 +686,12 @@ def _validate_paired(trainer, cfg, phase, device, dtype):
         trainer.sd.unet.eval()
         network.multiplier = 1.0
         with torch.no_grad(), optimizer_ctx, network:
-            revision = _reference_revision(trainer)
-            if revision != trainer._validation_cache.get("reference_revision"):
+            use_cache = os.environ.get("AITK_DPO_VAL_REF_CACHE", "1") != "0"
+            revision = _reference_revision(trainer, cfg) if use_cache else None
+            if not use_cache or revision != trainer._validation_cache.get("reference_revision"):
                 for cached in cache:
                     cached.pop("reference_errors", None)
+                    cached.pop("reference_inputs", None)
                 trainer._validation_cache["reference_revision"] = revision
             for batch_index, cached in enumerate(cache):
                 pair_latents_cpu = cached['latents']
@@ -664,14 +709,16 @@ def _validate_paired(trainer, cfg, phase, device, dtype):
                     raise ValueError('Cached DPO validation noise is not one value per pair')
 
                 # Each cache entry belongs to this dataset batch, including both arms and its prompt.
-                data_key = (tuple(chosen_ids), _tensor_revision(pair_latents_cpu),
-                            _tensor_revision(cached['noise']), _conditioning_revision(embeds_cpu),
-                            getattr(cfg, 'seed', 42) + batch_index, dtype, device,
-                            torch.is_autocast_enabled(device.type), torch.get_autocast_dtype(device.type))
-                if cached.get("reference_inputs") != data_key:
-                    cached["reference_inputs"] = data_key
-                    cached.pop("reference_errors", None)
-                reference_by_sigma = cached.setdefault("reference_errors", {})
+                reference_by_sigma = {}
+                if use_cache:
+                    data_key = (tuple(chosen_ids), _tensor_revision(pair_latents_cpu),
+                                _tensor_revision(cached['noise']), _conditioning_revision(embeds_cpu),
+                                getattr(cfg, 'seed', 42) + batch_index, dtype, device,
+                                torch.is_autocast_enabled(device.type), torch.get_autocast_dtype(device.type))
+                    if cached.get("reference_inputs") != data_key:
+                        cached["reference_inputs"] = data_key
+                        cached.pop("reference_errors", None)
+                    reference_by_sigma = cached.setdefault("reference_errors", {})
                 batch_start = global_pair_index
                 global_pair_index += pair_count
                 for sigma in cfg.validation_sigmas:
@@ -679,7 +726,7 @@ def _validate_paired(trainer, cfg, phase, device, dtype):
                         # Every pair gets the same cached noise and timestep on
                         # both arms, and a fresh batch view leaves the cache
                         # reusable for the next sigma/pass.
-                        latents = pair_latents_cpu.to(device, dtype=dtype).clone()
+                        latents = pair_latents_cpu.to(device, dtype=dtype, copy=True)
                         noise = noise_cpu.to(device, dtype=dtype)
                         noise_pair = torch.cat((noise, noise), dim=0)
                         timesteps = _timesteps_for_sigma(
@@ -692,11 +739,11 @@ def _validate_paired(trainer, cfg, phase, device, dtype):
                         conditioning = concat_prompt_embeds([embeds, embeds])
 
                         reference = reference_by_sigma.get(float(sigma))
-                        if reference is None:
+                        cache_miss = reference is None
+                        if cache_miss:
                             # Isolate reference RNG so a hit and a miss leave the same policy draw.
                             with fixed_rng(getattr(cfg, 'seed', 42) + batch_index, device):
                                 reference = reference_errors(trainer, noisy, timesteps, conditioning, target)
-                            reference_by_sigma[float(sigma)] = reference.detach().cpu()
                         else:
                             reference = reference.to(device)
                         policy_pred = trainer.predict_noise(noisy, timesteps, conditioning)
@@ -716,11 +763,18 @@ def _validate_paired(trainer, cfg, phase, device, dtype):
                             composite = weights * composite_loss(
                                 trainer.train_config, losses, positive_drift, policy[:pair_count])
 
-                        for pair_index in range(pair_count):
-                            rejected_index = pair_count + pair_index
-                            chosen_gain = reference[pair_index] - policy[pair_index]
-                            rejected_gain = reference[rejected_index] - policy[rejected_index]
-                            strict_correct = bool(margins[pair_index].item() > 0)
+                        # One device-to-host read for every pair and metric at this sigma.
+                        columns = [losses, margins, *policy.chunk(2), *reference.chunk(2),
+                                   chosen_delta, rejected_delta, positive_drift,
+                                   *(reference - policy).chunk(2)]
+                        if composite is not None:
+                            columns.append(composite)
+                        host_metrics = torch.stack(columns, dim=1).cpu()
+                        if use_cache and cache_miss:
+                            # Reuse this transfer. Store only the two B-wide error columns.
+                            reference_by_sigma[float(sigma)] = torch.cat((host_metrics[:, 4], host_metrics[:, 5]))
+                        for pair_index, row in enumerate(host_metrics.tolist()):
+                            loss, margin, pc, pr, rc, rr, dc, dr, drift, gc, gr, *extra = row
                             results.append({
                                 'item': batch_start + pair_index,
                                 'batch': batch_index,
@@ -728,22 +782,14 @@ def _validate_paired(trainer, cfg, phase, device, dtype):
                                 'chosen_image_id': chosen_ids[pair_index],
                                 'relative_chosen_image_id': chosen_ids[pair_index],
                                 'sigma': float(sigma),
-                                'loss': float(losses[pair_index].item()),
-                                'dpo_loss': float(losses[pair_index].item()),
-                                'margin': float(margins[pair_index].item()),
-                                'scaled_margin': float(margins[pair_index].item()),
-                                'accuracy': float(strict_correct),
-                                'strict_preference_correct': strict_correct,
-                                'policy_chosen_error': float(policy[pair_index].item()),
-                                'policy_rejected_error': float(policy[rejected_index].item()),
-                                'reference_chosen_error': float(reference[pair_index].item()),
-                                'reference_rejected_error': float(reference[rejected_index].item()),
-                                'chosen_delta': chosen_delta[pair_index].item(),
-                                'rejected_delta': rejected_delta[pair_index].item(),
-                                'chosen_drift_pos': positive_drift[pair_index].item(),
-                                **({'composite_loss': composite[pair_index].item()} if composite is not None else {}),
-                                'chosen_gain': float(chosen_gain.item()),
-                                'rejected_gain': float(rejected_gain.item()),
+                                'loss': loss, 'dpo_loss': loss,
+                                'margin': margin, 'scaled_margin': margin,
+                                'accuracy': float(margin > 0), 'strict_preference_correct': margin > 0,
+                                'policy_chosen_error': pc, 'policy_rejected_error': pr,
+                                'reference_chosen_error': rc, 'reference_rejected_error': rr,
+                                'chosen_delta': dc, 'rejected_delta': dr, 'chosen_drift_pos': drift,
+                                **({'composite_loss': extra[0]} if extra else {}),
+                                'chosen_gain': gc, 'rejected_gain': gr,
                             })
 
         for name in ('chosen_delta', 'rejected_delta', 'chosen_drift_pos', 'composite_loss'):
@@ -780,6 +826,12 @@ def _validate_paired(trainer, cfg, phase, device, dtype):
 def validate(trainer, phase='periodic'):
     cfg = trainer.train_config.validation_config
     cache = getattr(trainer, '_validation_cache', None) or {}
+    if isinstance(cache, dict) and (
+        ('setup_revision' in cache and cache['setup_revision'] != _setup_revision(cfg))
+        or (cache.get('native_batches') and not cache.get('paired') and _is_paired_validation(cfg))
+    ):
+        setup(trainer)
+        cache = trainer._validation_cache
     paired_cache = bool(cache.get('paired')) if isinstance(cache, dict) else False
     if _is_paired_validation(cfg) or paired_cache:
         if getattr(trainer.train_config, 'loss_type', None) != 'dpo' and getattr(trainer.train_config, 'dpo_feedback', None) is None:
