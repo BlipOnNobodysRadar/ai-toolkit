@@ -78,9 +78,14 @@ def broadcast_and_multiply(tensor, multiplier):
     return result
 
 
-def _is_power_of_two(value: float) -> bool:
-    # +-2**k: multiplying by it is exact in floating point, so it commutes with matmul rounding
-    return value != 0.0 and math.isfinite(value) and abs(math.frexp(value)[0]) == 0.5
+def _plain_up_projection(up):
+    # A paged, hooked or otherwise wrapped up projection owns its call and VJP.
+    hooks = nn.modules.module
+    return (type(up) in (nn.Linear, nn.Conv2d) and "forward" not in up.__dict__
+            and up._compiled_call_impl is None
+            and not (up._forward_pre_hooks or up._forward_hooks or up._backward_pre_hooks or up._backward_hooks)
+            and not (hooks._global_forward_pre_hooks or hooks._global_forward_hooks
+                     or hooks._global_backward_pre_hooks or hooks._global_backward_hooks))
 
 
 _LORA_COMPUTE_DTYPES = {'bf16': torch.bfloat16, 'fp16': torch.float16}
@@ -234,7 +239,7 @@ class ToolkitModuleMixin:
     def _set_runtime_scale(self: Module, value) -> None:
         """Keep float metadata while using a device tensor in compiled math."""
         self.scale = float(value)
-        self._scale_is_power_of_two = _is_power_of_two(self.scale)
+        self._update_rank_scale(getattr(self.network_ref(), '_uniform_multiplier', None))
         runtime_scale = getattr(self, "_runtime_scale", None)
         if runtime_scale is None:
             reference = next(self.parameters(), None)
@@ -246,6 +251,14 @@ class ToolkitModuleMixin:
         else:
             with torch.no_grad():
                 runtime_scale.fill_(self.scale)
+
+    def _update_rank_scale(self, uniform):
+        # Do the float decisions on configuration changes. Branching on a
+        # SymFloat in a dynamic block can restart AOTAutograd on a cold cache.
+        factor = self.scale * uniform if uniform is not None else 0.
+        self._fold_rank_scale = math.isfinite(factor) and factor != 0.
+        self._unit_rank_scale = factor == 1.
+        self._unit_multiplier = uniform == 1.
 
     def _lora_compute_dtype(self: Module, network: Network, x):
         # network.compute_dtype (opt-in): low precision compute for plain linear LoRA with fp32
@@ -328,24 +341,22 @@ class ToolkitModuleMixin:
         return lx * scale
 
     def _fast_forward(self: Module, network: Network, x, *args, compute_dtype=None, **kwargs):
-        # Plain LoRA with a uniform multiplier: apply alpha/rank * multiplier to the rank-size
-        # down output instead of the output-size result, which saves two full-size fp32
-        # multiplies per module per pass (and their backward). Only taken when the scale and the
-        # multiplier are powers of two (exact in floating point), so outputs and gradients are
-        # bit-identical to the general path below. Returns None to fall back.
-        m = getattr(network, '_uniform_multiplier', None)
-        if m is None or getattr(network, '_uniform_multiplier_src', None) is not network.torch_multiplier:
+        # Fold uniform scales into the bottleneck. The different rounding order
+        # also applies to the GEMM epilogue. The opt-out restores the general path.
+        if os.getenv("AITK_LORA_FUSED_ADDMM", "1") == "0":
             return None
         if self.__class__.__name__ != 'LoRAModule':
             return None  # DoRA, LoKr, LyCORIS and full-weight modules keep their own math
+        if not self._fold_rank_scale or getattr(network, '_uniform_multiplier_src', None) is not network.torch_multiplier:
+            return None
         if getattr(self.lora_up, 'bias', None) is not None:
             return None  # a lora_up bias must stay inside the scaled output
         if self.training and (self.module_dropout is not None
                               or (self.rank_dropout is not None and self.rank_dropout > 0)):
             return None
-        if not getattr(self, "_scale_is_power_of_two", False):
-            return None  # folding a non power of two scale would change rounding
-        factor = self.scale * m
+        up = self.lora_up
+        if not _plain_up_projection(up):
+            return None
 
         org_forwarded = self.org_forward(x, *args, **kwargs)
         if isinstance(x, QTensor):
@@ -362,9 +373,27 @@ class ToolkitModuleMixin:
             lx = self.dropout(lx)
         elif self.dropout is not None and self.training:
             lx = torch.nn.functional.dropout(lx, p=self.dropout)
-        if factor != 1.0:
-            scale = self._runtime_scale if m == 1.0 else self._runtime_scale * m
+        if not self._unit_rank_scale:
+            scale = self._runtime_scale
+            if not self._unit_multiplier:
+                # Consume the existing device value. A Python float in this
+                # multiplication makes dynamic Dynamo tensorify it and retrace.
+                scale = scale * network.torch_multiplier[0].to(lx.device)
             lx = lx * scale
+        if isinstance(up, nn.Linear):
+            if hasattr(self, 'scalar'):
+                lx = lx * self.scalar.to(device=lx.device, dtype=lx.dtype, non_blocking=True)
+            weight = up.weight if compute_dtype is None else up.weight.to(compute_dtype)
+            if (org_forwarded.dtype == lx.dtype == weight.dtype and lx.is_floating_point()
+                    and org_forwarded.device == lx.device == weight.device
+                    and org_forwarded.is_contiguous() and org_forwarded.shape[:-1] == lx.shape[:-1]
+                    and org_forwarded.shape[-1] == up.out_features and up.out_features and up.in_features
+                    and (not torch.is_autocast_enabled(lx.device.type)
+                         or lx.dtype == torch.get_autocast_dtype(lx.device.type))):
+                return torch.addmm(org_forwarded.view(-1, up.out_features),
+                                   lx.reshape(-1, up.in_features), weight.t()).view_as(org_forwarded)
+            # The effective weight may be an explicitly requested compute-dtype copy.
+            return org_forwarded + nn.functional.linear(lx, weight).to(org_forwarded.dtype)
         lx = self._lora_up_in(lx, compute_dtype)
         # handle trainable scaler method locon does
         if hasattr(self, 'scalar'):
@@ -409,26 +438,17 @@ class ToolkitModuleMixin:
                 x = x.to(orig_dtype)
 
     def forward(self: Module, x, *args, **kwargs):
-        skip = False
         network: Network = self.network_ref()
         if network.is_lorm:
             # we are doing lorm
             return self.lorm_forward(x, *args, **kwargs)
 
-        # skip if not active
-        if not network.is_active:
-            skip = True
-
-        # skip if is merged in
-        if network.is_merged_in:
-            skip = True
-
-        # skip if multiplier is 0
-        if network._multiplier == 0:
-            skip = True
-
-        if skip:
-            # network is not active, avoid doing anything
+        if not network.is_active or network.is_merged_in:
+            return self.org_forward(x, *args, **kwargs)
+        zero = getattr(network, '_zero_multiplier', None)
+        if zero is None:
+            zero = network._multiplier == 0
+        if zero:
             return self.org_forward(x, *args, **kwargs)
 
         # if self.__class__.__name__ == "DoRAModule":
@@ -453,6 +473,8 @@ class ToolkitModuleMixin:
             lora_output = self._call_forward(lora_input)
         else:
             lora_output = self._call_forward(lora_input, compute_dtype=compute_dtype)
+        if not torch.is_tensor(lora_output):  # module dropout skipped the adapter
+            return org_forwarded
         multiplier = self.network_ref().torch_multiplier.to(device=lora_output.device)
         if compute_dtype is not None:
             # the fp32 multiplier would otherwise promote the output back to fp32
@@ -979,7 +1001,8 @@ class ToolkitNetworkMixin:
         multiplier = self._multiplier
         # get first module
         try:
-            first_module = self.get_all_modules()[0]
+            modules = self.get_all_modules()
+            first_module = modules[0]
         except IndexError:
             raise ValueError("There are not any lora modules in this network. Check your config and try again")
         
@@ -1011,9 +1034,9 @@ class ToolkitNetworkMixin:
         with torch.no_grad():
             tensor_multiplier = None
             if isinstance(multiplier, int) or isinstance(multiplier, float):
-                tensor_multiplier = torch.tensor((multiplier,)).to(device, dtype=dtype)
+                tensor_multiplier = torch.tensor((multiplier,)).to(device, dtype=dtype, non_blocking=True)
             elif isinstance(multiplier, list):
-                tensor_multiplier = torch.tensor(multiplier).to(device, dtype=dtype)
+                tensor_multiplier = torch.tensor(multiplier).to(device, dtype=dtype, non_blocking=True)
             elif isinstance(multiplier, torch.Tensor):
                 tensor_multiplier = multiplier.clone().detach().to(device, dtype=dtype)
 
@@ -1029,10 +1052,12 @@ class ToolkitNetworkMixin:
                     isinstance(v, (int, float)) and not isinstance(v, bool) for v in multiplier
             ) and all(v == multiplier[0] for v in multiplier):
                 uniform = float(multiplier[0])
-            # Eligibility changes only when the multiplier/alpha changes. Doing
-            # frexp/isfinite inside the block forces a graph break on SymFloat.
-            self._uniform_multiplier = uniform if uniform is not None and _is_power_of_two(uniform) else None
+            self._uniform_multiplier = uniform if uniform and math.isfinite(uniform) else None
             self._uniform_multiplier_src = self.torch_multiplier
+            self._zero_multiplier = None if isinstance(multiplier, torch.Tensor) else multiplier == 0
+            for module in modules:
+                if module.__class__.__name__ == 'LoRAModule' and isinstance(module, ToolkitModuleMixin):
+                    module._update_rank_scale(self._uniform_multiplier)
 
     @property
     def multiplier(self) -> Union[float, List[float], List[List[float]]]:

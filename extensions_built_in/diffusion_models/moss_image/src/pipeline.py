@@ -55,8 +55,9 @@ def pad_text_embeds(
     """Right-pad prompt states, retaining the lengths already known on the host."""
     lengths = tuple(e.shape[0] for e in embeds)
     length = max(lengths)
+    upload = torch.device(device).type == "cuda"
     stacked = torch.stack(
-        [F.pad(e.to(device, dtype), (0, 0, 0, length - e.shape[0])) for e in embeds]
+        [F.pad(e.to(device, dtype, non_blocking=upload), (0, 0, 0, length - e.shape[0])) for e in embeds]
     )
     return stacked, lengths
 

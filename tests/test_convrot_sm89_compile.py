@@ -49,11 +49,12 @@ def test_offline_sm89(tmp_path):
     initialized = torch.cuda.is_initialized()
     for dtype in ("bf16", "fp16"):
         for full in (False, True):
-            compile_one(fp._partial_amax_kernel, f"*{dtype} *fp32 i32", BLOCK=4096, FULL=full, num_warps=8)
+            compile_one(fp._partial_amax_kernel, f"*{dtype} *fp32 i32", BLOCK=4096, FULL=full,
+                        num_warps=8, check_spills=True)
             compile_one(fp._fp8_quant_kernel, f"*{dtype} *fp32 *u8 *fp32 i32 i32 i32",
-                        REDUCE=512, BLOCK=4096, LOCAL=False, FULL=full, num_warps=8)
+                        REDUCE=512, BLOCK=4096, LOCAL=False, FULL=full, num_warps=8, check_spills=True)
             compile_one(fp._fp8_quant_kernel, f"*{dtype} *fp32 *u8 *fp32 i32 i32 i32",
-                        REDUCE=1, BLOCK=4096, LOCAL=True, FULL=full)
+                        REDUCE=1, BLOCK=4096, LOCAL=True, FULL=full, check_spills=True)
         compile_one(fp._backward_prepare_kernel, f"*{dtype} *fp32 *u8 *u8 i32 i32 i32 i32 i32 i32",
                     BLOCK=4096, num_warps=8)
         ptx = compile_one(fp._dequant_fp8_kernel, f"*u8 *fp32 *{dtype} i32", aligned=True, BLOCK=2048)

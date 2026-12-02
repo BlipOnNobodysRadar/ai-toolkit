@@ -93,6 +93,25 @@ def mark_update_commit(trainer, reason):
         trainer._update_commit_stage = reason
 
 
+def materialize_log_scalars(*mappings):
+    """Transfer detached scalar telemetry together when a progress or log sink consumes it."""
+    groups = {}
+    for mapping in mappings:
+        for key, value in (mapping or {}).items():
+            if isinstance(value, torch.Tensor) and value.numel() == 1:
+                # Stack promotes mixed floating types losslessly. Keep integer counters exact.
+                group = (value.device, None if value.is_floating_point() else value.dtype)
+                groups.setdefault(group, []).append((mapping, key, value.detach().reshape(())))
+    for entries in groups.values():
+        if len(entries) == 1:
+            mapping, key, value = entries[0]
+            mapping[key] = value.item()
+            continue
+        values = torch.stack([value for _, _, value in entries]).tolist()
+        for (mapping, key, _), value in zip(entries, values):
+            mapping[key] = value
+
+
 _SAVE_STEP = re.compile(r'_(\d{9})(?!.*_\d{9})')
 
 
@@ -1747,9 +1766,14 @@ class BaseSDTrainProcess(BaseTrainProcess):
         schedule_timesteps = self.sd.noise_scheduler.timesteps.to(self.device)
         timesteps = timesteps.to(self.device)
 
-        step_indices = [(schedule_timesteps == t).nonzero().item() for t in timesteps]
-
-        sigma = sigmas[step_indices].flatten()
+        matches = timesteps.reshape(-1, 1) == schedule_timesteps
+        unique = (matches.sum(dim=1) == 1).all()
+        message = "Each training timestep must match exactly one sigma"
+        if matches.is_cuda:
+            torch._assert_async(unique, message)
+        elif not unique:
+            raise RuntimeError(message)
+        sigma = sigmas.index_select(0, matches.int().argmax(dim=1)).flatten()
         while len(sigma.shape) < n_dim:
             sigma = sigma.unsqueeze(-1)
         return sigma
@@ -1902,18 +1926,20 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
             with self.timer('prepare_latents'):
                 dtype = get_torch_dtype(self.train_config.dtype)
+                upload = self.device_torch.type == 'cuda'
                 imgs = None
                 is_reg = any(batch.get_is_reg_list())
                 if batch.tensor is not None:
                     imgs = batch.tensor
                     # waveforms stay fp32 into the audio encoder
-                    imgs = imgs.to(self.device_torch, dtype=torch.float32 if getattr(self.sd, 'is_audio_model', False) else dtype)
+                    imgs = imgs.to(self.device_torch, dtype=torch.float32 if getattr(self.sd, 'is_audio_model', False) else dtype,
+                                   non_blocking=upload)
                     # dont adjust for regs.
                     if self.train_config.img_multiplier is not None and not is_reg:
                         # do it ad contrast
                         imgs = reduce_contrast(imgs, self.train_config.img_multiplier)
                 if batch.latents is not None:
-                    latents = batch.latents.to(self.device_torch, dtype=dtype)
+                    latents = batch.latents.to(self.device_torch, dtype=dtype, non_blocking=upload)
                     batch.latents = latents
                 else:
                     # normalize to
@@ -1945,7 +1971,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
                 if batch.unconditional_tensor is not None and batch.unconditional_latents is None:
                     unconditional_imgs = batch.unconditional_tensor
-                    unconditional_imgs = unconditional_imgs.to(self.device_torch, dtype=dtype)
+                    unconditional_imgs = unconditional_imgs.to(self.device_torch, dtype=dtype, non_blocking=upload)
                     unconditional_latents = self.sd.encode_images(unconditional_imgs)
                     batch.unconditional_latents = unconditional_latents
 
@@ -2033,8 +2059,9 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     asc_timesteps = torch.flip(self.sd.noise_scheduler.timesteps, dims=[0])
                     lo = len(asc_timesteps) - torch.searchsorted(asc_timesteps, torch.tensor(boundary_max * 1000, device=asc_timesteps.device), right=False)
                     hi = len(asc_timesteps) - torch.searchsorted(asc_timesteps, torch.tensor(boundary_min * 1000, device=asc_timesteps.device), right=True)
-                    first_idx = (lo - 1).item() if hi > lo else 0
-                    last_idx  = (hi - 1).item() if hi > lo else 999
+                    lo, hi = torch.stack((lo, hi)).tolist()
+                    first_idx = lo - 1 if hi > lo else 0
+                    last_idx = hi - 1 if hi > lo else 999
                     min_noise_steps = first_idx
                     max_noise_steps = last_idx
 
@@ -3575,7 +3602,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 # torch.cuda.empty_cache()
                 # if optimizer has get_lrs method, then use it
                 learning_rate = 0.0
-                if not did_oom and loss_dict is not None:
+                log_every = self.logging_config.log_every
+                log_now = (self.step_num != self.start_step and self.accelerator.is_main_process
+                           and (log_every is None or (log_every and self.step_num % log_every == 0)))
+                if log_now or self.progress_bar is not None:
+                    materialize_log_scalars(loss_dict, self.additional_logs if log_now else None)
+                if not did_oom and loss_dict is not None and (log_now or self.progress_bar is not None):
                     if hasattr(optimizer, 'get_avg_learning_rate'):
                         learning_rate = optimizer.get_avg_learning_rate()
                     elif hasattr(optimizer, 'get_learning_rates'):
@@ -3589,11 +3621,10 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     else:
                         learning_rate = optimizer.param_groups[0]['lr']
 
-                    prog_bar_string = f"lr: {learning_rate:.1e}"
-                    for key, value in loss_dict.items():
-                        prog_bar_string += f" {key}: {value:.3e}"
-
                     if self.progress_bar is not None:
+                        prog_bar_string = f"lr: {learning_rate:.1e}"
+                        for key, value in loss_dict.items():
+                            prog_bar_string += f" {key}: {value:.3e}"
                         self.progress_bar.set_postfix_str(prog_bar_string)
 
                 # if the batch is a DataLoaderBatchDTO, then we need to clean it up (every batch of the list: the

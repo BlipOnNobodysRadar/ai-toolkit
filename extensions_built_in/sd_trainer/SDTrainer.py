@@ -32,7 +32,7 @@ from toolkit.train_tools import get_torch_dtype, apply_snr_weight, add_all_snr_t
 import gc
 import torch
 from jobs.process import BaseSDTrainProcess
-from jobs.process.BaseSDTrainProcess import mark_update_commit
+from jobs.process.BaseSDTrainProcess import mark_update_commit, materialize_log_scalars
 from torchvision import transforms
 from diffusers import EMAModel
 import math
@@ -660,7 +660,7 @@ class SDTrainer(BaseSDTrainProcess):
         has_mask = batch.mask_tensor is not None
 
         with torch.no_grad():
-            loss_multiplier = torch.tensor(batch.loss_multiplier_list).to(self.device_torch, dtype=torch.float32)
+            loss_multiplier = torch.tensor(batch.loss_multiplier_list).to(self.device_torch, dtype=torch.float32, non_blocking=True)
 
         if self.train_config.match_noise_norm:
             # match the norm of the noise
@@ -840,7 +840,7 @@ class SDTrainer(BaseSDTrainProcess):
                     scheduler=self.sd.noise_scheduler
                 )
                 dfe_loss = dfe_loss.mean()
-                self.additional_logs['loss/dfe'] = dfe_loss.item()
+                self.additional_logs['loss/dfe'] = dfe_loss.detach()
                 additional_loss += dfe_loss * self.train_config.diffusion_feature_extractor_weight 
             else:
                 raise ValueError(f"Unknown diffusion feature extractor version {self.dfe.version}")
@@ -1012,12 +1012,12 @@ class SDTrainer(BaseSDTrainProcess):
                         velocity_equiv_weight = (1.0 / torch.clamp(tv, min=0.01) ** 2)
                         fft_loss = fft_loss * velocity_equiv_weight
                     fft_loss = fft_loss.mean()
-                    self.additional_logs['loss/fft'] = fft_loss.item()
+                    self.additional_logs['loss/fft'] = fft_loss.detach()
                     additional_loss += fft_loss
             if getattr(self, 'training_extras', None) is not None:
                 loss = self.training_extras.bridge.element_loss(pred, target, timesteps)
                 loss, element_logs = self.training_extras.elements.apply(loss, noisy_latents, timesteps)
-                self.additional_logs.update({k:float(v) for k,v in element_logs.items()})
+                self.additional_logs.update({k: v.detach() if torch.is_tensor(v) else float(v) for k, v in element_logs.items()})
             elif self.train_config.loss_type == "pseudo_huber":
                 diff = pred.float() - target.float()
                 c=0.01
@@ -1166,8 +1166,8 @@ class SDTrainer(BaseSDTrainProcess):
         if audio_pred is not None and audio_target is not None:
             audio_loss = torch.nn.functional.mse_loss(audio_pred.float(), audio_target.float(), reduction="mean")
             audio_loss = audio_loss * self.train_config.audio_loss_multiplier
-            self.additional_logs['loss/img'] = loss.item()
-            self.additional_logs['loss/audio'] = audio_loss.item()
+            self.additional_logs['loss/img'] = loss.detach()
+            self.additional_logs['loss/audio'] = audio_loss.detach()
             loss = loss + audio_loss
 
         # check for additional losses
@@ -1189,13 +1189,14 @@ class SDTrainer(BaseSDTrainProcess):
             additional_model_loss = self.sd.get_additional_loss(pred, target)
             if additional_model_loss is not None:
                 loss = loss + additional_model_loss
-                self.additional_logs["additional_model_loss"] = additional_model_loss.item()
+                self.additional_logs["additional_model_loss"] = additional_model_loss.detach()
             # per-term breakdown, if the model keeps one
             self.additional_logs.update(getattr(self.sd, "additional_loss_logs", None) or {})
 
         if self.train_config.max_loss_debug and self.train_config.max_loss is not None:
-            if loss.item() > self.train_config.max_loss:
-                print_acc(f"Loss {loss.item()} is greater than max loss {self.train_config.max_loss}. Clipping to max loss.")
+            loss_value = loss.item()
+            if loss_value > self.train_config.max_loss:
+                print_acc(f"Loss {loss_value} is greater than max loss {self.train_config.max_loss}. Clipping to max loss.")
                 print_acc(f"timesteps: {timesteps}")
 
         if self.train_config.max_loss is not None:
@@ -1272,17 +1273,17 @@ class SDTrainer(BaseSDTrainProcess):
                 t2 = random.randint(0, num_train_timesteps - 1)
                 t_t = self.sd.noise_scheduler.timesteps[min(t1, t2)]
                 t_r = self.sd.noise_scheduler.timesteps[max(t1, t2)]
-                if (t_t - t_r).item() < min_time_gap * 1000:
-                    scaled_time_gap = min_time_gap * 1000
-                    if t_t.item() + scaled_time_gap > 1000:
-                        t_r = t_r - scaled_time_gap
-                    else:
-                        t_t = t_t + scaled_time_gap
                 timestep_t_list.append(t_t)
                 timestep_r_list.append(t_r)
 
-            timesteps_t = torch.stack(timestep_t_list, dim=0).float()
-            timesteps_r = torch.stack(timestep_r_list, dim=0).float()
+            timesteps_t = torch.stack(timestep_t_list)
+            timesteps_r = torch.stack(timestep_r_list)
+            gap = min_time_gap * 1000
+            close = timesteps_t - timesteps_r < gap
+            compare_dtype = torch.promote_types(timesteps_t.dtype, torch.float32)
+            at_top = timesteps_t.to(compare_dtype) > 1000 - gap
+            timesteps_r = torch.where(close & at_top, timesteps_r - gap, timesteps_r).float()
+            timesteps_t = torch.where(close & ~at_top, timesteps_t + gap, timesteps_t).float()
 
             t_frac = timesteps_t / total_steps  # [0,1]
             r_frac = timesteps_r / total_steps  # [0,1]
@@ -1549,7 +1550,7 @@ class SDTrainer(BaseSDTrainProcess):
         network = self.network if self.network is not None else BlankNetwork()
         network.multiplier = batch.get_network_weight_list()
         with torch.no_grad():
-            loss_multiplier = torch.tensor(batch.loss_multiplier_list).to(self.device_torch, dtype=torch.float32)
+            loss_multiplier = torch.tensor(batch.loss_multiplier_list).to(self.device_torch, dtype=torch.float32, non_blocking=True)
         with network:
             with self.timer('llm_loss'):
                 loss = self.sd.get_llm_loss(batch)
@@ -2393,8 +2394,8 @@ class SDTrainer(BaseSDTrainProcess):
                         )
                         multiplier = self.train_config.diff_output_preservation_multiplier if self.train_config.diff_output_preservation else self.train_config.blank_prompt_preservation_multiplier
                         preservation_loss = torch.nn.functional.mse_loss(preservation_pred, prior_pred) * multiplier
-                        self.additional_logs['loss/normal'] = loss.item()
-                        self.additional_logs['loss/preservation'] = preservation_loss.item()
+                        self.additional_logs['loss/normal'] = loss.detach()
+                        self.additional_logs['loss/preservation'] = preservation_loss.detach()
 
                         # preserve the audio stream of joint audio models too.
                         # Both passes ran on the same noisy audio, so this holds
@@ -2406,7 +2407,7 @@ class SDTrainer(BaseSDTrainProcess):
                                 audio_pres.float(),
                                 audio_prior.float(),
                             ) * multiplier * self.train_config.audio_loss_multiplier
-                            self.additional_logs['loss/preservation_audio'] = audio_preservation_loss.item()
+                            self.additional_logs['loss/preservation_audio'] = audio_preservation_loss.detach()
                             preservation_loss = preservation_loss + audio_preservation_loss
 
                         loss = loss + preservation_loss
@@ -2490,13 +2491,16 @@ class SDTrainer(BaseSDTrainProcess):
                 check_grads = False
                 pending_grads.materialize(self.optimizer)
                 groups = self.params if isinstance(self.params[0], dict) else [{'params': self.params}]
+                norms_by_device = {}
                 for group in groups:
                     norm = self.accelerator.clip_grad_norm_(group['params'], self.train_config.max_grad_norm)
                     if guard:
                         if norm is None:  # Backend owns clipping and returned no norm.
                             check_grads = True
-                        elif not torch.isfinite(norm):
-                            raise FloatingPointError('Non-finite DPO gradient norm')
+                        else:
+                            norms_by_device.setdefault(norm.device, []).append(norm.detach())
+                if any(not torch.isfinite(torch.stack(norms)).all() for norms in norms_by_device.values()):
+                    raise FloatingPointError('Non-finite DPO gradient norm')
             if check_grads:
                 # Without clipping or AMP there is no existing overflow check to reuse.
                 finite_by_device = {}
@@ -2513,7 +2517,7 @@ class SDTrainer(BaseSDTrainProcess):
                 self.optimizer.step()
                 if dpo_window:
                     from toolkit.diffusion_dpo import publish_dpo_metrics
-                    publish_dpo_metrics(self)
+                    publish_dpo_metrics(self, defer_host=True)
                 if getattr(self, 'training_extras', None) is not None and not getattr(batch, '_feedback_pair_id', None):
                     self.training_extras.step()
 
@@ -2542,8 +2546,10 @@ class SDTrainer(BaseSDTrainProcess):
                 self.adapter.restore_embeddings()
 
         loss_dict = OrderedDict(
-            {'loss': (total_loss / len(batch_list)).item()}
+            {'loss': (total_loss / len(batch_list)).detach()}
         )
+        if os.getenv("AITK_DEFER_TRAIN_METRICS", "1") == "0":
+            materialize_log_scalars(loss_dict, self.additional_logs)
 
         self.end_of_training_loop()
 

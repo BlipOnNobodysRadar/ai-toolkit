@@ -120,10 +120,11 @@ def accumulate_dpo_metrics(trainer, weights, logits, chosen_delta, rejected_delt
     trainer._dpo_metric_totals = totals if previous is None else previous + totals
 
 
-def publish_dpo_metrics(trainer):
+def publish_dpo_metrics(trainer, *, defer_host=False):
     totals = trainer._dpo_metric_totals
     denominator = torch.where(totals[-1] > 0, totals[-1], 1.0)
-    means = (totals[:-1] / denominator).tolist()
+    means = totals[:-1] / denominator
+    means = means.unbind() if defer_host else means.tolist()
     names = ('margin', 'accuracy', 'chosen_delta', 'rejected_delta', 'chosen_pos_drift')
     trainer.additional_logs.update((f'dpo/{name}', mean) for name, mean in zip(names, means))
     trainer.additional_logs['dpo/gain_gap'] = means[0] * (2 / trainer.train_config.dpo_beta)
