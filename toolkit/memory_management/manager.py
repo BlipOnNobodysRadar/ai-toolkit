@@ -11,10 +11,12 @@ from .manager_modules import (
     OstrisLinearLayerMemoryManager,
     EmbeddingLayerMemoryManager,
     _DEVICE_STATE,
-    _ExecutionOrder,
+    _bind_lookahead,
+    _get_device_state,
     _move_own_param,
     _storage_device,
     _ensure_cpu_pinned,
+    _pinned_ostris_source,
 )
 
 from toolkit.print import print_acc
@@ -141,7 +143,7 @@ class MemoryManager:
         module: torch.nn.Module,
         process_device: torch.device = torch.device("cpu"),
     ):
-        self.order = None
+        self.state = None
         self.packable = set()
         self.module: torch.nn.Module = module
         self.process_device: torch.device = process_device
@@ -247,8 +249,9 @@ class MemoryManager:
             module._mm_orig_class = None
 
         manager = module._memory_manager
-        prefetch = bool(plan) and device.type == "cuda" and os.environ.get("AITK_OFFLOAD_PREFETCH", "1") != "0"
-        if prefetch:
+        if plan and device.type == "cuda":
+            manager.state = _get_device_state(device)
+        if manager.state and os.environ.get("AITK_COALESCED_OSTRIS_H2D", "1") == "1":
             # Shared registrations and aliased views must keep their storage topology.
             tied = {id(table[name]) for refs in aliases for table, name in refs}
             tied.update(id(table[name]) for _, layouts in tied_views for table, name, *_ in layouts)
@@ -270,13 +273,18 @@ class MemoryManager:
         manager.resident_modules = list(module.modules())
         manager._place_resident(device)
 
+        quant_tables = {id(table) for child, kind in plan.items()
+                        if device.type == "cuda" and kind is OstrisLinearLayerMemoryManager
+                        for table in (child._parameters, child._buffers)}
         for raw, layouts in tied_views:
             table, name, *_ = layouts[0]
             target = table[name]
             if all(t[n].untyped_storage()._cdata == target.untyped_storage()._cdata for t, n, *_ in layouts):
                 continue
             raw = raw.to(target.device)
-            if target.is_pinned():
+            if any(id(table) in quant_tables for table, *_ in layouts):
+                raw = _pinned_ostris_source(raw)
+            elif target.is_pinned():
                 raw = _ensure_cpu_pinned(raw)
             for table, name, offset, shape, strides in layouts:
                 tensor = table[name]
@@ -291,12 +299,14 @@ class MemoryManager:
 
         if device.type == "cuda":
             cls._cuda_managers[device].add(manager)
-        if prefetch:
-            manager.order = _ExecutionOrder(module)
+        if manager.state and os.environ.get("AITK_OFFLOAD_PREFETCH", "0") == "1":
+            _bind_lookahead([child._layer_memory_manager for child in plan
+                             if plan[child] is not EmbeddingLayerMemoryManager])
 
     def _close(self):
-        if self.order is not None:
-            self.order.close()
+        if self.state:
+            self.state["forward"].discard()
+            self.state["backward"].discard()
         device = self.process_device
         owners = self._cuda_managers.get(device)
         if owners is not None:
@@ -307,7 +317,7 @@ class MemoryManager:
                 transfer = state.get("transfer_stream")
                 if transfer is not None:
                     # On-demand slots can still be in use on a compute stream.
-                    for event in (*state["fwd_slot_free"], *state["bwd_slot_free"]):
+                    for event in (*state["forward"].free, *state["backward"].free):
                         transfer.wait_event(event)
                     transfer.synchronize()
                     state["transfer_grad_stream"].synchronize()

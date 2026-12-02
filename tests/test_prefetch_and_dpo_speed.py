@@ -2,6 +2,7 @@
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -19,7 +20,9 @@ from training_extras import toolkit_validation as validation
 def transport(monkeypatch):
     """CPU tensor math, with distinct CUDA streams, events, DMA copies and pinned storage."""
     cuda = torch.device("cuda:0")
-    waits, reads, pins, calls = [], [], {}, []
+    waits, reads, pins, calls, events = [], [], {}, [], []
+    monkeypatch.delenv("AITK_OFFLOAD_PREFETCH", raising=False)
+    monkeypatch.delenv("AITK_COALESCED_OSTRIS_H2D", raising=False)
     class Stream:
         def __init__(self, device=None):
             pass
@@ -35,8 +38,11 @@ def transport(monkeypatch):
     class Event:
         writer = None
 
-        def record(self):
-            self.writer = current
+        def __init__(self):
+            events.append(self)
+
+        def record(self, stream=None):
+            self.writer = current if stream is None else stream
 
         def synchronize(self):
             assert self.writer is not None
@@ -67,17 +73,17 @@ def transport(monkeypatch):
             return t.clone()
         return to(t, *args, **kwargs)
 
-    enqueue = mm._PrefetchRing.enqueue
-    def track(ring, layer, backward, sources, dtype, stream):
-        calls.append((layer.module, backward))
-        return enqueue(ring, layer, backward, sources, dtype, stream)
+    put = mm._WeightRing.put
+    def track(ring, copy, sources, dtype, backward):
+        calls.append((getattr(getattr(copy, "__self__", None), "module", None), backward))
+        return put(ring, copy, sources, dtype, backward)
 
     compute = current
     monkeypatch.setattr(mm, "_DEVICE_STATE", {})
     # The registry is shared by both manager files.
     from toolkit.memory_management import manager
     monkeypatch.setattr(manager, "_DEVICE_STATE", mm._DEVICE_STATE)
-    monkeypatch.setattr(mm._PrefetchRing, "enqueue", track)
+    monkeypatch.setattr(mm._WeightRing, "put", track)
     monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
     monkeypatch.setattr(torch.cuda, "stream", stream_scope)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda *args: current)
@@ -89,7 +95,7 @@ def transport(monkeypatch):
     monkeypatch.setattr(torch.Tensor, "pin_memory", pin)
     monkeypatch.setattr(torch.Tensor, "is_pinned", lambda t: t.untyped_storage()._cdata in pins)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
-    return SimpleNamespace(device=cuda, compute=compute, waits=waits, reads=reads, calls=calls)
+    return SimpleNamespace(device=cuda, compute=compute, waits=waits, reads=reads, calls=calls, events=events)
 
 
 class Chain(nn.Module):
@@ -121,10 +127,10 @@ def test_grad_accum_exact_and_ring_lifetime(transport, monkeypatch, replay):
             out = model(x)
             (out.square().mean() / 4).backward()
             results.extend((out.detach(), x.grad.clone()))
-            ring = mm._DEVICE_STATE[device].get("prefetch")
-            if enabled:
-                assert ring.pending is None and len(ring.payload) == 2
-                assert mm._ACTIVE_ORDER.get() is None
+            for key in ("forward", "backward"):
+                ring = mm._DEVICE_STATE[device][key]
+                assert ring.pending is None and len(ring.values) == 4
+            assert not model._forward_pre_hooks and not model._forward_hooks
         sync_grad_transfers()
         return results + [p.grad.clone() for p in model.parameters()]
 
@@ -138,28 +144,31 @@ def test_grad_accum_exact_and_ring_lifetime(transport, monkeypatch, replay):
 
 def test_warm_forward_and_reverse_hit_every_successor(transport, monkeypatch):
     monkeypatch.setenv("AITK_OFFLOAD_PREFETCH", "1")
-    model = nn.Sequential(*(nn.Linear(8, 8) for _ in range(4)))
+    # Exercise the real cutoff: a 1024 x 1024 fp32 weight is exactly 4 MiB.
+    model = nn.Sequential(*(nn.Linear(1024, 1024).requires_grad_(False) for _ in range(4)))
+    arrivals = []
+    stage = mm._WeightRing.lookahead
+    @contextmanager
+    def observe(ring, copy, sources, dtype, backward, compute, entry=None):
+        arrivals.append((copy.__self__.module, backward, ring.pending is entry))
+        with stage(ring, copy, sources, dtype, backward, compute, entry) as result:
+            yield result
+    monkeypatch.setattr(mm._WeightRing, "lookahead", observe)
     MemoryManager.attach(model, transport.device)
-    x = torch.randn(2, 8, requires_grad=True)
+    x = torch.randn(2, 1024, requires_grad=True)
     model(x).sum().backward()
     transport.calls.clear()
-    arrivals = []
-    use = mm._PrefetchRing.use
-    @contextmanager
-    def observe(ring, layer, backward, *args):
-        arrivals.append((layer.module, backward, ring.pending is not None and ring.pending[0][:2] == (layer, backward)))
-        with use(ring, layer, backward, *args) as result:
-            yield result
-    monkeypatch.setattr(mm._PrefetchRing, "use", observe)
+    arrivals.clear()
+    initial_events = len(transport.events)
     model(x).sum().backward()
     expected = [(m, False) for m in model] + [(m, True) for m in reversed(model)]
     assert transport.calls == expected
     assert [entry[:2] for entry in arrivals] == expected
     assert [hit for _, _, hit in arrivals] == [False, True, True, True] * 2
     state = mm._DEVICE_STATE[transport.device]
-    assert state["prefetch"].payload == [None, None]
-    # The warmed optimized path uses no additional legacy device-weight ring.
-    assert not any(state["w_buffers"]) and not any(state["w_bwd_buffers"])
+    assert all(len(state[key].values) == 4 and state[key].pending is None for key in ("forward", "backward"))
+    assert len(transport.events) == initial_events == 24
+    assert not model._forward_pre_hooks and not model._forward_hooks
 
 
 @pytest.mark.parametrize("qtype", ["convrot8", "dynamic_fp8"])
@@ -169,33 +178,153 @@ def test_quantized_pinning_dma_and_checkpoint_gradient(transport, monkeypatch, q
     for layer in original:
         convert_linear_to_ostris(layer, get_ostris_quantizer(qtype))
     sample = torch.randn(4, 32)
-    def run(enabled):
-        monkeypatch.setenv("AITK_OFFLOAD_PREFETCH", str(int(enabled)))
+    monkeypatch.setattr(mm, "PREFETCH_MIN_BYTES", 1024)
+    def run(coalesced, prefetch):
+        monkeypatch.setenv("AITK_COALESCED_OSTRIS_H2D", str(coalesced))
+        monkeypatch.setenv("AITK_OFFLOAD_PREFETCH", str(prefetch))
         model = deepcopy(original)
         MemoryManager.attach(model, transport.device)
         for layer in model:
             assert all(t.is_pinned() for t in (*layer.buffers(), layer.bias))
-            assert (layer._layer_memory_manager.packed is not None) == enabled
+            assert (layer._layer_memory_manager.packed is not None) == bool(coalesced)
         results = []
-        for _ in range(2):
-            x = sample.clone().requires_grad_()
-            y = checkpoint(model, x, use_reentrant=False)
-            results.append((y.detach(), torch.autograd.grad(y.sum(), x)[0]))
+        assert all((m._layer_memory_manager.ahead_forward is not None) == bool(prefetch) for m in model)
+        events = len(transport.events)
+        probe = sample.clone().requires_grad_()
+        replay_ends = []
+
+        def segment(x):
+            out = model(x)
+            # Non-reentrant checkpoint stops replay once its last saved tensor exists.
+            out = out.sin()
+            replay_ends.append(True)
+            return out
+
+        for _ in range(4):
+            y = checkpoint(segment, probe, use_reentrant=False)
+            (y.sum() / 4).backward()
+            results.append((y.detach(), probe.grad.clone()))
+        assert len(replay_ends) == 4
+        assert len(transport.events) == events == 24
         transport.reads.clear()
         with torch.no_grad():
             model(sample)
         stream = mm._DEVICE_STATE[transport.device]["transfer_stream"]
         copies = [pin for s, pin, _ in transport.reads if s is stream]
         assert all(copies)
-        expected_calls = len(model) if enabled else sum(len(list(m.buffers())) + 1 for m in model)
+        expected_calls = len(model) if coalesced else sum(len(list(m.buffers())) + 1 for m in model)
         assert len(copies) == expected_calls
         return results
-    baseline, ahead = run(False), run(True)
-    for a, b in zip(baseline, ahead):
-        assert all(torch.equal(x, y) for x, y in zip(a, b))
+    baseline = run(0, 0)
+    for candidate in (run(1, 0), run(1, 1)):
+        for a, b in zip(baseline, candidate):
+            assert all(torch.equal(x, y) for x, y in zip(a, b))
+
+
+@pytest.mark.parametrize(("coalesced", "ahead"), [(0, 0), (1, 0), (1, 1)])
+@pytest.mark.parametrize("fail_at", ["copy", "compute"])
+def test_required_oom_retries_on_another_compute_stream(transport, monkeypatch, coalesced, ahead, fail_at):
+    monkeypatch.setenv("AITK_COALESCED_OSTRIS_H2D", str(coalesced))
+    monkeypatch.setenv("AITK_OFFLOAD_PREFETCH", str(ahead))
+    monkeypatch.setattr(mm, "PREFETCH_MIN_BYTES", 1024)
+    model = nn.Sequential(*(nn.Linear(32, 32).requires_grad_(False) for _ in range(3)))
+    for layer in model:
+        convert_linear_to_ostris(layer, get_ostris_quantizer("dynamic_fp8"))
+    MemoryManager.attach(model, transport.device)
+    x = torch.randn(2, 32, requires_grad=True)
+
+    def forward_backward():
+        y = model(x)
+        return y.detach(), torch.autograd.grad(y.sum(), x)[0]
+
+    baseline = forward_backward()
+    reader = torch.cuda.Stream()
+    ring = model._memory_manager.state["forward"]
+
+    def fail(*args, **kwargs):
+        raise torch.OutOfMemoryError("required operation")
+
+    with monkeypatch.context() as fault:
+        if fail_at == "copy":
+            fault.setattr(mm._WeightRing, "put", fail)
+        else:
+            fault.setattr(nn.functional, "linear", fail)
+        with pytest.raises(torch.OutOfMemoryError, match="required operation"):
+            model(x)
+    assert ring.pending is None
+    with torch.cuda.stream(reader):
+        actual = forward_backward()
+    assert all(torch.equal(a, b) for a, b in zip(actual, baseline))
+    assert (reader, ring.stream) in transport.waits
+    # Fill enough slots to observe the copy stream waiting for this new consumer.
+    with torch.cuda.stream(reader):
+        model(x)
+        model(x)
+    assert (ring.stream, reader) in transport.waits
+    assert len(ring.values) == 4 and len(transport.events) == 24
+
+
+def test_cutoff_excludes_bias_and_trainable_weights(transport, monkeypatch):
+    monkeypatch.setenv("AITK_OFFLOAD_PREFETCH", "1")
+    small = nn.Linear(1023, 1024).requires_grad_(False)
+    exact = nn.Linear(1024, 1024).requires_grad_(False)
+    trainable = nn.Linear(1024, 1024)
+    model = nn.ModuleList([small, exact, trainable])
+    MemoryManager.attach(model, transport.device)
+    assert small.weight.nbytes + small.bias.nbytes == mm.PREFETCH_MIN_BYTES
+    for name in ("ahead_forward", "ahead_backward"):
+        assert getattr(exact._layer_memory_manager, name) is not None
+        assert getattr(small._layer_memory_manager, name) is None
+        assert getattr(trainable._layer_memory_manager, name) is None
+
+
+def test_default_is_single_pinned_dma_without_lookahead(transport, monkeypatch):
+    model = nn.Sequential(nn.Linear(32, 32).requires_grad_(False))
+    convert_linear_to_ostris(model[0], get_ostris_quantizer("dynamic_fp8"))
+    monkeypatch.setattr(mm, "PREFETCH_MIN_BYTES", 1)
+    MemoryManager.attach(model, transport.device)
+    layer = model[0]._layer_memory_manager
+    assert layer.packed.is_pinned() and layer.ahead_forward is layer.ahead_backward is None
+    model(torch.ones(1, 32, requires_grad=True)).sum().backward()
+    xfer = mm._DEVICE_STATE[transport.device]["transfer_stream"]
+    assert [pinned for stream, pinned, _ in transport.reads if stream is xfer] == [True, True]
+
+
+def test_pageable_replacement_fails_before_dma_when_pin_unavailable(transport, monkeypatch):
+    model = nn.Sequential(nn.Linear(32, 32).requires_grad_(False))
+    convert_linear_to_ostris(model[0], get_ostris_quantizer("dynamic_fp8"))
+    MemoryManager.attach(model, transport.device)
+    model[0].weight_scale = model[0].weight_scale.clone()
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda t: t)
+    with pytest.raises(RuntimeError, match="requires pinned CPU memory"):
+        model(torch.ones(1, 32))
+    xfer = mm._DEVICE_STATE[transport.device]["transfer_stream"]
+    assert all(ok for stream, ok, _ in transport.reads if stream is xfer)
+
+
+def test_pack_allocation_falls_back_to_individually_pinned_dma(transport, monkeypatch):
+    model = nn.Sequential(nn.Linear(32, 32).requires_grad_(False))
+    convert_linear_to_ostris(model[0], get_ostris_quantizer("convrot8"))
+    allocate = torch.empty
+
+    def no_slab(*args, **kwargs):
+        if kwargs.get("pin_memory"):
+            raise torch.OutOfMemoryError("no contiguous slab")
+        return allocate(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", no_slab)
+    with pytest.warns(RuntimeWarning, match="individual pinned copies"):
+        MemoryManager.attach(model, transport.device)
+    assert model[0]._layer_memory_manager.packed is None
+    assert all(t.is_pinned() for t in (*model[0].buffers(), model[0].bias))
+    model(torch.ones(1, 32))
+    xfer = mm._DEVICE_STATE[transport.device]["transfer_stream"]
+    assert [ok for stream, ok, _ in transport.reads if stream is xfer] == [True] * 3
 
 
 def test_phase_branch_oom_and_weight_replacement(transport, monkeypatch):
+    monkeypatch.setenv("AITK_OFFLOAD_PREFETCH", "1")
+    monkeypatch.setattr(mm, "PREFETCH_MIN_BYTES", 64)  # real boundary tested separately
     class Conditional(nn.Module):
         def __init__(self):
             super().__init__()
@@ -211,11 +340,11 @@ def test_phase_branch_oom_and_weight_replacement(transport, monkeypatch):
                 x = self.b(x)
             return self.c(x)
 
-    model = Conditional()
+    model = Conditional().requires_grad_(False)
     MemoryManager.attach(model, transport.device)
     x = torch.randn(1, 4)
     expected = model(x)
-    ring = mm._DEVICE_STATE[transport.device]["prefetch"]
+    ring = mm._DEVICE_STATE[transport.device]["forward"]
     b = model.b._layer_memory_manager
     materialize = b.materialize
     attempts = []
@@ -224,13 +353,14 @@ def test_phase_branch_oom_and_weight_replacement(transport, monkeypatch):
             attempts.append(True)
             raise torch.OutOfMemoryError("speculative")
         return materialize(*args)
-    monkeypatch.setattr(b, "materialize", oom_once)
+    monkeypatch.setattr(b.ahead_forward, "copy", oom_once)
     assert torch.equal(model(x), expected) and attempts
     model.fail = True
     with pytest.raises(torch.OutOfMemoryError, match="current op"):
         model(x)
-    assert ring.pending is None and ring.payload == [None, None]
-    assert not model._memory_manager.order.plans
+    # An abandoned copy is evictable. The next step boundary discards its ticket.
+    sync_grad_transfers()
+    assert ring.pending is None and len(ring.values) == 4
     model.fail, model.cut = False, True
     assert torch.equal(model(x), model.c(model.a(x)))
     model.eval()
@@ -248,7 +378,7 @@ def test_phase_branch_oom_and_weight_replacement(transport, monkeypatch):
     assert not torch.equal(actual, expected)
 
 
-def test_reference_cache_toggle_full_provenance_and_values(tmp_path, monkeypatch):
+def test_reference_cache_toggle_full_provenance_and_values(tmp_path, monkeypatch, capsys):
     from test_dpo_validation import _PolicyTrainer, _paired_cache
     trainer = _PolicyTrainer(tmp_path)
     cfg = trainer.train_config.validation_config
@@ -266,6 +396,9 @@ def test_reference_cache_toggle_full_provenance_and_values(tmp_path, monkeypatch
     def run():
         draws.clear()
         validation.validate(trainer)
+        line = capsys.readouterr().out.strip().splitlines()[-1]
+        count = len(cfg.validation_sigmas)
+        assert re.fullmatch(rf"\[val\] step=17 dpo_ref_cache_hits={count-draws.count(False)}/{count} wall_s=\d+\.\d{{2}}", line)
         metrics = dict(trainer.additional_logs)
         with (tmp_path / "validation.jsonl").open() as f:
             raw = json.loads(f.readlines()[-1])["raw_metrics"]
@@ -377,14 +510,17 @@ def test_resident_moss_fp8_dpo_reuses_warm_graphs_after_fused_step(monkeypatch, 
 
 
 @pytest.mark.parametrize("abort", [False, True])
-def test_partial_or_failed_backward_cancels_prediction(transport, abort):
+def test_partial_or_failed_backward_cancels_prediction(transport, monkeypatch, abort):
+    monkeypatch.setenv("AITK_OFFLOAD_PREFETCH", "1")
+    monkeypatch.setattr(mm, "PREFETCH_MIN_BYTES", 64)
     layers = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4), nn.Linear(4, 4))
+    layers.requires_grad_(False)
     MemoryManager.attach(layers, transport.device)
     cut = []
     def capture(_module, _inputs, out):
         cut.append(out)
     handle = layers[1].register_forward_hook(capture)
-    out = layers(torch.randn(2, 4))
+    out = layers(torch.randn(2, 4, requires_grad=True))
     handle.remove()
     if abort:
         def fail(_):
@@ -394,12 +530,13 @@ def test_partial_or_failed_backward_cancels_prediction(transport, abort):
             out.sum().backward()
     else:
         torch.autograd.grad(out.sum(), cut)
-    ring = mm._DEVICE_STATE[transport.device]["prefetch"]
-    assert ring.pending is None and ring.payload == [None, None]
-    layers(torch.randn(2, 4)).sum().backward()
+    sync_grad_transfers()
+    assert mm._DEVICE_STATE[transport.device]["backward"].pending is None
+    layers(torch.randn(2, 4, requires_grad=True)).sum().backward()
 
 
-def test_external_lora_factors_participate_in_base_order(transport, monkeypatch):
+def test_checkpointed_lora_gradients_with_large_base_predictions(transport, monkeypatch):
+    monkeypatch.setattr(mm, "PREFETCH_MIN_BYTES", 256)
     from toolkit.lora_special import LoRAModule
     class Network(nn.Module):
         is_lorm = is_merged_in = False
@@ -425,11 +562,8 @@ def test_external_lora_factors_participate_in_base_order(transport, monkeypatch)
             x = torch.randn(2, 8, requires_grad=True)
             checkpoint(model, x, use_reentrant=False).square().mean().backward()
         sync_grad_transfers()
-        if prefetch:
-            trace = next(iter(model._memory_manager.order.plans.values()))
-            assert [l.module for l, _ in trace] == [
-                m for i, layer in enumerate(model) for m in (layer, network._modules[str(i)].lora_down,
-                                                            network._modules[str(i)].lora_up)]
+        assert not model._forward_hooks and not network._forward_hooks
+        assert all((layer._layer_memory_manager.ahead_forward is not None) == prefetch for layer in model)
         grads = [p.grad.clone() for p in network.parameters() if p.requires_grad]
         assert grads and all(g.norm() > 0 for g in grads)
         return grads
@@ -437,7 +571,9 @@ def test_external_lora_factors_participate_in_base_order(transport, monkeypatch)
     assert all(torch.equal(a, b) for a, b in zip(actual, baseline))
 
 
-def test_fixed_32_batches_three_sigmas_skip_96_references(tmp_path):
+def test_fixed_32_batches_three_sigmas_skip_96_references(tmp_path, capsys, monkeypatch):
+    times = iter([0.0, 2.375, 3.0, 4.25, 5.0, 6.5])
+    monkeypatch.setattr(validation, "perf_counter", lambda: next(times))
     from test_dpo_validation import _PolicyTrainer, _paired_cache
     trainer = _PolicyTrainer(tmp_path)
     trainer.train_config.validation_config.validation_sigmas = [.25, .5, .75]
@@ -449,12 +585,19 @@ def test_fixed_32_batches_three_sigmas_skip_96_references(tmp_path):
         return predict(*args)
     trainer.predict_noise = counted
     validation.validate(trainer)
+    assert capsys.readouterr().out.splitlines().count("[val] step=17 dpo_ref_cache_hits=0/96 wall_s=2.38") == 1
     assert calls.count(False) == calls.count(True) == 96
     cold = dict(trainer.additional_logs)
     calls.clear()
     validation.validate(trainer)
+    assert capsys.readouterr().out.splitlines().count("[val] step=17 dpo_ref_cache_hits=96/96 wall_s=1.25") == 1
     assert calls == [True] * 96
     assert trainer.additional_logs == cold
+    trainer._validation_cache["native_batches"][9]["latents"].add_(1)
+    calls.clear()
+    validation.validate(trainer)
+    assert capsys.readouterr().out.splitlines().count("[val] step=17 dpo_ref_cache_hits=93/96 wall_s=1.50") == 1
+    assert calls.count(False) == 3 and calls.count(True) == 96
 
 
 def test_disk_dataset_changes_rebuild_fixed_inputs(tmp_path, monkeypatch):
@@ -485,21 +628,23 @@ def test_disk_dataset_changes_rebuild_fixed_inputs(tmp_path, monkeypatch):
 
 
 def test_fp8_reverse_hits_and_replaced_pageable_scale(transport, monkeypatch):
+    monkeypatch.setenv("AITK_OFFLOAD_PREFETCH", "1")
+    monkeypatch.setattr(mm, "PREFETCH_MIN_BYTES", 1024)
     model = nn.Sequential(*(nn.Linear(32, 32).requires_grad_(False) for i in range(3)))
     for layer in model:
         convert_linear_to_ostris(layer, get_ostris_quantizer("dynamic_fp8"))
+    hits = []
+    stage = mm._WeightRing.lookahead
+    @contextmanager
+    def probe(ring, copy, sources, dtype, backward, compute, entry=None):
+        if backward:
+            hits.append(entry is not None and ring.pending is entry)
+        with stage(ring, copy, sources, dtype, backward, compute, entry) as slot:
+            yield slot
+    monkeypatch.setattr(mm._WeightRing, "lookahead", probe)
     MemoryManager.attach(model, transport.device)
     sample = torch.randn(3, 32, requires_grad=True)
     initial = model(sample)
-    hits = []
-    use = mm._PrefetchRing.use
-    @contextmanager
-    def probe(ring, layer, backward, *args):
-        if backward:
-            hits.append(ring.pending is not None and ring.pending[0][:2] == (layer, True))
-        with use(ring, layer, backward, *args) as slot:
-            yield slot
-    monkeypatch.setattr(mm._PrefetchRing, "use", probe)
     initial.sum().backward()
     assert hits == [False, True, True]
     def replace_scale(layer, args):
@@ -514,22 +659,44 @@ def test_fp8_reverse_hits_and_replaced_pageable_scale(transport, monkeypatch):
             expected = nn.functional.linear(expected, layer.weight, layer.bias)
     assert torch.equal(actual, expected) and not torch.equal(actual, initial)
     assert model[1]._layer_memory_manager.packed is None
+    assert model[1].weight_scale.is_pinned()
     ts = mm._DEVICE_STATE[transport.device]["transfer_stream"]
     assert all(pinned for stream, pinned, _ in transport.reads if stream is ts)
+
+
+def test_pageable_shared_view_keeps_alias_and_stages_only_pinned_dma(transport):
+    model = nn.Sequential(nn.Linear(32, 32).requires_grad_(False))
+    convert_linear_to_ostris(model[0], get_ostris_quantizer("dynamic_fp8"))
+    MemoryManager.attach(model, transport.device)
+    scale = model[0].weight_scale.clone()
+    # Distinct registered tensor identities with the same underlying bytes.
+    model.register_buffer("shared_scale", scale.detach())
+    model[0].weight_scale = scale
+    x = torch.ones(1, 32)
+    before = model(x)
+    model.shared_scale.mul_(2)
+    after = model(x)
+    assert model[0].weight_scale.data_ptr() == model.shared_scale.data_ptr()
+    assert not torch.equal(before, after)
+    assert torch.equal(after, nn.functional.linear(x, model[0].weight, model[0].bias))
+    transfer = model._memory_manager.state["transfer_stream"]
+    assert all(ok for stream, ok, _ in transport.reads if stream is transfer)
 
 
 def test_model_plans_and_detach_are_isolated_on_shared_device(transport, monkeypatch):
     from collections import defaultdict
     from weakref import WeakSet
     monkeypatch.setattr(MemoryManager, "_cuda_managers", defaultdict(WeakSet))
-    first, second = [nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4)) for _ in range(2)]
+    monkeypatch.setenv("AITK_OFFLOAD_PREFETCH", "1")
+    monkeypatch.setattr(mm, "PREFETCH_MIN_BYTES", 64)
+    first, second = [nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4)).requires_grad_(False) for _ in range(2)]
     for model in (first, second):
         MemoryManager.attach(model, transport.device)
-    x = torch.randn(3, 4)
+    x = torch.randn(3, 4, requires_grad=True)
     for model in (first, second, first):
         model(x)
-        trace = next(iter(model._memory_manager.order.plans.values()))
-        assert [layer.module for layer, dtype in trace] == list(model)
+        entries = model[0]._layer_memory_manager.ahead_forward.plan
+        assert [e.copy.__self__.module for e in entries[:-1]] == list(model)
     state = mm._DEVICE_STATE[transport.device]
     out = second(x)
     MemoryManager.detach(first)

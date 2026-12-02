@@ -3,6 +3,7 @@ import copy
 import json
 import os
 import random
+from time import perf_counter
 import warnings
 from contextlib import contextmanager, nullcontext
 from itertools import islice
@@ -681,6 +682,7 @@ def _validate_paired(trainer, cfg, phase, device, dtype):
     optimizer = getattr(trainer, 'optimizer', None)
     optimizer_ctx = evaluation_optimizer(optimizer) if optimizer is not None else nullcontext()
     results = []
+    cache_hits = 0
     global_pair_index = 0
     try:
         trainer.sd.unet.eval()
@@ -745,6 +747,7 @@ def _validate_paired(trainer, cfg, phase, device, dtype):
                             with fixed_rng(getattr(cfg, 'seed', 42) + batch_index, device):
                                 reference = reference_errors(trainer, noisy, timesteps, conditioning, target)
                         else:
+                            cache_hits += 1
                             reference = reference.to(device)
                         policy_pred = trainer.predict_noise(noisy, timesteps, conditioning)
                         policy = prediction_errors(policy_pred, target)
@@ -822,8 +825,12 @@ def _validate_paired(trainer, cfg, phase, device, dtype):
         network.multiplier, network.is_active = old_multiplier, old_active
         trainer.sd.unet.train(was_training)
 
+    return cache_hits, len(cache) * len(cfg.validation_sigmas)
+
 
 def validate(trainer, phase='periodic'):
+    started = perf_counter()
+    hits = total = 0
     cfg = trainer.train_config.validation_config
     cache = getattr(trainer, '_validation_cache', None) or {}
     if isinstance(cache, dict) and (
@@ -840,11 +847,17 @@ def validate(trainer, phase='periodic'):
             )
         if not cache or not cache.get('native_batches'):
             raise ValueError('Paired validation cache was not initialized by setup()')
-        _validate_paired(
+        hits, total = _validate_paired(
             trainer, cfg, phase, trainer.device_torch, trainer.sd.torch_dtype
         )
-        return
+    else:
+        _validate_unpaired(trainer, cfg, phase)
+    if getattr(getattr(trainer, 'accelerator', None), 'is_main_process', True):
+        print(f"[val] step={trainer.step_num} dpo_ref_cache_hits={hits}/{total} wall_s={perf_counter() - started:.2f}",
+              flush=True)
 
+
+def _validate_unpaired(trainer, cfg, phase):
     device, dtype = trainer.device_torch, trainer.sd.torch_dtype
     network = trainer.network
     was_training = trainer.sd.unet.training

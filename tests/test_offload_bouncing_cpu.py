@@ -48,18 +48,16 @@ class _Noop:
 def fake_cuda(monkeypatch):
     state = {"grad_xfer_done": [_Noop()] * 4, "w_grad_buffers": [None] * 4, "b_grad_buffers": [None] * 4}
     monkeypatch.setattr(mm, "_get_device_state", lambda device: state)
-    monkeypatch.setattr(mm, "_stage_forward_weight",
-                        lambda st, dev, mat, w, b: (0, mat(w, torch.device("cpu")), b))
-    monkeypatch.setattr(mm, "_release_forward_slot", lambda st, idx: None)
-    # the float path stages the weight uncast, as the real ring does
-    def stage_bwd(st, dev, mat, w):
-        calls.append("bwd")
-        return 0, w.detach()
-
     calls = []
-    monkeypatch.setattr(mm, "_stage_backward_weight", stage_bwd)
-    monkeypatch.setattr(mm, "_release_backward_weight_slot", lambda st, idx: None)
-    monkeypatch.setattr(mm, "_stage_grads_to_cpu", lambda st, idx, gw, gb, wp, bp: (
+    @contextlib.contextmanager
+    def stage(st, dev, layer, dtype, w, b, backward, compute):
+        if backward:
+            calls.append("bwd")
+            yield 0, (w.detach(),)
+        else:
+            yield 0, (mm._linear_weight(w, torch.device("cpu"), dtype), b)
+    monkeypatch.setattr(mm, "_dense_slot", stage)
+    monkeypatch.setattr(mm, "_stage_grads_to_cpu", lambda st, idx, gw, gb, wp, bp, compute: (
         mm._match_param_layout(gw, wp), mm._match_param_layout(gb, bp)))
     monkeypatch.setattr(torch.cuda, "device", lambda d: contextlib.nullcontext())
     monkeypatch.setattr(torch.cuda, "current_stream", lambda *a, **k: _Noop())
