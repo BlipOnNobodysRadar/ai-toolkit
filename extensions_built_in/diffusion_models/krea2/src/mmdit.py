@@ -7,8 +7,8 @@ flows through ``SingleStreamBlock`` layers. The model predicts the flow-matching
 velocity on the image tokens.
 
 Differences from the reference (all training-driven, numerically equivalent):
-  - ``torch.compile`` decorators are dropped (they fight gradient checkpointing,
-    LoRA module swapping and variable shapes during training).
+  - The trainer can compile resident block forwards after LoRA and layer
+    offloading are installed. Shape policy comes from the model config.
   - Attention uses a plain ``F.scaled_dot_product_attention`` instead of forcing
     the cuDNN SDPA backend, so it works across dtypes / masks / backward.
   - ``enable_gradient_checkpointing`` / ``disable_gradient_checkpointing`` and a
@@ -28,6 +28,7 @@ from einops import rearrange
 from torch import Tensor
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.checkpoint import checkpoint
+from toolkit.checkpoint_schedule import checkpoint_block, checkpoint_ratio
 
 
 def rope(pos: Tensor, dim: int, theta: float = 1e4, ntk: float = 1.0) -> Tensor:
@@ -618,14 +619,18 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
 
         freqs = self.posemb(pos)
 
+        # Reference capture mutates a caller-owned list and cannot be replayed.
+        checkpointing = self.gradient_checkpointing and torch.is_grad_enabled() and ref_kv_capture is None
+        ratio = checkpoint_ratio(self.checkpoint_every_n) if checkpointing else None
         for index, (block, blockkv) in enumerate(zip(self.blocks, blockcaches)):
-            if self.gradient_checkpointing and torch.is_grad_enabled() and index % self.checkpoint_every_n == 0:
+            if checkpointing and checkpoint_block(index, ratio):
                 combined = checkpoint(
                     block,
                     combined,
                     blockvec,
                     freqs,
                     mask,
+                    kv_cache=blockkv,
                     use_reentrant=False,
                 )
             else:

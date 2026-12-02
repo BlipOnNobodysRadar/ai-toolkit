@@ -38,6 +38,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint
+from toolkit.checkpoint_schedule import checkpoint_block, checkpoint_ratio
 
 MODALITY_NUM = 3  # 0 = video, 1 = text, 2 = audio; -1 marks padding rows
 
@@ -676,11 +677,12 @@ class MiniMaxH3Transformer(nn.Module, OstrisModelMixin):
             )
 
         checkpointing = torch.is_grad_enabled() and self.gradient_checkpointing
+        ratio = checkpoint_ratio(self.checkpoint_every_n) if checkpointing else None
         offloader = (
             ActivationOffloader() if checkpointing and self.activation_offloading else None
         )
         for index, block in enumerate(self.blocks):
-            if checkpointing and index % self.checkpoint_every_n == 0:
+            if checkpointing and checkpoint_block(index, ratio):
                 block_out = checkpoint(
                     block,
                     x,

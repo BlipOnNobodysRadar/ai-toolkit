@@ -928,7 +928,9 @@ class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
                         module._buffers[n] = t
                     if bias_cpu is not None:
                         bias.data = bias_cpu
-                _release_forward_slot(state, idx)
+                    # Non-reentrant checkpointing can stop inside the quantizer
+                    # once its last saved tensor has been rebuilt.
+                    _release_forward_slot(state, idx)
             return out
 
         if hasattr(self.module, "ara_lora_ref"):

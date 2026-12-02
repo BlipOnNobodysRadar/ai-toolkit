@@ -27,6 +27,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.checkpoint import checkpoint
 
 from toolkit.models.v2._mixin import OstrisModelMixin
+from toolkit.checkpoint_schedule import checkpoint_block, checkpoint_ratio
 
 # Default SDPA backend order of every block (set per model with
 # MossImageTransformer.set_sdpa_priority; None = torch's order). cuDNN first:
@@ -623,6 +624,7 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
 
         capture = ref_kv_cache is not None and not reuse_refs and num_ref > 0
         captured = {}
+        ratio = checkpoint_ratio(self.checkpoint_every_n)
         for index, layer in enumerate(self.layers):
             if index in skip:
                 if skip_layers_items is not None and keep:
@@ -643,7 +645,7 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
             elif reuse_refs:
                 x = layer(x, rope, modulation, joint_mask, kv_cache=ref_kv_cache["kv"][index])
             else:
-                if index % self.checkpoint_every_n == 0:
+                if checkpoint_block(index, ratio):
                     x = self._ckpt(layer, x, rope, modulation, joint_mask, isolate_split)
                 else:
                     x = layer(x, rope, modulation, joint_mask, isolate_split)
