@@ -145,17 +145,17 @@ def test_an_empty_foreground_mask_contributes_nothing(monkeypatch, mode):
 
 
 @pytest.mark.parametrize('mode', ['nearest', 'area'])
-def test_full_and_ordinary_foreground_masks_are_unchanged(monkeypatch, mode):
+def test_full_and_ordinary_foreground_masks_are_per_sample_mean_one(monkeypatch, mode):
     torch.manual_seed(0)
     for mask in (torch.ones(2, 1, 16, 16), torch.rand(2, 1, 16, 16), (torch.rand(2, 1, 16, 16) > .7).float()):
         size = torch.nn.functional.interpolate(mask, size=(4, 4), mode=mode) if mode == 'area' else \
             torch.nn.functional.interpolate(mask, size=(4, 4))
-        legacy = size.expand(-1, 3, -1, -1)
-        legacy = legacy / legacy.mean()
+        expected = size.expand(-1, 3, -1, -1)
+        expected = expected / expected.mean(dim=(1, 2, 3), keepdim=True)
         no_host_sync(monkeypatch)
         weight = latent_mask_multiplier(mask, (2, 3, 4, 4), mode)
         monkeypatch.undo()
-        assert torch.equal(weight, legacy)
+        assert torch.equal(weight, expected)
 
 
 @pytest.mark.parametrize('shape,latent', [((1, 1, 64, 64), (1, 4, 8, 8)), ((1, 1, 100, 73), (1, 4, 13, 9))])
@@ -168,12 +168,40 @@ def test_an_all_white_mask_leaves_no_prior_region(monkeypatch, shape, latent, dt
     assert torch.isfinite(weight).all() and not weight.any()
 
 
-def test_ordinary_inverted_prior_masks_are_unchanged(monkeypatch):
+def test_ordinary_inverted_prior_masks_are_per_sample_mean_one(monkeypatch):
     torch.manual_seed(0)
     mask = torch.rand(2, 1, 32, 32)
     prior = torch.nn.functional.interpolate(mask, size=(4, 4), mode='bicubic')[:, :1].expand(-1, 3, -1, -1)
-    legacy = (1.0 - prior) / (1.0 - prior).mean()
+    expected = (1.0 - prior) / (1.0 - prior).mean(dim=(1, 2, 3), keepdim=True)
     no_host_sync(monkeypatch)
     weight = inverted_prior_mask_multiplier(mask, (2, 3, 4, 4), (2, 3, 4, 4))
     monkeypatch.undo()
-    assert torch.equal(weight, legacy)
+    assert torch.equal(weight, expected)
+
+
+@pytest.mark.parametrize('mode', ['nearest', 'area'])
+def test_mixed_coverage_and_partial_empty_batch_normalize_per_sample(monkeypatch, mode):
+    # High-coverage sample (90% white) + low-coverage sample (10% white) + empty sample (0%)
+    mask = torch.zeros(3, 1, 16, 16)
+    mask[0, :, :, :14] = 1.0  # ~87.5% coverage
+    mask[1, :, :4, :4] = 1.0  # ~6.25% coverage
+    # mask[2] stays all zero
+    no_host_sync(monkeypatch)
+    weight = latent_mask_multiplier(mask, (3, 4, 4, 4), mode)
+    monkeypatch.undo()
+    assert torch.isfinite(weight).all()
+    assert weight[0].mean().item() == pytest.approx(1.0, abs=1e-6)
+    assert weight[1].mean().item() == pytest.approx(1.0, abs=1e-6)
+    assert torch.equal(weight[2], torch.zeros_like(weight[2]))
+
+
+def test_mixed_inverted_prior_all_white_and_normal_sample(monkeypatch):
+    mask = torch.zeros(2, 1, 32, 32)
+    mask[0] = 1.0  # no prior region
+    mask[1, :, :16, :16] = 1.0  # 75% prior region
+    no_host_sync(monkeypatch)
+    weight = inverted_prior_mask_multiplier(mask, (2, 3, 4, 4), (2, 3, 4, 4))
+    monkeypatch.undo()
+    assert torch.isfinite(weight).all()
+    assert not weight[0].any()
+    assert weight[1].mean().item() == pytest.approx(1.0, abs=1e-6)

@@ -52,15 +52,17 @@ adapter_transforms = transforms.Compose([
 
 
 def latent_mask_multiplier(mask: torch.Tensor, latent_shape, mode: str = 'nearest') -> torch.Tensor:
-    """Pixel mask (B,1,H,W) -> mean-1 loss multiplier (B,C,h,w) at latent size, in float32.
+    """Pixel mask (B,1,H,W) -> per-sample mean-1 loss multiplier (B,C,h,w) at latent size, in float32.
 
     'nearest' (legacy) samples one pixel per latent cell; 'area' averages each cell, so partial and thin
     subject parts keep their share of weight and the mask is not shifted by half a cell.
+    Normalizes each batch item independently so high-coverage masks cannot steal gradient share
+    from smaller subjects in the same batch.
     """
     # latents are B,C,H,W or video B,C,T,H,W
     h, w = latent_shape[-2], latent_shape[-1]
     mask = mask.to(dtype=torch.float32).detach()
-    has_support = (mask > 0).any()
+    has_support = (mask > 0).flatten(1).any(dim=1)
     if mode == 'area':
         mask = torch.nn.functional.interpolate(mask, size=(h, w), mode='area')
     elif mode == 'nearest':
@@ -68,25 +70,30 @@ def latent_mask_multiplier(mask: torch.Tensor, latent_shape, mode: str = 'neares
     else:
         raise ValueError(f"mask_resize_mode must be 'nearest' or 'area', got {mode!r}")
     mask = mask.expand(-1, latent_shape[1], -1, -1)
-    # make avg 1.0 (float32: bf16 normalisation rounds each weight by up to ~0.4%)
+    # make per-sample avg 1.0 (float32: bf16 normalisation rounds each weight by up to ~0.4%)
     return _mean_one(mask, has_support).detach()
 
 
 def _mean_one(weight, has_support):
-    """weight / weight.mean(); all zeros when the mask leaves nothing to weight (no pixel in support, or no mass
-    after resizing), so such a batch contributes zero loss instead of 0/0 = NaN weights (docs/STATE_MACHINES.md,
-    INV-MASK-01). Support is read from the pixel mask: resizing to a non-integer factor leaves float residue (up to
-    ~4e-3 in bf16) where the mask is all one. Chosen on the device, without a host sync; ordinary masks are unchanged
-    bit for bit."""
-    mass = weight.mean()
-    usable = has_support & (mass > 0)
+    """Per-sample weight / weight.mean(dim=1..); all zeros for any sample whose mask leaves nothing
+    to weight (no pixel in support, or no mass after resizing), so such a sample contributes zero
+    loss instead of 0/0 = NaN weights (docs/STATE_MACHINES.md, INV-MASK-01). Support is read from
+    the pixel mask: resizing to a non-integer factor leaves float residue (up to ~4e-3 in bf16)
+    where the mask is all one. Chosen on the device, without a host sync."""
+    reduce_dims = tuple(range(1, weight.ndim))
+    mass = weight.mean(dim=reduce_dims, keepdim=True)
+    if has_support.ndim > 0:
+        support = has_support.reshape((weight.shape[0],) + (1,) * (weight.ndim - 1))
+    else:
+        support = has_support
+    usable = support & (mass > 0)
     return torch.where(usable, weight / torch.where(usable, mass, torch.ones_like(mass)), torch.zeros_like(weight))
 
 
 def inverted_prior_mask_multiplier(mask: torch.Tensor, latent_shape, pred_shape) -> torch.Tensor:
-    """Pixel mask (B,1,H,W) -> mean-1 prior-preservation weight (1 - mask), per sample, shaped like pred."""
+    """Pixel mask (B,1,H,W) -> per-sample mean-1 prior-preservation weight (1 - mask), shaped like pred."""
     # the prior region is where the subject mask is below one
-    has_support = (mask < 1).any()
+    has_support = (mask < 1).flatten(1).any(dim=1)
     # resize to size of noise_pred (latents are B,C,H,W or video B,C,T,H,W)
     prior_mask = torch.nn.functional.interpolate(mask, size=(latent_shape[-2], latent_shape[-1]), mode='bicubic')
     # stack the mask channel to match channels of noise_pred; keep every batch item's own mask
@@ -95,7 +102,7 @@ def inverted_prior_mask_multiplier(mask: torch.Tensor, latent_shape, pred_shape)
         prior_mask = prior_mask.unsqueeze(2)  # add time dimension back for video
         prior_mask = prior_mask.repeat(1, 1, pred_shape[2], 1, 1)
     prior_mask_multiplier = 1.0 - prior_mask
-    # scale so it is a mean of 1 (a mask covering everything leaves no prior region: all zero, not NaN)
+    # scale so each sample has mean 1 (a mask covering everything leaves no prior region: all zero, not NaN)
     return _mean_one(prior_mask_multiplier, has_support)
 
 
