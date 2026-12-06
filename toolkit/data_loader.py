@@ -648,7 +648,8 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
         folder_path = dataset_config.folder_path
         self.dataset_path = dataset_config.dataset_path
         if self.dataset_path is None:
-            self.dataset_path = folder_path
+            # a JSONL pair manifest has no folder of its own
+            self.dataset_path = folder_path or dataset_config.dpo_pairs_path
         if self.is_pooled:
             self.dataset_path = f"pool of {len(self.source_configs)} datasets"
 
