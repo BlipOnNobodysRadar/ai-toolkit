@@ -1007,9 +1007,20 @@ class ImageProcessingDTOMixin:
                 needed = {i for i in unique_frame_idxs if i not in processed_frames}
                 last_av_frame = None
                 with av.open(self.path) as container:
-                    decoded_idx = -1
-                    for av_frame in container.decode(video=0):
-                        decoded_idx += 1
+                    start_time = None
+                    if strict_pair:
+                        stream = container.streams.video[0]
+                        if stream.start_time is not None and stream.time_base is not None:
+                            start_time = stream.start_time * stream.time_base
+                    for decoded_idx, av_frame in enumerate(container.decode(video=0)):
+                        if strict_pair and av_frame.pts is not None and av_frame.time_base is not None:
+                            timestamp = av_frame.pts * av_frame.time_base
+                            if start_time is None:
+                                start_time = timestamp - decoded_idx / video_fps
+                            pts_idx = round((timestamp - start_time) * video_fps)
+                            if pts_idx != decoded_idx:
+                                raise ValueError(f"PyAV frame index {decoded_idx} has presentation timestamp "
+                                                 f"for frame {pts_idx} in {self.path}; preference pair {pair_label(self)}")
                         last_av_frame = av_frame
                         if decoded_idx in needed:
                             processed_frames[decoded_idx] = process_frame(av_frame.to_ndarray(format='rgb24'))

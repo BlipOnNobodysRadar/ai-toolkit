@@ -27,6 +27,7 @@ Re-audit of 6ee131a9 (window 5A), the seven remaining edge cases, at the end of 
 import itertools
 import json
 import os
+import re
 from contextlib import contextmanager
 from copy import copy
 from types import SimpleNamespace
@@ -55,6 +56,173 @@ from test_h3_video_dpo import (
 )
 
 SMOKE_MANIFEST = r"C:\Users\someb\AI\AntigravityCentral\runs\20261205-fable-sprint\h3_rewind_dpo_pairs.jsonl"
+
+
+def test_astra_signoff_partial_dpo_resume_requires_saved_pair_count():
+    from toolkit.optimizers import pending_grads
+    from training_extras.rawr_checkpoint import restore_training_state
+
+    param = torch.nn.Parameter(torch.ones(1))
+    optimizer = torch.optim.SGD([param], lr=0.1)
+    config = SimpleNamespace(loss_type="dpo", gradient_accumulation_steps=2, gradient_accumulation=1)
+    grad = torch.tensor([0.5])
+    state = dict(gradient_accumulation_steps=2, gradient_accumulation=1, next_accumulation_step=2,
+                 gradients=[[grad]], gradient_locations=[[pending_grads.HIDDEN]])
+    captured = {"payload": {"training_state": state}}
+    for old_count in ({}, {"dpo_window_pair_count": None}):
+        state.update(old_count)
+        with pytest.raises(ValueError, match="pending gradients but no saved DPO pair count"):
+            restore_training_state(optimizer, captured, config, trainer_step=1)
+        assert param.grad is None
+    state["dpo_window_pair_count"] = 3
+    assert restore_training_state(optimizer, captured, config, trainer_step=1) == 2
+    assert torch.equal(param.grad, grad)
+
+    del state["dpo_window_pair_count"]
+    config.loss_type = "mse"
+    assert restore_training_state(optimizer, captured, config, trainer_step=1) == 2
+    assert torch.equal(param.grad, grad)
+    config.loss_type = "dpo"
+    state.update(next_accumulation_step=1, gradients=[[None]], gradient_locations=[[None]])
+    assert restore_training_state(optimizer, captured, config, trainer_step=2) == 1
+    assert param.grad is None
+
+
+def test_astra_signoff_pyav_pts_gap_refuses_pair(tmp_path, monkeypatch):
+    import av
+
+    chosen, rejected = _pair_tree(tmp_path / "pts")
+    target = os.path.normcase(os.path.abspath(rejected / "a.mp4"))
+    real_capture, real_open = cv2.VideoCapture, av.open
+    monkeypatch.setattr(cv2, "VideoCapture", lambda path: _FlakyCapture(real_capture, path, target, fail_from=3))
+
+    class DroppedFrameContainer(_TruncatedContainer):
+        def decode(self, **kwargs):
+            return (frame for index, frame in enumerate(super().decode(**kwargs)) if index != 4)
+
+    @contextmanager
+    def dropped_frame_open(path, *args, **kwargs):
+        with real_open(path, *args, **kwargs) as container:
+            yield DroppedFrameContainer(container, 12) if os.path.normcase(os.path.abspath(path)) == target else container
+
+    monkeypatch.setattr(av, "open", dropped_frame_open)
+    cfg = _video_config(chosen, rejected, cache_latents_to_disk=False,
+                        auto_frame_count=True, trim_auto_frame_count_tail=True)
+    with pytest.raises(Exception, match=r"PyAV frame index 4 has presentation timestamp for frame 5") as error:
+        AiToolkitDataset(cfg, batch_size=1, sd=_FakeVideoSd())._get_single_item(0)
+    assert re.search(r"chosen=.*chosen[/\\]a\.mp4, rejected=.*rejected[/\\]a\.mp4", str(error.value))
+
+
+def test_astra_signoff_held_bf16_scoring_matches_cached_h3_keyframe_noise_mix(tmp_path):
+    from test_h3_video_dpo import MinimaxH3Model, _VideoValidationTrainer, _video_validation_cache
+
+    trainer = _VideoValidationTrainer(tmp_path)
+    trainer.sd.torch_dtype = torch.bfloat16
+    entry = _video_validation_cache()
+    keyframes = torch.randn(2, 24, 1, 2, 2, generator=torch.Generator().manual_seed(3))
+    entry["first_frame_latents"] = keyframes
+    trainer._validation_cache = {"paired": True, "native_batches": [entry]}
+    h3 = MinimaxH3Model.__new__(MinimaxH3Model)
+    checked = []
+
+    def compare_condition(noisy_latents, timesteps, conditional_embeds, batch):
+        shape = (1, 2, 2)
+        actual, *_ = h3._build_condition(batch, shape, noisy_latents.device, noisy_latents.dtype)
+        disk_batch = copy(batch)
+        disk_batch.first_frame_latents = keyframes
+        expected, *_ = h3._build_condition(disk_batch, shape, noisy_latents.device, noisy_latents.dtype)
+        assert torch.equal(actual, expected)
+        assert batch.first_frame_latents.dtype == keyframes.dtype
+        checked.append(batch.dpo_arm)
+        return torch.zeros_like(noisy_latents)
+
+    trainer.predict_noise = compare_condition
+    tv.validate(trainer)
+    assert set(checked) == {"chosen", "rejected"}
+
+
+def test_astra_signoff_held_revision_tracks_normalized_effective_controls(tmp_path):
+    control_dir = tmp_path / "folder-controls"
+    rejected_clip = tmp_path / "different_rejected_stem.mp4"
+    _write_clip(rejected_clip, (255, 20, 10))
+    manifest, override, dataset = _manifest_dataset(
+        tmp_path, [{"rejected_video": str(rejected_clip)}], control_path_1=str(control_dir))
+    effective = _write_png(control_dir / "held_2.png")
+    ignored = [_write_png(control_dir / f"{stem}.png") for stem in ("held_1", rejected_clip.stem)]
+    cfg = SimpleNamespace(datasets=[{"dpo_pairs_path": str(manifest), "control_path_1": str(control_dir)}],
+                          seed=1, max_batches=2, resolution=64)
+    initial = tv._setup_revision(cfg)
+    cfg.datasets[0] = {"dpo_pairs_path": dataset.dpo_pairs_path, "control_path": dataset.control_path}
+    assert tv._setup_revision(cfg) == initial
+    for unused in ignored:
+        _write_png(unused, size=(128, 96), value=200)
+    assert tv._setup_revision(cfg) == initial
+    cfg.datasets[0] = {"dpo_pairs_path": str(manifest), "control_path_1": str(control_dir)}
+    _write_png(effective, size=(128, 96), value=200)
+    changed = tv._setup_revision(cfg)
+    assert changed != initial
+    _write_png(override, size=(128, 96), value=200)
+    assert tv._setup_revision(cfg) != changed
+
+
+def test_astra_signoff_invalidation_reloads_and_reunloads_h3_text_encoder(tmp_path, monkeypatch):
+    from test_h3_video_dpo import MinimaxH3Model
+    from toolkit.unloader import FakeTextEncoder, unload_text_encoder
+
+    manifest, control, dataset = _manifest_dataset(tmp_path / "held")
+    cfg = SimpleNamespace(datasets=[dataset], seed=1, max_batches=1, resolution=64)
+    trainer = _StagedTrainer(tmp_path, cfg)
+    trainer.step_num = 1
+
+    class RefreshSd(_StagedSd):
+        validation_text_encoder = MinimaxH3Model.validation_text_encoder
+
+        def _load_and_prepare_text_encoder(self):
+            assert self.active == "cache_text_encoder"
+            self.events.append(("load", self.active))
+            encoder = torch.nn.Linear(1, 1)
+            encoder.config = SimpleNamespace()
+            return None, None, encoder
+
+        def encode_prompt(self, prompts, **kwargs):
+            assert self.text_encoder.config is not None
+            return super().encode_prompt(prompts, **kwargs)
+
+    trainer.sd = RefreshSd()
+    trainer.sd.text_encoder = torch.nn.Linear(1, 1)
+    trainer.sd.text_encoder.config = SimpleNamespace()
+    row = tv._manifest_rows(manifest)[0]
+    item = SimpleNamespace(path=row["chosen"], rejected_path=row["rejected"], caption=row["prompt"],
+                           rejected_item=SimpleNamespace(), control_path=str(control), dataset_config=dataset,
+                           crop_width=96, crop_height=64)
+    batch = SimpleNamespace(file_items=[item], latents=torch.zeros(1, 4, 3, 2, 2),
+                            rejected_latents=torch.ones(1, 4, 3, 2, 2), dataset_config=dataset,
+                            loss_multiplier_list=[1.0], num_frames=5)
+    monkeypatch.setattr("toolkit.data_loader.get_dataloader_from_datasets", lambda *args: [copy(batch)])
+    monkeypatch.setattr(tv, "_validate_paired", lambda *args: (0, 0))
+
+    tv.setup(trainer)
+    original = trainer._validation_cache
+    unload_text_encoder(trainer.sd)
+    _write_png(control, size=(128, 96), value=200)
+    tv.validate(trainer)
+    assert trainer._validation_cache["setup_revision"] != original["setup_revision"]
+    assert isinstance(trainer.sd.text_encoder, FakeTextEncoder)
+    assert trainer.sd.events.count(("load", "cache_text_encoder")) == 1
+    assert trainer.sd.active is None
+
+    def fail_encode(*args, **kwargs):
+        assert not isinstance(trainer.sd.text_encoder, FakeTextEncoder)
+        raise ValueError("test prompt failure")
+
+    refreshed = trainer._validation_cache
+    monkeypatch.setattr(trainer.sd, "encode_prompt", fail_encode)
+    _write_png(control, size=(96, 64))
+    with pytest.raises(ValueError, match="test prompt failure"):
+        tv.validate(trainer)
+    assert isinstance(trainer.sd.text_encoder, FakeTextEncoder)
+    assert trainer.sd.active is None
+    assert trainer._validation_cache is refreshed
 
 
 def _write_png(path, size=(96, 64), value=128):

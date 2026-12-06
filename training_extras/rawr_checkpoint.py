@@ -273,6 +273,11 @@ def restore_training_state(optimizer, captured, config, trainer_step):
         for p, grad in zip(group['params'], saved):
             if grad is not None and (not torch.is_tensor(grad) or grad.shape != p.shape or grad.dtype != p.dtype):
                 raise ValueError('Invalid RAWR gradient shape or dtype')
+    count = state.get('dpo_window_pair_count')
+    if (getattr(config, 'loss_type', None) == 'dpo' and (type(count) is not int or count < 1)
+            and any(grad is not None for group in gradients for grad in group)):
+        raise ValueError('RAWR partial DPO resume has pending gradients but no saved DPO pair count; '
+                         'resume from a completed accumulation window')
     # A hidden buffer only means something to an optimizer that consumes it; anything else gets p.grad.
     hidden_ok = isinstance(getattr(optimizer, 'optimizer', optimizer), pending_grads.PendingGradZeroGradMixin)
     for group, saved, where in zip(groups, gradients, locations):

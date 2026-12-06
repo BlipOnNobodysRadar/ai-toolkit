@@ -45,17 +45,20 @@ def _is_preference_dataset(raw):
     return bool(_raw_value(raw, 'rejected_path') or _raw_value(raw, 'dpo_pairs_path'))
 
 
-def _manifest_media_paths(manifest_path):
-    """Chosen/rejected/control files named by a JSONL pair manifest (for overlap and revision checks)."""
-    paths = []
+def _manifest_rows(manifest_path):
     if not manifest_path or not os.path.isfile(str(manifest_path)):
-        return paths
+        return []
     try:
         from toolkit.data_loader import read_dpo_pairs_manifest
-        rows = read_dpo_pairs_manifest(str(manifest_path), default_caption='(revision probe)')
+        return read_dpo_pairs_manifest(str(manifest_path), default_caption='(revision probe)')
     except Exception:
-        return paths
-    for row in rows:
+        return []
+
+
+def _manifest_media_paths(manifest_path):
+    """Chosen/rejected/control files named by a JSONL pair manifest (for overlap checks)."""
+    paths = []
+    for row in _manifest_rows(manifest_path):
         for key in ('chosen', 'rejected', 'control_path'):
             if row.get(key):
                 paths.append(row[key])
@@ -526,34 +529,34 @@ def _config_revision(config):
     return json.dumps(config, sort_keys=True, default=lambda obj: vars(obj) if hasattr(obj, '__dict__') else str(obj))
 
 
-def _setup_revision(cfg):
+def _setup_revision(cfg, sd=None):
     # setup() freezes a loader draw. Rebuild it if either arm, its captions, or
     # a JSON dataset index changes on disk between validation passes.
+    from toolkit.config_modules import DatasetConfig, preprocess_dataset_raw_config
+    from toolkit.data_loader import _list_image_files, image_extensions, video_extensions
+    from .rawr_stochastic import effective_pair_controls
+
+    options = [d if isinstance(d, dict) else vars(d) for d in cfg.datasets]
+    datasets = [DatasetConfig(**d) for d in preprocess_dataset_raw_config(options)]
+    extensions = image_extensions + (video_extensions if getattr(sd, 'is_video', True) else [])
     files = set()
-    for dataset in cfg.datasets:
-        for root in (_config_path(dataset), _raw_value(dataset, 'rejected_path')):
+    for dataset in datasets:
+        pairs_path = dataset.dpo_pairs_path
+        if pairs_path:
+            files.add(os.fspath(pairs_path))
+            for row in _manifest_rows(pairs_path):
+                files.update((row['chosen'], row['rejected']))
+                files.update(effective_pair_controls(dataset, row['chosen'], row['control_path'], sd))
+            continue
+        chosen_root = _config_path(dataset)
+        for root in (chosen_root, dataset.rejected_path):
             if root:
                 files.update(_collect_files_from_root(root))
                 if os.path.isfile(root):
                     files.add(os.fspath(root))
-        pairs_path = _raw_value(dataset, 'dpo_pairs_path')
-        if pairs_path:
-            files.add(os.fspath(pairs_path))
-            files.update(_manifest_media_paths(pairs_path))
-        control_roots = _raw_value(dataset, 'control_path')
-        if control_roots:
-            # folder-resolved controls: the files the held items match by stem in the control folder(s), through
-            # the item's own lookup, so a matched control that changes rebuilds the cache (an unrelated file in
-            # the folder does not)
-            from toolkit.dataloader_mixins import find_control_media
-            media = []
-            if _config_path(dataset):
-                media.extend(_collect_files_from_root(_config_path(dataset)))
-            if pairs_path:
-                media.extend(_manifest_media_paths(pairs_path))
-            for path in media:
-                images, videos = find_control_media(control_roots, path, True)
-                files.update(images + videos)
+        if dataset.control_path and chosen_root:
+            for path in _list_image_files(chosen_root, extensions):
+                files.update(effective_pair_controls(dataset, path, None, sd))
     manifest = []
     for path in sorted(files):
         try:
@@ -561,7 +564,7 @@ def _setup_revision(cfg):
         except FileNotFoundError:
             continue
         manifest.append((path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
-    return (_config_revision(cfg.datasets), cfg.seed, cfg.max_batches,
+    return (_config_revision(datasets), cfg.seed, cfg.max_batches,
             getattr(cfg, 'resolution', None), tuple(manifest))
 
 
@@ -639,7 +642,7 @@ def setup(trainer):
     trainer._validation_cache = {'native_batches': cache}
     if paired_validation:
         trainer._validation_cache['paired'] = True
-        trainer._validation_cache['setup_revision'] = _setup_revision(cfg)
+        trainer._validation_cache['setup_revision'] = _setup_revision(cfg, trainer.sd)
 
 
 def _conditioning_item(item):
@@ -733,7 +736,7 @@ def _setup_paired(trainer, cfg, configs, device, dtype):
                         first_frames = getattr(batch, 'first_frame_latents', None)
                         if first_frames is None:
                             raise ValueError('i2v paired validation needs the chosen clips\' first frames')
-                        entry['first_frame_latents'] = first_frames.detach().to('cpu', dtype=torch.float32)
+                        entry['first_frame_latents'] = first_frames.detach().to('cpu')
                 # the batch (and its items' pixels) is released here; the text stage
                 # keeps only captions, control paths and the pair geometry
                 pending.append((entry, list(prompts), [_conditioning_item(item) for item in batch.file_items]))
@@ -745,11 +748,13 @@ def _setup_paired(trainer, cfg, configs, device, dtype):
         # stage 2: the text encoder is the only active module, after the VAE is parked
         trainer.sd.set_device_state_preset('cache_text_encoder')
         try:
-            for entry, prompts, items in pending:
-                embeds = encode_pair_prompts(trainer.sd, items, prompts).detach().to('cpu', dtype=torch.float32)
-                _embedding_batch_size(embeds, len(items))
-                entry['embeds'] = embeds
-                cache.append(entry)
+            restore_encoder = getattr(trainer.sd, 'validation_text_encoder', nullcontext)
+            with restore_encoder():
+                for entry, prompts, items in pending:
+                    embeds = encode_pair_prompts(trainer.sd, items, prompts).detach().to('cpu', dtype=torch.float32)
+                    _embedding_batch_size(embeds, len(items))
+                    entry['embeds'] = embeds
+                    cache.append(entry)
         finally:
             trainer.sd.restore_device_state()
     return cache
@@ -912,7 +917,7 @@ def _validate_paired(trainer, cfg, phase, device, dtype):
                             arm_condition.aux_noise_rows = pair_count
                             arm_condition.latents = latents[:pair_count]
                             if first_frames_cpu is not None:
-                                arm_condition.first_frame_latents = first_frames_cpu.to(device, dtype=dtype)
+                                arm_condition.first_frame_latents = first_frames_cpu.to(device)
                             arm_slices = (slice(0, pair_count), slice(pair_count, 2 * pair_count))
 
                         reference = reference_by_sigma.get(float(sigma))
@@ -1026,7 +1031,7 @@ def validate(trainer, phase='periodic'):
     cfg = trainer.train_config.validation_config
     cache = getattr(trainer, '_validation_cache', None) or {}
     if isinstance(cache, dict) and (
-        ('setup_revision' in cache and cache['setup_revision'] != _setup_revision(cfg))
+        ('setup_revision' in cache and cache['setup_revision'] != _setup_revision(cfg, trainer.sd))
         or (cache.get('native_batches') and not cache.get('paired') and _is_paired_validation(cfg))
     ):
         setup(trainer)

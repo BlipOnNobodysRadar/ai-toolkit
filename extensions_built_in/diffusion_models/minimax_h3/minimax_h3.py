@@ -37,6 +37,7 @@ Conventions bridged to ai-toolkit:
 """
 
 import os
+from contextlib import contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, List, Optional
 
@@ -59,6 +60,7 @@ from toolkit.models.v2.resolver import (
     resolve_comfy_file,
 )
 from toolkit.paths import MODELS_PATH
+from toolkit.unloader import FakeTextEncoder, unload_text_encoder
 from toolkit.util.comfy_quant_import import import_comfy_quantized_layers
 from toolkit.util.ostris_quant import OstrisLinear
 from toolkit.samplers.custom_flowmatch_sampler import (
@@ -571,6 +573,27 @@ class MinimaxH3Model(BaseModel):
         flush()
         return tokenizer, processor, text_encoder
 
+    def _load_and_prepare_text_encoder(self):
+        tokenizer, processor, text_encoder = self._load_text_encoder()
+        if any(isinstance(m, OstrisLinear) for m in text_encoder.modules()):
+            # Already nvfp4/int8 quantized; aitk_post_load skips quantize_te.
+            text_encoder.aitk_is_quantized = True
+        text_encoder.aitk_post_load(**self.component_load_kwargs("te"))
+        flush()
+        return tokenizer, processor, text_encoder
+
+    @contextmanager
+    def validation_text_encoder(self):
+        """Make the frozen encoder available for the held-cache text stage."""
+        if not isinstance(self.text_encoder, FakeTextEncoder):
+            yield
+            return
+        _, _, self.text_encoder = self._load_and_prepare_text_encoder()
+        try:
+            yield
+        finally:
+            unload_text_encoder(self)
+
     def _load_vaes(self) -> MiniMaxH3VaeBundle:
         self.print_and_status_update("Loading video VAE")
         video_vae = MiniMaxH3VideoVAE.load_model(self._resolve_comfy_file("video_vae"))
@@ -594,13 +617,7 @@ class MinimaxH3Model(BaseModel):
         )
         flush()
 
-        tokenizer, processor, text_encoder = self._load_text_encoder()
-        if any(isinstance(m, OstrisLinear) for m in text_encoder.modules()):
-            # already nvfp4/int8 quantized; aitk_post_load skips quantize_te
-            text_encoder.aitk_is_quantized = True
-        # quantize + offload + placement, all driven by model_config
-        text_encoder.aitk_post_load(**self.component_load_kwargs("te"))
-        flush()
+        tokenizer, processor, text_encoder = self._load_and_prepare_text_encoder()
 
         vae_bundle = self._load_vaes()
         # low_vram: the VAE comes up only around encode / decode
