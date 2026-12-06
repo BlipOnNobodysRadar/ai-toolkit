@@ -15,8 +15,9 @@ gradient-checkpointing callback; the one place that would keep the real input al
 copy of the checkpoint's inputs (``_NoopSaveInputs`` for the non-reentrant checkpoint, ``save_for_backward`` for the
 reentrant one), gets the private tensor instead. Once the block's forward is done (``stash``) the real input is copied
 to CPU RAM straight from the live tensor, the private tensor's storage is freed, and a hook on the block's output
-gradient refills it right before that block's backward recompute unpacks it. Gradients never pass through the CPU
-(musubi-tuner's ``create_cpu_offloading_wrapper`` instead returns CPU outputs from the checkpointed function, so every
+gradient refills it before backward recompute. An earlier unpack uses the live input or refills on demand.
+Gradients never pass through the CPU (musubi-tuner's ``create_cpu_offloading_wrapper`` instead returns CPU outputs
+from the checkpointed function, so every
 boundary gradient round-trips through pageable host memory; this design does one D2H in forward and one H2D in
 backward) and the math is bit-identical: the replay sees the same values, shape, strides and dtype.
 
@@ -35,10 +36,8 @@ The substitution only happens when the input itself is saved (same storage, offs
 that checkpoints a clone or a cast of ``hidden_states`` saves that derived tensor, which the hook leaves alone: the
 block is then simply not offloaded (``Boundary.captured`` stays False, ``stash`` releases the private tensor and
 takes no host copy) and the math is untouched. The private tensor mirrors the input's ``requires_grad`` so a replay
-on it records exactly the autograd nodes the forward did (the non-reentrant checkpoint counts them; the reentrant one
-detaches its unpacked inputs and needs the flag to produce the input gradient). With a hooks-packed saved tensor
-autograd skips its version check, and the refill still writes through its own alias so no observer's version counter
-moves.
+on it records exactly the autograd nodes the forward did. Autograd restores the saved gradient metadata on unpack.
+The hooks check the original version counter, and refill writes through an alias with its own counter.
 
 Streams (CUDA only; CPU runs everything synchronously and is what the unit tests exercise):
   - D2H: a dedicated side stream waits for the compute stream (the block's kernels that read the input are done),
@@ -59,8 +58,7 @@ Streams (CUDA only; CPU runs everything synchronously and is what the unit tests
   a buffer, so they are dropped right after the copy is queued. ``AITK_ACT_OFFLOAD_STREAM=0`` forces both copies onto
   the compute stream (the pre-Dec-2026 behaviour; no overlap, same math).
 
-Frozen block ranges and inference are never offloaded (the block output does not require grad, so nothing will ever
-replay: the private tensor is released and no host copy is made).
+Frozen block ranges and inference take no host copy. Any tensors captured for an auxiliary backward stay resident.
 
 Refill safety: a stash is marked issued only after its storage is reallocated, the copy is queued and its event
 recorded; on any failure the storage is released again, the host copy is kept and the stash stays retryable, so a
@@ -112,6 +110,7 @@ class Boundary(torch.autograd.graph.saved_tensors_hooks):
         # mirrors requires_grad so a replay on the private tensor records the same autograd nodes as the forward
         self.saved = torch.empty_like(block_input).requires_grad_(block_input.requires_grad)
         self.captured = False
+        self._refill_saved = None
         super().__init__(self._pack, self._unpack)
 
     def __exit__(self, *exc):
@@ -122,19 +121,30 @@ class Boundary(torch.autograd.graph.saved_tensors_hooks):
         self.pack_hook = self.unpack_hook = None
 
     def _pack(self, t: torch.Tensor):
+        version = t._version
+        payload = t.detach()
         live = self.live
         if live is not None and t.dtype is live.dtype and t.is_set_to(live):
             self.captured = True
-            return self.saved
-        # anything else is saved exactly as autograd would without hooks (same object, so a checkpoint input keeps
-        # its requires_grad for the replay). Only the checkpoint's input saver runs in this scope on the standard
-        # paths; a custom callback that records extra autograd ops outside its checkpoint call would have their
-        # saved outputs collected by the cyclic GC instead of by reference count, nothing worse.
-        return t
+            # Rebind only the detached tensor's data. It keeps the original version counter without pinning
+            # the original storage, even if the only remaining reference to the original data is an alias.
+            payload.data = self.saved
+        return payload, version
 
-    @staticmethod
-    def _unpack(t):
-        return t
+    def _unpack(self, packed):
+        payload, version = packed
+        if payload._version != version:
+            raise RuntimeError(
+                "one of the variables needed for gradient computation has been modified by an inplace operation: "
+                f"tensor is at version {payload._version}; expected version {version} instead."
+            )
+        if payload.is_set_to(self.saved):
+            if self.live is not None:
+                return self.live.detach()
+            if self._refill_saved is not None:
+                self._refill_saved()
+                self._refill_saved = None
+        return payload
 
 
 class _Stash:
@@ -228,12 +238,11 @@ class ActivationOffloader:
     def stash(self, boundary: Boundary, block_output: torch.Tensor) -> None:
         """Called right after the checkpointed block ran inside ``boundary``. Copies the live input to host, frees the
         private tensor's storage and arranges the refill on the block output's gradient. When nothing will replay
-        from the private tensor (the output does not require grad: frozen range or inference; or the checkpoint saved
-        a copy of the input rather than the input itself) the private tensor is just released."""
+        from the private tensor through the block output, keep any captured inputs valid for auxiliary backward
+        paths. If the input was never captured, release the private tensor."""
         if not isinstance(boundary, Boundary):
             raise TypeError("activation offloading: stash() takes the Boundary returned by boundary()")
         x = boundary.live
-        boundary.live = None  # from here on only the refill hook may read the real input's values (from the host copy)
         saved = boundary.saved
         storage = saved.untyped_storage()
         replays = (
@@ -248,7 +257,11 @@ class ActivationOffloader:
             self.num_not_captured += 1
             replays = False
         if not replays:
-            storage.resize_(0)
+            if boundary.captured:
+                saved.detach().copy_(x.detach())
+            else:
+                storage.resize_(0)
+            boundary.live = None
             return
         host, pinned = self._host_buffer(x)
         side = self._side_stream(x.device) if pinned else None
@@ -260,14 +273,19 @@ class ActivationOffloader:
             x.record_stream(side)
         else:
             host.copy_(x.detach(), non_blocking=pinned)
-        del x
-
         nbytes = storage.nbytes()
         storage.resize_(0)
 
         stash = _Stash(storage, host, pinned, nbytes, saved.dtype, saved.device, saved.size(), saved.stride(), side)
         index = len(self._stashes)
         self._stashes.append(stash)
+
+        def refill_saved():
+            if not stash.done:
+                self._refill(stash, synchronize=True)
+
+        boundary._refill_saved = refill_saved
+        boundary.live = None
 
         def on_output_grad(_grad, _self=self, _index=index):
             _self._on_output_grad(_index)
@@ -290,7 +308,7 @@ class ActivationOffloader:
             try:
                 storage.resize_(stash.nbytes)
                 # write through an alias with its own version counter, so no tensor sharing this storage sees its
-                # version move (autograd skips the version check for a hooks-packed saved tensor anyway)
+                # version move
                 alias = torch.empty(0, dtype=stash.dtype, device=stash.device).set_(
                     storage, 0, stash.size, stash.stride
                 )
@@ -307,12 +325,15 @@ class ActivationOffloader:
         # the caching host allocator records the copy's event before reusing the pinned block
         stash.host = None
 
-    def _refill(self, stash: _Stash) -> None:
+    def _refill(self, stash: _Stash, *, synchronize: bool = False) -> None:
         if stash.done:
             return
         self._issue(stash)
         if stash.event is not None:
             torch.cuda.current_stream(stash.device).wait_event(stash.event)
+        if synchronize and stash.device.type == "cuda":
+            # An auxiliary unpack can run on a different stream from the regular output hook.
+            torch.cuda.current_stream(stash.device).synchronize()
         stash.done = True
         # holding the storage past this point would keep the refilled input alive until the offloader dies (end of
         # backward) instead of until its own block's backward is done (the checkpoint frame releases it then)

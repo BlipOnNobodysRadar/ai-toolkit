@@ -29,8 +29,7 @@ How it is wired (Astra 6.2 review, Dec 2026):
     per invocation (attention policy, adapter scale, the stock/training route) travels inside ``module``, a small
     ``_BlockCall`` wrapper created for that one call, so a later forward can never change what an earlier graph
     replays (Astra 6.2 re-audit, P1). The wrapper behaves as the block to the callback (``module.forward``,
-    ``isinstance``, attribute access). With activation offloading a custom function is probed once, with the same
-    five arguments, to make sure it replays blocks in backward at all.
+    ``isinstance``, attribute access). Custom callbacks keep their checkpoint inputs resident.
   - Activation offloading never touches the real block input and never shows anyone an uninitialised one: the
     callback, the block and every hook receive the real ``hidden_states``; a saved-tensor hook scoped to the
     checkpoint call hands autograd a private tensor the offloader owns in place of its saved copy of that input
@@ -62,6 +61,7 @@ from diffusers.utils import USE_PEFT_BACKEND, apply_lora_scale, scale_lora_layer
 
 from toolkit.checkpoint_schedule import checkpoint_block, checkpoint_ratio
 from toolkit.memory_management.activation_offload import ActivationOffloader
+from toolkit.print import print_acc
 from .._mixin import OstrisModelMixin
 
 
@@ -370,7 +370,8 @@ class _BlockCall:
     rotary_emb)``. Everything the fork adds for this call lives here: the attention policy, the adapter scale state
     and the stock/training route. The callback replays by calling this object again (``module(...)``,
     ``module.forward(...)`` or ``module.__call__``), so the replay sees exactly the state of its own forward; module
-    hooks fire on the real block as always. To a callback that looks at ``module`` it is the block: ``isinstance``
+    hooks fire on the real block when called through ``module(...)`` or ``module.__call__``. To a callback that
+    looks at ``module`` it is the block: ``isinstance``
     and attribute access (``module.attn1``, ``module.training``, ``module.parameters()``) all resolve to the real
     block. The activation-offload boundary does not travel here: the callback receives the real ``hidden_states`` and
     the offloader swaps only autograd's saved copy of it (toolkit/memory_management/activation_offload.py)."""
@@ -391,7 +392,10 @@ class _BlockCall:
 
     # diffusers-style callbacks commonly checkpoint ``module.forward`` rather than ``module``
     def forward(self, hidden_states, encoder_hidden_states, temb, rotary_emb):
-        return self(hidden_states, encoder_hidden_states, temb, rotary_emb)
+        return self.block.forward(
+            hidden_states, encoder_hidden_states, temb, rotary_emb,
+            policy=self.policy, scale_state=self.scale_state, stock=self.stock,
+        )
 
     def __getattr__(self, name):
         # only reached for names that are not slots / methods of this wrapper; before __init__ set ``block`` there is
@@ -441,31 +445,7 @@ class _StockRouteView:
 
 def _default_checkpoint(module, *args):
     """What diffusers' enable_gradient_checkpointing() installs; used when gradient_checkpointing was set directly."""
-    return checkpoint(module, *args, use_reentrant=False)
-
-
-def checkpoint_fn_offload_incompatibility(fn) -> Optional[str]:
-    """Probe a gradient-checkpointing callback for activation offloading; None when it is compatible, else why not.
-    The offloader frees the checkpoint's saved copy of a block input after the forward and refills it right before
-    the block's backward, so the callback must replay the block in backward (what torch.utils.checkpoint does,
-    reentrant or not); a callback that never replays would leave nothing for the offloading to save. The probe uses
-    diffusers' five-argument call shape, so a callback written against that exact signature passes."""
-    seen = []
-
-    class Probe(torch.nn.Module):
-        def forward(self, x, encoder_hidden_states, temb, rotary_emb):
-            seen.append(1)
-            return x.sin()  # saves its input, so a checkpoint has something to replay for
-
-    try:
-        x = torch.ones(2, requires_grad=True) * 1.0  # a non-leaf, like a block input
-        y = fn(Probe(), x, torch.zeros(1, 1, 2), torch.zeros(1, 6, 2), (torch.zeros(1, 1, 2), torch.zeros(1, 1, 2)))
-        y.sum().backward()
-    except Exception as e:  # pragma: no cover - depends on the callback
-        return f"raised {e!r} on a probe block"
-    if len(seen) < 2:
-        return "did not replay the block in backward"
-    return None
+    return checkpoint(module.__call__, *args, use_reentrant=False)
 
 
 class WanTransformer3DModel(DiffusersWanTransformer3DModel, OstrisModelMixin):
@@ -581,8 +561,7 @@ class WanTransformer3DModel(DiffusersWanTransformer3DModel, OstrisModelMixin):
         # model.activation_offloading: keep each checkpointed block's saved input in CPU RAM between forward and
         # backward (toolkit/memory_management/activation_offload.py)
         self.activation_offloading = False
-        # the gradient-checkpointing callback last verified to replay blocks with their saved inputs
-        self._aitk_offload_checked_fn = None
+        self._aitk_logged_custom_checkpoint_offload = False
         mode = _attention_backend("AITK_WAN_ATTN_BACKEND")
         self.attn_backend = "flash" if mode == "auto" else mode
         self.fused_pointwise = False
@@ -601,20 +580,10 @@ class WanTransformer3DModel(DiffusersWanTransformer3DModel, OstrisModelMixin):
             block.fused_pointwise = enabled
         return enabled
 
-    def _checkpoint_fn_for_offload(self, fn):
-        """The configured checkpoint callback, verified once for activation offloading."""
-        if fn is _default_checkpoint or self._aitk_offload_checked_fn is fn:
-            return fn
-        why = checkpoint_fn_offload_incompatibility(fn)
-        if why is not None:
-            raise ValueError(
-                "activation_offloading needs the gradient checkpointing function to replay each block in backward "
-                "(torch.utils.checkpoint semantics); the callback passed to "
-                f"enable_gradient_checkpointing ({fn!r}) {why}. Use the default callback or turn off "
-                "model.activation_offloading."
-            )
-        self._aitk_offload_checked_fn = fn
-        return fn
+    def enable_gradient_checkpointing(self, gradient_checkpointing_func=None):
+        if gradient_checkpointing_func is None:
+            gradient_checkpointing_func = _default_checkpoint
+        super().enable_gradient_checkpointing(gradient_checkpointing_func)
 
     def forward(
         self,
@@ -693,14 +662,17 @@ class WanTransformer3DModel(DiffusersWanTransformer3DModel, OstrisModelMixin):
         # 4. Transformer blocks
         checkpointing = torch.is_grad_enabled() and self.gradient_checkpointing
         ratio = checkpoint_ratio(self.checkpoint_every_n) if checkpointing else None
-        ckpt = None
-        if checkpointing:
-            # the function enable_gradient_checkpointing(fn) configured (diffusers' default is non-reentrant
-            # torch.utils.checkpoint); gradient_checkpointing set by hand gets the same default
-            ckpt = getattr(self, "_gradient_checkpointing_func", None) or _default_checkpoint
-        offloader = ActivationOffloader() if checkpointing and self.activation_offloading else None
-        if offloader is not None:
-            ckpt = self._checkpoint_fn_for_offload(ckpt)
+        ckpt = getattr(self, "_gradient_checkpointing_func", None)
+        if ckpt is None:
+            ckpt = _default_checkpoint
+        is_custom_checkpoint_fn = ckpt is not _default_checkpoint
+        offloader = None
+        if checkpointing and self.activation_offloading:
+            if not is_custom_checkpoint_fn:
+                offloader = ActivationOffloader()
+            elif not self._aitk_logged_custom_checkpoint_offload:
+                self._aitk_logged_custom_checkpoint_offload = True
+                print_acc("activation offloading: Wan keeps block inputs resident with a custom checkpoint callback")
         # a PEFT scale other than 1 must survive the checkpoint replay (see _LoraScaleState)
         scale_state = _LoraScaleState(lora_scale) if checkpointing and lora_scale != 1.0 and USE_PEFT_BACKEND else None
         # resolved once, outside any compiled region, and carried by each _BlockCall so the recompute sees it
