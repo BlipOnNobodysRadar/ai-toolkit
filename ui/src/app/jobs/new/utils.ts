@@ -253,16 +253,27 @@ export const handleModelArchChange = (
   // update the defaults when a model is selected
   const newArch = modelArchs.find(model => model.name === newArchName);
 
-  const newArchSupportsDpo = isImageDpoEligible(newArchName);
-
-  // DPO fields are only valid on an eligible non-edit image text-to-image arch.
-  // This covers both offline DPO and periodic ranked-sample feedback.
-  if (!newArchSupportsDpo) {
-    if (jobConfig.config.process[0].train.loss_type === 'dpo') {
+  const currentTrain = jobConfig.config.process[0].train;
+  // Offline preference pairs are valid on the image DPO archs and on MiniMax-H3 fl2va (video pairs, every
+  // preset); periodic ranked-sample feedback stays image-only.
+  const keepsOfflineDpo = isDpoEligible(newArchName);
+  const keepsFeedback = isImageDpoEligible(newArchName);
+  if (!keepsOfflineDpo) {
+    if (currentTrain.loss_type === 'dpo') {
       setJobConfig('mse', 'config.process[0].train.loss_type');
     }
-    clearDpoObjective(setJobConfig);
+    if (currentTrain.dpo_sequential_video_passes !== undefined) {
+      clearDpoPassLayout(setJobConfig);
+    }
+  }
+  if (!keepsFeedback) {
     setJobConfig(undefined, 'config.process[0].train.dpo_feedback');
+  }
+  const objectiveStillUsed =
+    (keepsOfflineDpo && currentTrain.loss_type === 'dpo') ||
+    (keepsFeedback && isDpoFeedbackEnabled(currentTrain.dpo_feedback));
+  if (!keepsOfflineDpo || (!keepsFeedback && !objectiveStillUsed)) {
+    clearDpoObjective(setJobConfig);
   }
 
   // update vram setting
@@ -305,8 +316,10 @@ export const handleModelArchChange = (
   const datasets = jobConfig.config.process[0].datasets.map(dataset => {
     const newDataset = objectCopy(dataset);
     newDataset.controls = controls;
-    if (!newArchSupportsDpo) {
+    if (!keepsOfflineDpo) {
+      // both pair sources go: a stale dpo_pairs_path next to loss_type mse is a config the trainer rejects
       delete newDataset.rejected_path;
+      delete newDataset.dpo_pairs_path;
     }
     if (hasMultiControlPaths) {
       // make sure the config has the multi control paths

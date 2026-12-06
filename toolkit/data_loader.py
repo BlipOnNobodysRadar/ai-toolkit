@@ -24,6 +24,7 @@ from toolkit.cache_identity import (
     build_latent_encoder_identity,
     build_text_encoder_identity,
     cache_key_digest,
+    file_generation,
 )
 from toolkit.buckets import get_bucket_for_image_size, BucketResolution
 from toolkit.config_modules import DatasetConfig, preprocess_dataset_raw_config, dataset_is_preference
@@ -56,6 +57,15 @@ def _dpo_relative_key(path: str, root: str) -> str:
     return os.path.normcase(os.path.normpath(os.path.relpath(path, root)))
 
 
+def _dpo_pair_key(path: str, root: str) -> str:
+    """The pair's key under its dataset root; canonical absolute when the media lives on another volume
+    (Windows relpath raises for a manifest on C: naming clips on E:)."""
+    try:
+        return _dpo_relative_key(path, root)
+    except ValueError:
+        return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+
+
 def _oriented_size(path):
     from PIL.ImageOps import exif_transpose
     with Image.open(path) as image:
@@ -65,6 +75,7 @@ def _oriented_size(path):
 
 
 def _pair_digest(path, digests):
+    # images only: a content digest binds cached geometry to same-stat replacements (cheap for stills)
     stat = os.stat(path)
     key = (stat.st_dev, stat.st_ino or path, stat.st_size, stat.st_mtime_ns)
     if key not in digests:
@@ -74,6 +85,16 @@ def _pair_digest(path, digests):
                 digest.update(block)
         digests[key] = digest.hexdigest()
     return digests[key]
+
+
+def _pair_generation(path):
+    """Stat identity of a video arm: canonical absolute path, size and mtime_ns. Videos are never read for
+    hashing (zero-source-byte-hashing); an in-place rewrite that keeps size and mtime is this identity's
+    documented limit, see toolkit.cache_identity.file_generation."""
+    generation = file_generation(path)
+    if not generation or not generation.get("exists"):
+        raise FileNotFoundError(path)
+    return f"gen:{generation['path']}|{generation['size']}|{generation['mtime_ns']}"
 
 
 def validate_dpo_roots(folder_path: str, rejected_path: str):
@@ -843,6 +864,10 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
             latent_space_version=latent_space_version,
             temporal_compression=temporal_compression,
             sample_rate=self.sd.sample_rate if (self.is_audio_model or self.is_multimodal_llm) and self.sd is not None else 48000,
+            # i2v keyframes go through the model's own keyframe recipe when it has one; part of the latent cache key
+            keyframe_encoder_identity=(
+                'encode_keyframe_latents'
+                if self.sd is not None and callable(getattr(self.sd, 'encode_keyframe_latents', None)) else None),
         )
         # same rules FileItemDTO applies at init, resolved here so items never need building to bucket
         dataset_is_video = dataset_config.num_frames > 1 or dataset_config.auto_frame_count
@@ -880,27 +905,30 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
         keys = [size_cache_key(file, dataset_folder) for file in file_list]
         pairs = {}
         if is_dpo:
-            # Bind cached geometry to both source contents, including same-size replacements.
+            # Bind cached geometry to both sources: images by content digest (same-size
+            # replacements included), videos by path + size + mtime (never hashed).
             digests = {}
             for index, path in enumerate(file_list):
                 mate = rejected_by_chosen_path[path]
                 try:
-                    chosen_digest, rejected_digest = (_pair_digest(p, digests) for p in (path, mate))
                     extras = {}
                     if is_video[index]:
-                        # the mate needs its own frame count / fps for frame selection
-                        # (its spatial size is checked against the chosen clip when read)
+                        chosen_digest, rejected_digest = (_pair_generation(p) for p in (path, mate))
+                        # the mate's (w, h, frames, fps) is checked against the chosen clip below
                         extras['mate_size'] = tuple(read_media_size(mate, False, True, dataset_config.fast_image_size))
+                    else:
+                        chosen_digest, rejected_digest = (_pair_digest(p, digests) for p in (path, mate))
                 except (OSError, cv2.error, Exception) as e:
                     raise ValueError(f"Invalid DPO pair: chosen={path}, rejected={mate}: {e}") from e
                 row = manifest_rows.get(path)
                 if row is not None:
+                    # pair_weight multiplies the dataset loss_multiplier when the item is built
                     extras.update(caption=row['prompt'], control_path=row['control_path'],
-                                  loss_multiplier=row['loss_multiplier'])
+                                  pair_weight=row['loss_multiplier'])
                     mate_root = os.path.dirname(mate)
                 else:
                     mate_root = rejected_root
-                signature = "|".join((_dpo_relative_key(path, dataset_folder), chosen_digest, rejected_digest))
+                signature = "|".join((_dpo_pair_key(path, dataset_folder), chosen_digest, rejected_digest))
                 pairs[path] = (mate, mate_root, chosen_digest, rejected_digest, signature, extras)
                 keys[index] = "dpo:" + signature
 
@@ -962,12 +990,11 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
             for index in tqdm(to_read, desc="Reading new or changed files"):
                 try:
                     if is_dpo and is_video[index]:
+                        # the mate's geometry and timebase are checked against every chosen clip
+                        # (stored rows included) once the arrays are final, below
                         w, h, video_total_frames, video_fps = read_media_size(
                             file_list[index], False, True, dataset_config.fast_image_size,
                         )
-                        mate_w, mate_h = pairs[file_list[index]][5]['mate_size'][:2]
-                        if (w, h) != (mate_w, mate_h):
-                            raise ValueError(f"Video dimensions differ: chosen={(w, h)}, rejected={(mate_w, mate_h)}")
                     elif is_dpo:
                         (w, h), mate_size = (_oriented_size(path) for path in (file_list[index], rejected_by_chosen_path[file_list[index]]))
                         if (w, h) != mate_size:
@@ -985,6 +1012,26 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
                     was_read[index] = True
                 except Exception as e:
                     mark_bad(index, e)
+
+        if is_dpo:
+            # Both arms must share one frame geometry and one timebase: frame
+            # indices are planned once per pair from the chosen clip's frame
+            # count and rate, so a mate with another count or rate would be
+            # sampled at other source times (or crash later at collation).
+            for index in np.flatnonzero(is_video & ~bad).tolist():
+                path = file_list[index]
+                mate = rejected_by_chosen_path[path]
+                mate_w, mate_h, mate_frames, mate_fps = pairs[path][5]['mate_size']
+                chosen_size, mate_size = (int(widths[index]), int(heights[index])), (int(mate_w), int(mate_h))
+                if chosen_size != mate_size:
+                    raise ValueError(f"Invalid DPO pair: chosen={path}, rejected={mate}: Video dimensions differ: "
+                                     f"chosen={chosen_size}, rejected={mate_size}")
+                if int(total_frames[index]) != int(mate_frames):
+                    raise ValueError(f"Invalid DPO pair: chosen={path}, rejected={mate}: Video frame counts differ: "
+                                     f"chosen={int(total_frames[index])}, rejected={int(mate_frames)}")
+                if not math.isclose(float(fps[index]), float(mate_fps), rel_tol=1e-3, abs_tol=1e-3):
+                    raise ValueError(f"Invalid DPO pair: chosen={path}, rejected={mate}: Video frame rates differ: "
+                                     f"chosen={float(fps[index]):g} fps, rejected={float(mate_fps):g} fps")
 
         to_store = np.flatnonzero(was_read & ~is_audio)
         if len(to_store) > 0:

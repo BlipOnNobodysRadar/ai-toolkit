@@ -3,6 +3,7 @@ import copy
 import json
 import os
 import random
+from copy import copy as shallow_copy
 from time import perf_counter
 import warnings
 from contextlib import contextmanager, nullcontext
@@ -560,9 +561,12 @@ def setup(trainer):
         _validate_paired_validation_config(trainer, cfg)
     # Paired video validation may condition on the chosen clip's first frame
     # (i2v keyframe); it is cached below like the latents. Control images are
-    # still out: this path encodes plain prompts.
+    # admitted for paired validation when the model folds them into its text
+    # embedding (per item, as the training cache pass does); otherwise out.
+    controls_in_te = paired_validation and bool(getattr(trainer.sd, 'encode_control_in_text_embeddings', False))
     if trainer.train_config.train_text_encoder or getattr(trainer.sd, 'is_edit', False) or any(
-            (_raw_value(d, 'do_i2v', False) and not paired_validation) or _raw_value(d, 'control_path')
+            (_raw_value(d, 'do_i2v', False) and not paired_validation)
+            or (_raw_value(d, 'control_path') and not controls_in_te)
             for d in cfg.datasets):
         raise ValueError(
             'Cached held-out validation requires a frozen text encoder and '
@@ -596,53 +600,16 @@ def setup(trainer):
 
     cache = []
     device, dtype = trainer.device_torch, trainer.sd.torch_dtype
-    trainer.sd.set_device_state_preset('cache_latents')
-    try:
-        with torch.no_grad(), fixed_rng(cfg.seed, device), disable_noise_augmentation(trainer):
-            loader = get_dataloader_from_datasets(configs, 1, trainer.sd)
-            for batch in islice(loader, cfg.max_batches):
-                # Validation uses explicit fixed sigmas below, never advances curriculum.
-                batch._clean_share_validation = True
-                if paired_validation:
-                    from toolkit.diffusion_dpo import paired_batch
-
-                    paired = paired_batch(batch)
-                    _, noise, timesteps, prompts, _ = trainer.process_general_training_batch(
-                        paired, shared_pair_noise=True
-                    )
-                    _validate_paired_batch_cache(batch, paired, prompts, noise, timesteps)
-                    trainer.sd.text_encoder_to(device)
-                    embeds = trainer.sd.encode_prompt(prompts).detach().to(
-                        'cpu', dtype=torch.float32
-                    )
-                    pair_count = len(batch.file_items)
-                    _embedding_batch_size(embeds, pair_count)
-                    entry = {
-                        'latents': paired.latents.detach().to('cpu', dtype=torch.float32),
-                        'noise': noise[:pair_count].detach().to('cpu', dtype=torch.float32),
-                        'embeds': embeds,
-                        'loss_multipliers': list(batch.loss_multiplier_list),
-                        'chosen_image_ids': [
-                            _relative_chosen_image_id(item) for item in batch.file_items
-                        ],
-                    }
-                    dataset_config = getattr(batch, 'dataset_config', None)
-                    if paired.latents.ndim == 5:
-                        # video pairs: the model needs the frame count and, for
-                        # i2v, the chosen clip's keyframe latent on both arms
-                        entry['num_frames'] = int(getattr(batch, 'num_frames', 1) or 1)
-                        entry['do_i2v'] = bool(getattr(dataset_config, 'do_i2v', False)) and entry['num_frames'] > 1
-                        if entry['do_i2v']:
-                            first_frames = getattr(batch, 'first_frame_latents', None)
-                            if first_frames is None:
-                                frames = batch.tensor
-                                if frames is None or frames.ndim != 5:
-                                    raise ValueError('i2v paired validation needs the chosen clips\' first frames')
-                                first_frames = trainer.sd.encode_images(
-                                    frames[:, 0].to(device, dtype=dtype))
-                            entry['first_frame_latents'] = first_frames.detach().to('cpu', dtype=torch.float32)
-                    cache.append(entry)
-                else:
+    if paired_validation:
+        cache = _setup_paired(trainer, cfg, configs, device, dtype)
+    else:
+        trainer.sd.set_device_state_preset('cache_latents')
+        try:
+            with torch.no_grad(), fixed_rng(cfg.seed, device), disable_noise_augmentation(trainer):
+                loader = get_dataloader_from_datasets(configs, 1, trainer.sd)
+                for batch in islice(loader, cfg.max_batches):
+                    # Validation uses explicit fixed sigmas below, never advances curriculum.
+                    batch._clean_share_validation = True
                     _, noise, _, prompts, _ = trainer.process_general_training_batch(batch)
                     trainer.sd.text_encoder_to(device)
                     embeds = trainer.sd.encode_prompt(prompts).detach().to(
@@ -651,14 +618,124 @@ def setup(trainer):
                     batch.latents = batch.latents.detach().to('cpu', dtype=torch.float32)
                     noise = noise.detach().to('cpu', dtype=torch.float32)
                     cache.append((batch, noise, embeds))
-    finally:
-        trainer.sd.restore_device_state()
+        finally:
+            trainer.sd.restore_device_state()
     if not cache:
         raise ValueError('Validation dataset has no usable batches')
     trainer._validation_cache = {'native_batches': cache}
     if paired_validation:
         trainer._validation_cache['paired'] = True
         trainer._validation_cache['setup_revision'] = _setup_revision(cfg)
+
+
+def _conditioning_item(item):
+    """What the text-encoder stage needs from a pair's chosen item, without its pixels."""
+    return SimpleNamespace(
+        path=getattr(item, 'path', None),
+        rejected_path=getattr(item, 'rejected_path', None),
+        dpo_pair_paths=getattr(item, 'dpo_pair_paths', None),
+        control_path=getattr(item, 'control_path', None),
+        crop_width=getattr(item, 'crop_width', None),
+        crop_height=getattr(item, 'crop_height', None),
+    )
+
+
+def _encode_paired_arms(trainer, batch, device, dtype):
+    """VAE stage for one held pair batch whose arms arrived as pixels.
+
+    Each arm goes through the trainer's own preprocessing and VAE on its own,
+    and its raw pixels are released before the other arm is encoded, so at most
+    one arm's raw video is alive next to the VAE. The chosen clips' first frames
+    (i2v) go through the model's keyframe recipe. Cached latents pass through.
+    """
+    if getattr(batch, 'latents', None) is not None:
+        return
+    dataset_config = getattr(batch, 'dataset_config', None)
+    num_frames = int(getattr(batch, 'num_frames', 1) or 1)
+    do_i2v = bool(getattr(dataset_config, 'do_i2v', False)) and num_frames > 1
+    for arm in ('chosen', 'rejected'):
+        pixels = batch.tensor if arm == 'chosen' else batch.rejected_tensor
+        if pixels is None:
+            raise ValueError(f'DPO validation batch has neither latents nor pixels for its {arm} arm')
+        if arm == 'chosen' and do_i2v and getattr(batch, 'first_frame_latents', None) is None:
+            if pixels.ndim != 5:
+                raise ValueError('i2v paired validation needs the chosen clips\' first frames')
+            from toolkit.dataloader_mixins import encode_first_frame_latents
+            batch.first_frame_latents = encode_first_frame_latents(
+                trainer.sd, pixels[:, 0].to(device, dtype=dtype)).detach()
+        view = shallow_copy(batch)
+        view.tensor = pixels
+        view.latents = None
+        view.rejected_tensor = None
+        view.rejected_latents = None
+        trainer.process_general_training_batch(view)
+        latents = view.latents.detach()
+        if arm == 'chosen':
+            batch.latents, batch.tensor = latents, None
+        else:
+            batch.rejected_latents, batch.rejected_tensor = latents, None
+        del view, pixels, latents
+
+
+def _setup_paired(trainer, cfg, configs, device, dtype):
+    """Two device stages: VAE (arms one at a time) for every held batch, then the text encoder."""
+    from toolkit.data_loader import get_dataloader_from_datasets
+    from toolkit.diffusion_dpo import encode_pair_prompts, paired_batch
+
+    cache, pending = [], []
+    with torch.no_grad(), fixed_rng(cfg.seed, device), disable_noise_augmentation(trainer):
+        # stage 1: the VAE is the only active module; the text encoder stays parked
+        trainer.sd.set_device_state_preset('cache_latents')
+        try:
+            loader = get_dataloader_from_datasets(configs, 1, trainer.sd)
+            for batch in islice(loader, cfg.max_batches):
+                # Validation uses explicit fixed sigmas below, never advances curriculum.
+                batch._clean_share_validation = True
+                _encode_paired_arms(trainer, batch, device, dtype)
+                paired = paired_batch(batch)
+                _, noise, timesteps, prompts, _ = trainer.process_general_training_batch(
+                    paired, shared_pair_noise=True
+                )
+                _validate_paired_batch_cache(batch, paired, prompts, noise, timesteps)
+                pair_count = len(batch.file_items)
+                entry = {
+                    'latents': paired.latents.detach().to('cpu', dtype=torch.float32),
+                    'noise': noise[:pair_count].detach().to('cpu', dtype=torch.float32),
+                    'loss_multipliers': list(batch.loss_multiplier_list),
+                    'chosen_image_ids': [
+                        _relative_chosen_image_id(item) for item in batch.file_items
+                    ],
+                }
+                dataset_config = getattr(batch, 'dataset_config', None)
+                if paired.latents.ndim == 5:
+                    # video pairs: the model needs the frame count and, for
+                    # i2v, the chosen clip's keyframe latent on both arms
+                    entry['num_frames'] = int(getattr(batch, 'num_frames', 1) or 1)
+                    entry['do_i2v'] = bool(getattr(dataset_config, 'do_i2v', False)) and entry['num_frames'] > 1
+                    if entry['do_i2v']:
+                        first_frames = getattr(batch, 'first_frame_latents', None)
+                        if first_frames is None:
+                            raise ValueError('i2v paired validation needs the chosen clips\' first frames')
+                        entry['first_frame_latents'] = first_frames.detach().to('cpu', dtype=torch.float32)
+                # the batch (and its items' pixels) is released here; the text stage
+                # keeps only captions, control paths and the pair geometry
+                pending.append((entry, list(prompts), [_conditioning_item(item) for item in batch.file_items]))
+                del paired, batch
+        finally:
+            trainer.sd.restore_device_state()
+        if not pending:
+            return cache
+        # stage 2: the text encoder is the only active module, after the VAE is parked
+        trainer.sd.set_device_state_preset('cache_text_encoder')
+        try:
+            for entry, prompts, items in pending:
+                embeds = encode_pair_prompts(trainer.sd, items, prompts).detach().to('cpu', dtype=torch.float32)
+                _embedding_batch_size(embeds, len(items))
+                entry['embeds'] = embeds
+                cache.append(entry)
+        finally:
+            trainer.sd.restore_device_state()
+    return cache
 
 
 def _tensor_revision(tensor):

@@ -85,24 +85,34 @@ def _datasets(loader):
 def dataset_identity(dataset):
     files = []
     captions = dataset.caption_dict or {}
+    from toolkit.cache_identity import file_generation
     from toolkit.lazy_file_list import LazyFileList
     records = dataset.file_list
     for pos in range(len(records)):
+        weight = control = None
         if isinstance(records, LazyFileList):
             rid = records.get_rid(pos)
             path, cfg = records.path(rid), records.config(rid)
             fx, fy = bool(records.flip_x[rid]), bool(records.flip_y[rid])
             pair = records.preference_pairs[records.src[rid]].get(path)
             rejected, signature = (pair[0], pair[4]) if pair else (None, None)
+            if pair:
+                extras = pair[5] if len(pair) > 5 and pair[5] else {}
+                weight = float(cfg.loss_multiplier) * float(extras.get('pair_weight', 1.0))
+                control = extras.get('control_path')
         else:
             item = records[pos]
             path, cfg, fx, fy = item.path, item.dataset_config, item.flip_x, item.flip_y
             rejected, signature = getattr(item, 'rejected_path', None), getattr(item, 'dpo_pair_signature', None)
+            weight, control = getattr(item, 'loss_multiplier', None), getattr(item, 'control_path', None)
         from_dict = 'caption' in (captions.get(path) or {})
         caption = os.path.splitext(path)[0] + cfg.caption_ext
         entry = [_file_stamp(path), None if from_dict else _file_stamp(caption), fx, fy]
         if rejected:
-            entry.extend([_file_stamp(rejected), signature])
+            # the pair's effective weight (dataset multiplier x manifest row weight) and its ordered control
+            # conditioning change the next update as much as the clips do
+            controls = list(control) if isinstance(control, (list, tuple)) else ([control] if control else [])
+            entry.extend([_file_stamp(rejected), signature, weight, [file_generation(c) for c in controls]])
         files.append(entry)
     configs = [vars(c).copy() for c in dataset.source_configs]
     for config in configs:

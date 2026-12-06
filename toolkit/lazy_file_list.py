@@ -238,8 +238,14 @@ class LazyFileList:
             if extras.get('control_path'):
                 item.control_path = extras['control_path']
                 item.has_control_image = True
-            if extras.get('loss_multiplier') is not None:
-                item.loss_multiplier = float(extras['loss_multiplier'])
+            if extras.get('pair_weight') is not None:
+                # the manifest weight scales the dataset loss_multiplier (a zero dataset stays zero)
+                item.loss_multiplier = float(item.loss_multiplier) * float(extras['pair_weight'])
+            # both arms name the pair in errors and plan their frames from the
+            # chosen clip's admitted frame count and rate (one plan per pair)
+            item.dpo_pair_paths = mate.dpo_pair_paths = (path, mate_path)
+            if total_frames is not None and fps is not None:
+                item.dpo_frame_source = mate.dpo_frame_source = (int(total_frames), float(fps))
             BucketsMixin.sync_dpo_geometry(None, item)
             for name in ("is_latent_cached", "latent_load_device", "is_caching_to_disk", "is_caching_to_memory"):
                 if name in self.shared:

@@ -106,6 +106,19 @@ def inverted_prior_mask_multiplier(mask: torch.Tensor, latent_shape, pred_shape)
     return _mean_one(prior_mask_multiplier, has_support)
 
 
+def _dpo_pair_shares(train_config, batch_list):
+    """Each preference microbatch's share of the host iteration's pairs, or None for ordinary windows."""
+    preference = getattr(train_config, 'loss_type', None) == 'dpo' or any(
+        getattr(batch, '_feedback_pair_id', None) for batch in batch_list if batch is not None)
+    if not preference or any(getattr(batch, 'file_items', None) is None for batch in batch_list):
+        return None
+    counts = [len(batch.file_items) for batch in batch_list]
+    total = sum(counts)
+    if total <= 0:
+        return None
+    return [count / total for count in counts]
+
+
 def _finite_gradients(groups):
     flags_by_device = {}
     for group in groups:
@@ -2460,10 +2473,17 @@ class SDTrainer(BaseSDTrainProcess):
         # micro-batches per optimizer step: a batch list (gradient_accumulation) or repeated
         # calls (gradient_accumulation_steps). -1 (whole epoch) has no fixed count; left summed.
         n_accum = len(batch_list)
+        window_calls = 1
         if self.train_config.gradient_accumulation_steps > 1:
-            n_accum *= self.train_config.gradient_accumulation_steps
+            window_calls = self.train_config.gradient_accumulation_steps
+            n_accum *= window_calls
         accum_scale = 1.0 / n_accum
-        for batch in batch_list:
+        # Preference windows weight every pair equally: a microbatch's weighted mean loss is scaled by its share of
+        # this iteration's pairs (and logged with the same share), so unequal microbatches (a bucket's remainder
+        # batch next to full ones) combine into exactly the mean over all pairs of the iteration. Equal microbatches
+        # reduce to the ordinary 1 / n_accum.
+        pair_shares = _dpo_pair_shares(self.train_config, batch_list)
+        for index, batch in enumerate(batch_list):
             if self.sd.is_multistage:
                 # handle multistage switching
                 if self.steps_this_boundary >= self.train_config.switch_boundary_every or self.current_boundary_index not in self.sd.trainable_multistage_boundaries:
@@ -2476,7 +2496,11 @@ class SDTrainer(BaseSDTrainProcess):
                         if self.current_boundary_index in self.sd.trainable_multistage_boundaries:
                             # if this boundary is trainable, we can stop looking
                             break
-            loss = self.train_single_accumulation(batch, accum_scale=accum_scale)
+            if pair_shares is None:
+                loss = self.train_single_accumulation(batch, accum_scale=accum_scale)
+            else:
+                loss = self.train_single_accumulation(batch, accum_scale=pair_shares[index] / window_calls)
+                loss = loss * pair_shares[index]
             self.steps_this_boundary += 1
             if total_loss is None:
                 total_loss = loss
@@ -2566,8 +2590,9 @@ class SDTrainer(BaseSDTrainProcess):
                 # Let's make sure we don't update any embedding weights besides the newly added token
                 self.adapter.restore_embeddings()
 
+        logged_loss = total_loss if pair_shares is not None else total_loss / len(batch_list)
         loss_dict = OrderedDict(
-            {'loss': (total_loss / len(batch_list)).detach()}
+            {'loss': logged_loss.detach()}
         )
         if os.getenv("AITK_DEFER_TRAIN_METRICS", "1") == "0":
             materialize_log_scalars(loss_dict, self.additional_logs)

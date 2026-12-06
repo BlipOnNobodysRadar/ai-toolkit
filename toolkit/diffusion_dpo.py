@@ -22,7 +22,17 @@ Two mechanically different but mathematically identical forward layouts:
   detached scalar copies of the errors, so every term of the composite loss
   (including the anchor hinge and SFT) propagates exactly as in the single
   backward of the concatenated layout. The extra cost is one policy forward
-  without grad on the rejected arm.
+  without grad on the rejected arm. Whenever the sequential layout is active
+  the LoRA must be deterministic (no dropout / rank_dropout / module_dropout:
+  the probe and the replay would draw different masks) and the optimizer must
+  step after accumulation (a fused backward-stepping optimizer would update the
+  policy between the two backwards).
+
+Accumulation: every microbatch returns its weighted mean loss; the trainer
+scales its backward by (pairs in the microbatch) / (pairs in the host
+iteration) / gradient_accumulation_steps, so unequal microbatches of one
+iteration combine into exactly the mean over all of its pairs (see
+SDTrainer.hook_train_loop).
 """
 
 from copy import copy
@@ -31,6 +41,7 @@ import torch
 import torch.nn.functional as F
 
 from toolkit.config_modules import dataset_is_preference
+from toolkit.optimizers import pending_grads
 from toolkit.prompt_utils import concat_prompt_embeds
 
 # architectures whose DPO arms are video latents (B, C, T, H, W); the H3 base
@@ -115,6 +126,90 @@ def validate_dpo_config(trainer):
             from toolkit.print import print_acc
             print_acc('Warning: dpo_sequential_video_passes: false runs both video arms in one 2B forward; '
                       'expect roughly double the activation memory of an ordinary step.')
+    if sequential_passes_configured(train, datasets):
+        stochastic = stochastic_lora_modes(trainer.network_config)
+        if stochastic:
+            raise ValueError(sequential_stochastic_lora_message(stochastic))
+
+
+def sequential_passes_configured(train_config, dataset_configs):
+    """Can this configuration run the sequential micro-pass layout?
+
+    ``dpo_sequential_video_passes`` true or false is explicit; omitted means
+    automatic, which turns the layout on for video latents (any dataset with
+    more than one frame).
+    """
+    flag = getattr(train_config, 'dpo_sequential_video_passes', None)
+    if flag is not None:
+        return bool(flag)
+    return any(getattr(d, 'num_frames', 1) > 1 or getattr(d, 'auto_frame_count', False)
+               for d in (dataset_configs or []))
+
+
+def stochastic_lora_modes(network_config):
+    """The configured LoRA options that draw a fresh random mask per forward: {name: value}."""
+    if network_config is None:
+        return {}
+    modes = {}
+    dropout = getattr(network_config, 'dropout', None)
+    if dropout:
+        modes['dropout'] = dropout
+    kwargs = getattr(network_config, 'network_kwargs', None) or {}
+    for key in ('rank_dropout', 'module_dropout'):
+        if kwargs.get(key):
+            modes[key] = kwargs[key]
+    return modes
+
+
+def sequential_stochastic_lora_message(modes):
+    listed = ', '.join(f'{key}={value}' for key, value in modes.items())
+    return ('Sequential DPO micro-passes (dpo_sequential_video_passes) measure the rejected policy error without a '
+            'graph and replay that arm for its backward; a LoRA that draws random masks per forward '
+            f'({listed}) would use different masks in the probe and the replay, so the gradient would not belong '
+            'to the reported loss. Set network.dropout: 0.0 (and no rank_dropout / module_dropout in '
+            'network_kwargs), or use dpo_sequential_video_passes: false.')
+
+
+def sequential_step_in_backward_message(optimizer_name):
+    name = f"'{optimizer_name}' " if optimizer_name else ''
+    return (f'Optimizer {name}updates parameters inside backward (fused post-accumulate hooks). Sequential DPO '
+            'micro-passes run two backward passes per pair (chosen arm, then rejected arm), so such an optimizer '
+            'would step between the arms and the rejected pass would see an already-updated policy. Use an optimizer '
+            'that steps after accumulation (adamw, adamw8bit, or the unfused variant of this one), or use '
+            'dpo_sequential_video_passes: false.')
+
+
+def _module_stochastic_modes(module):
+    """Stochastic settings a live LoRA module applies in training mode."""
+    modes = {}
+    dropout = getattr(module, 'dropout', None)
+    if isinstance(dropout, torch.nn.Dropout):
+        if dropout.p > 0:
+            modes['dropout'] = dropout.p
+    elif isinstance(dropout, (int, float)) and not isinstance(dropout, bool) and dropout > 0:
+        modes['dropout'] = dropout
+    for key in ('rank_dropout', 'module_dropout'):
+        value = getattr(module, key, None)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            modes[key] = value
+    return modes
+
+
+def assert_sequential_passes_supported(trainer):
+    """Fail closed before the first sequential forward: no backward-stepping optimizer, no stochastic LoRA."""
+    optimizer = getattr(trainer, 'optimizer', None)
+    if optimizer is not None and pending_grads.steps_in_backward(optimizer):
+        raise ValueError(sequential_step_in_backward_message(getattr(trainer.train_config, 'optimizer', None)))
+    network = trainer.network
+    modules = []
+    for attr in ('unet_loras', 'text_encoder_loras'):
+        modules.extend(getattr(network, attr, None) or [])
+    if not modules and hasattr(network, 'get_all_modules'):
+        modules = list(network.get_all_modules())
+    for module in modules:
+        modes = _module_stochastic_modes(module)
+        if modes:
+            raise ValueError(sequential_stochastic_lora_message(modes))
 
 
 def prediction_errors(prediction, target):
@@ -257,6 +352,45 @@ def _predict(trainer, noisy, timesteps, conditioning, batch):
     return trainer.predict_noise(noisy, timesteps, conditioning)
 
 
+def _control_target_size(item):
+    width, height = getattr(item, 'crop_width', None), getattr(item, 'crop_height', None)
+    if width and height:
+        return (width, height)
+    return None
+
+
+@torch.no_grad()
+def encode_pair_prompts(sd, file_items, prompts):
+    """Encode the chosen captions of pairs that have no cached embedding.
+
+    Mirrors the text-embedding cache pass: an item's declared ``control_path``
+    (dataset option or manifest row) enters the embedding as the model's
+    control conditioning, one encode per item. Items without controls are
+    encoded as one plain batch, as before. A declared control that the model
+    cannot fold into its text embedding is refused instead of being dropped.
+    """
+    if len(file_items) != len(prompts):
+        raise ValueError('DPO needs one chosen caption per image pair')
+    controls = [getattr(item, 'control_path', None) for item in file_items]
+    if not any(controls):
+        return sd.encode_prompt(prompts)
+    from toolkit.dataloader_mixins import load_control_image_tensors, pair_label
+    if not getattr(sd, 'encode_control_in_text_embeddings', False):
+        offending = next(item for item, control in zip(file_items, controls) if control)
+        raise ValueError('DPO control_path conditioning needs a model that encodes control images in its text '
+                         f'embeddings; this model does not, so the control for {pair_label(offending)} would be '
+                         'dropped silently')
+    parts = []
+    for item, prompt, control in zip(file_items, prompts, controls):
+        if not control:
+            parts.append(sd.encode_prompt(prompt))
+            continue
+        images = load_control_image_tensors(control, sd.device_torch, sd.torch_dtype, owner=pair_label(item))
+        control_images = images if getattr(sd, 'has_multiple_control_images', False) else images[0]
+        parts.append(sd.encode_prompt(prompt, control_images=control_images, target_size=_control_target_size(item)))
+    return concat_prompt_embeds(parts)
+
+
 @torch.no_grad()
 def reference_errors(trainer, noisy, timesteps, conditioning, target, batch=None):
     network = trainer.network
@@ -284,7 +418,7 @@ def train_dpo_accumulation(trainer, batch, accum_scale):
         if embeds is None:
             if trainer.train_config.unload_text_encoder or trainer.is_caching_text_embeddings:
                 raise ValueError('Missing cached caption embedding for a DPO pair')
-            embeds = trainer.sd.encode_prompt(prompts)
+            embeds = encode_pair_prompts(trainer.sd, batch.file_items, prompts)
         sequential = sequential_passes_enabled(trainer.train_config, paired.latents)
     if sequential:
         return _train_dpo_sequential(trainer, batch, paired, noisy, timesteps, embeds, target, accum_scale)
@@ -322,6 +456,10 @@ def _train_dpo_concatenated(trainer, batch, paired, noisy, timesteps, embeds, ta
 
 def _train_dpo_sequential(trainer, batch, paired, noisy, timesteps, embeds, target, accum_scale):
     """One arm's graph at a time; identical loss and gradients to the 2B layout."""
+    # The rejected arm is measured without a graph and replayed with one, so the
+    # policy must be the same function in both passes: no per-forward random
+    # LoRA masks and no optimizer update between the two backwards.
+    assert_sequential_passes_supported(trainer)
     pair_count = len(batch.file_items)
     chosen_view, rejected_view = arm_views(paired, pair_count)
     arms = (

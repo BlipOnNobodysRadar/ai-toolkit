@@ -20,20 +20,34 @@ Two ways to describe preference pairs:
    ```
 
    `chosen`/`rejected` (or `chosen_video`/`rejected_video`, `chosen_image`/`rejected_image`) may be relative to
-   the manifest. `control_path` (optional) is a shared conditioning image that enters the Qwen3-VL prompt
-   presentation for both arms. `weight` (optional, default 1) is the pair's loss multiplier. Everything else
-   (`margin`, `cpu_metrics`, `pair_id`...) is metadata and does not touch the loss. A row whose prompt is empty or
-   marked `prompt_source: placeholder` falls back to the dataset `default_caption` and is refused without one, so a
+   the manifest, and the manifest may live on another volume than the clips. `control_path` (optional) is a shared
+   conditioning image that enters the Qwen3-VL prompt presentation for both arms; it is encoded per pair wherever
+   captions are encoded (the text-embedding cache, uncached training, held validation), and a control that cannot
+   be decoded fails the pair instead of silently training on the plain prompt. `weight` (optional, default 1)
+   multiplies the dataset `loss_multiplier` (a dataset weighted 0 stays 0; 0.5 x a row weight of 2 is 1).
+   Everything else (`margin`, `cpu_metrics`, `pair_id`...) is metadata and does not touch the loss; the logged
+   `dpo/margin` comes from the policy and reference errors. A row whose prompt is empty or marked
+   `prompt_source: placeholder` falls back to the dataset `default_caption` and is refused without one, so a
    bridge export is never trained on `<prompt for ...>` stand-ins. Set either `rejected_path` or `dpo_pairs_path`.
 
 Rules that keep the two arms comparable:
 
-- Both clips must have the same frame size. Frame selection must be deterministic (`shrink_video_to_frames: true`,
-  the default, or `auto_frame_count` with `trim_auto_frame_count_tail`); random frame windows are refused.
+- Both clips must have the same frame size, frame count and frame rate (checked when the dataset is scanned). The
+  frame indices are planned once per pair from the chosen clip's admitted frame count and rate, so both arms decode
+  the same source frames; a clip whose metadata changed since admission is refused at load, and a frame that
+  cannot be decoded on one arm fails the pair (no nearby-frame substitution on one arm). Frame selection must be
+  deterministic (`shrink_video_to_frames: true`, the default, or `auto_frame_count` with
+  `trim_auto_frame_count_tail`); random frame windows are refused.
 - `do_audio` is refused: the video stream is the preference target; the model's silent audio rows ride along.
 - Latents must be cached (`cache_latents_to_disk: true`) so the VAE never shares the GPU with the two DiT arms.
-  Each arm has its own cache identity (`dpo_pair_signature` + `dpo_arm`); only the chosen arm caches a keyframe.
+  Each arm has its own cache identity (`dpo_pair_signature` + `dpo_arm`): videos are identified by canonical path,
+  size and mtime (never hashed), images by content digest. Only the chosen arm caches a keyframe, encoded with the
+  model's own keyframe recipe (`encode_keyframe_latents`: seeded posterior sample, fp16 rounding before
+  normalization, the same path the sampler uses); the recipe is part of the i2v cache key, so keyframes cached
+  through the generic VAE path rebuild once.
 - The chosen caption must be cached (`cache_text_embeddings: true`) like any H3 run with an unloaded text encoder.
+  The control image's path, size and mtime are part of the text-embedding cache key, so a control replaced in
+  place gets a fresh embedding.
 
 ## Sequential micro-passes
 
@@ -62,12 +76,35 @@ in-forward noise: the model draws its keyframe augmentation noise and silent-aud
 `aux_noise` store shared by all five passes (and tiled over both halves of a concatenated pass), so the error
 deltas measure only the LoRA.
 
+Two guardrails follow from the probe-then-replay layout and are enforced at job start and again before the first
+sequential forward:
+
+- **Deterministic LoRA.** The rejected arm is measured without a graph and replayed for its backward, so a LoRA that
+  draws a fresh random mask per forward would use different masks in the two passes and the gradient would not
+  belong to the reported loss. `network.dropout` must be 0 / unset, and `rank_dropout` / `module_dropout` must not
+  be set in `network_kwargs`, whenever the sequential layout can be active. The concatenated layout
+  (`dpo_sequential_video_passes: false`) keeps dropout available.
+- **Optimizers step after accumulation.** A fused optimizer that updates parameters inside backward
+  (`steps_in_backward`, e.g. automagic3 fused or Adafactor fused) would step between the chosen and rejected
+  backwards and the rejected pass would see an already-updated policy. Use `adamw`, `adamw8bit` or the unfused
+  variant; PyTorch `AdamW(fused=True)` is fine, it steps in `step()`.
+
+Accumulation weights every pair equally: each microbatch's weighted mean loss is scaled by its share of the host
+iteration's pairs (and logged with the same share), so a `gradient_accumulation` list with unequal microbatches (a
+bucket's remainder batch next to full ones) gives exactly the gradient and logged loss of one batch holding all of
+its pairs. Equal microbatches reduce to the historical `1 / n` scaling. Iterations of a `gradient_accumulation_steps`
+window are weighted equally, as everywhere else in the trainer.
+
 ## Held validation
 
 `validation_config.datasets[]` with `rejected_path` or `dpo_pairs_path` and video settings runs the same objective
-on fixed sigmas with the arms as separate passes. For i2v pairs the chosen clip's first-frame latent is cached at
-setup and conditions both arms. The per-sigma reference cache (`AITK_DPO_VAL_REF_CACHE`) is keyed on the latents,
-noise, embeddings, keyframes and frame count, and is dropped when the frozen reference changes.
+on fixed sigmas with the arms as separate passes. Setup is staged for 24 GB: with only the VAE active, every held
+pair is encoded one arm at a time (the chosen arm's raw frames are released before the rejected arm is encoded) and
+the chosen clip's first frame goes through the model's keyframe recipe; only after the VAE is parked does the text
+encoder come up to encode the captions, with each pair's manifest or dataset `control_path` folded in exactly as in
+training. For i2v pairs the keyframe latent conditions both arms. The per-sigma reference cache
+(`AITK_DPO_VAL_REF_CACHE`) is keyed on the latents, noise, embeddings, keyframes and frame count, and is dropped
+when the frozen reference changes.
 
 ## Starter configuration
 

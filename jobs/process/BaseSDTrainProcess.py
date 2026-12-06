@@ -1138,6 +1138,14 @@ class BaseSDTrainProcess(BaseTrainProcess):
             if os.environ.get('AITK_STRICT_INVARIANTS', '').strip().lower() in ('1', 'true', 'yes'):
                 raise ValueError(msg)
             print_acc(f"Warning: {msg}")
+        if pending_grads.steps_in_backward(optimizer) and (
+                getattr(self.train_config, 'loss_type', None) == 'dpo'
+                or getattr(self.train_config, 'dpo_feedback', None) is not None):
+            # sequential DPO runs two backwards per pair; a fused backward-stepping optimizer would update the
+            # policy between the chosen and rejected arms even at accumulation 1
+            from toolkit.diffusion_dpo import sequential_passes_configured, sequential_step_in_backward_message
+            if sequential_passes_configured(self.train_config, getattr(self, 'dataset_configs', None)):
+                raise ValueError(sequential_step_in_backward_message(getattr(self.train_config, 'optimizer', None)))
         if pending_grads.steps_in_backward(optimizer) and (gas != 1 or self.train_config.gradient_accumulation > 1):
             # each backward would apply its own update at 1/(window) scale instead of accumulating one
             raise ValueError(

@@ -91,3 +91,75 @@ test('leaving DPO removes the manifest and pass-layout fields only when they are
   assert.equal(keys.some(key => key.endsWith('dpo_pairs_path')), false);
   assert.equal(keys.some(key => key.endsWith('rejected_path')), true);
 });
+
+// --- architecture switches (Astra P1-7): offline video DPO survives an H3 preset change; leaving every
+// --- DPO-eligible architecture clears the loss and BOTH pair sources
+const path = require('node:path');
+const { AI_TOOLKIT_UI_MODELS: archs } = require(path.resolve(__dirname, '../../extensions_built_in/diffusion_models/ui.tsx'));
+const { handleModelArchChange } = require(ts.uiPath('src/app/jobs/new/utils.ts'));
+
+const dpoVideoJob = arch => {
+  const job = freshJob();
+  const process = job.config.process[0];
+  process.model.arch = arch;
+  process.train.loss_type = 'dpo';
+  process.train.dpo_beta = 100;
+  process.train.dpo_anchor_weight = 8;
+  process.train.dpo_sequential_video_passes = true;
+  process.datasets[0].dpo_pairs_path = 'C:/pairs/a4_vs_a1.jsonl';
+  process.datasets[0].rejected_path = 'C:/pairs/a1';
+  process.datasets[0].num_frames = 124;
+  return job;
+};
+
+test('switching between MiniMax-H3 presets keeps offline video DPO and its pair manifest', () => {
+  for (const [from, to] of [['minimax_h3', 'minimax_h3:e3'], ['minimax_h3:e3', 'minimax_h3']]) {
+    const h = stateHarness(dpoVideoJob(from));
+    handleModelArchChange(archs, from, to, h.state, h.setJobConfig);
+    const out = h.state.config.process[0];
+    assert.equal(out.model.arch, to);
+    assert.equal(out.train.loss_type, 'dpo', `${from} -> ${to}`);
+    assert.equal(out.train.dpo_beta, 100);
+    assert.equal(out.train.dpo_anchor_weight, 8);
+    assert.equal(out.train.dpo_sequential_video_passes, true);
+    assert.equal(out.datasets[0].dpo_pairs_path, 'C:/pairs/a4_vs_a1.jsonl');
+    assert.equal(out.datasets[0].rejected_path, 'C:/pairs/a1');
+  }
+  // an image DPO arch keeps offline DPO as well (the manifest form is shared)
+  const h = stateHarness(dpoVideoJob('minimax_h3'));
+  handleModelArchChange(archs, 'minimax_h3', 'moss_image', h.state, h.setJobConfig);
+  const out = h.state.config.process[0];
+  assert.equal(out.train.loss_type, 'dpo');
+  assert.equal(out.datasets[0].dpo_pairs_path, 'C:/pairs/a4_vs_a1.jsonl');
+});
+
+test('leaving every DPO-eligible architecture resets the loss and clears both pair sources', () => {
+  for (const to of ['wan22_5b', 'flux', 'minimax_h3_ref2va']) {
+    const h = stateHarness(dpoVideoJob('minimax_h3'));
+    handleModelArchChange(archs, 'minimax_h3', to, h.state, h.setJobConfig);
+    const out = h.state.config.process[0];
+    assert.equal(out.model.arch, to);
+    assert.equal(out.train.loss_type, 'mse', to);
+    assert.equal('dpo_beta' in out.train, false, to);
+    assert.equal('dpo_anchor_weight' in out.train, false, to);
+    assert.equal('dpo_sequential_video_passes' in out.train, false, to);
+    assert.equal('dpo_feedback' in out.train, false, to);
+    assert.equal('rejected_path' in out.datasets[0], false, to);
+    assert.equal('dpo_pairs_path' in out.datasets[0], false, to);
+  }
+});
+
+test('moving an image feedback job to MiniMax-H3 drops the image-only feedback mode', () => {
+  const job = freshJob();
+  const process = job.config.process[0];
+  process.model.arch = 'moss_image';
+  process.train.loss_type = 'mse';
+  process.train.dpo_feedback = { every: 10, start_after: 0 };
+  process.train.dpo_beta = 100;
+  const h = stateHarness(job);
+  handleModelArchChange(archs, 'moss_image', 'minimax_h3', h.state, h.setJobConfig);
+  const out = h.state.config.process[0];
+  assert.equal('dpo_feedback' in out.train, false);
+  assert.equal('dpo_beta' in out.train, false, 'beta had only the feedback consumer');
+  assert.equal(out.train.loss_type, 'mse');
+});
