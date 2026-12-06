@@ -48,8 +48,13 @@ def _lower_partition(graph, inputs, disable, **kwargs):
     return run
 
 
-def regional_backend(mode, on_fallback=None):
-    """Share a Dynamo backend across repeated blocks, including checkpoint recomputations."""
+def regional_backend(mode, on_fallback=None, *, cudagraphs=True):
+    """Share a Dynamo backend across repeated blocks, including checkpoint recomputations.
+
+    ``cudagraphs=False`` keeps the mode's Inductor options (fusion, autotuning) but drops the CUDA Graph capture
+    that ``reduce-overhead`` / ``max-autotune`` add. Activation offloading needs this: CUDA Graph Trees hands graph
+    outputs out on raw-pointer storages that cannot be resized, so an offloaded block input coming out of a graphed
+    block could never be freed in place."""
     if on_fallback is None:
         # Retain the AOT partition and its saved-tensor contract. Switching a
         # block to raw eager between forward and checkpoint replay can change
@@ -64,12 +69,22 @@ def regional_backend(mode, on_fallback=None):
         def lower(partition, examples, **kwargs):
             return _lower_partition(partition, examples, on_fallback, **kwargs)
 
-        return compile_fx(graph, inputs, inner_compile=lower, config_patches=list_mode_options(mode))
+        patches = dict(list_mode_options(mode))
+        if not cudagraphs:
+            patches["triton.cudagraphs"] = False
+        return compile_fx(graph, inputs, inner_compile=lower, config_patches=patches)
 
     return backend
 
 
-def compile_block(block, name, *, mode, dynamic, fullgraph, backend=None):
+def uses_cudagraphs(mode):
+    """Whether an Inductor mode string would wrap compiled regions in CUDA graphs."""
+    from torch._inductor import list_mode_options
+
+    return bool(list_mode_options(mode).get("triton.cudagraphs", False))
+
+
+def compile_block(block, name, *, mode, dynamic, fullgraph, backend=None, cudagraphs=True):
     # The layer manager stages buffers, records stream events and restores
     # CPU aliases in finally. Keep its entire enclosing block eager.
     if any(any(hasattr(m, attr) for attr in ("_hf_hook", "_layer_memory_manager", "_memory_manager"))
@@ -82,7 +97,8 @@ def compile_block(block, name, *, mode, dynamic, fullgraph, backend=None):
         print_acc(f"Regional compile disabled for {name}: {error}")
 
     if backend is None:
-        backend = regional_backend(mode, disable)
+        # the default call shape is kept so callers that stub regional_backend(mode, on_fallback) keep working
+        backend = regional_backend(mode, disable) if cudagraphs else regional_backend(mode, disable, cudagraphs=False)
     try:
         compiled = torch.compile(original, backend=backend, dynamic=dynamic, fullgraph=fullgraph)
     except Exception as error:
@@ -101,9 +117,10 @@ def compile_block(block, name, *, mode, dynamic, fullgraph, backend=None):
     return True
 
 
-def compile_transformer_blocks(model, block_paths, *, mode, dynamic, fullgraph):
-    """Install regional forwards after placement and adapter attachment."""
-    backend = regional_backend(mode)
+def compile_transformer_blocks(model, block_paths, *, mode, dynamic, fullgraph, cudagraphs=True):
+    """Install regional forwards after placement and adapter attachment. ``cudagraphs=False`` compiles the blocks
+    without CUDA Graph capture (required when their inputs are activation-offloaded)."""
+    backend = regional_backend(mode) if cudagraphs else regional_backend(mode, cudagraphs=False)
     originals = []
     try:
         for path in block_paths or (

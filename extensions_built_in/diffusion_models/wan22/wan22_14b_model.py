@@ -263,9 +263,11 @@ class Wan2214bModel(Wan21):
         return ["condition_embedder*", "proj_out*"]
 
     def get_transformer_block_names(self):
-        # the trained module is the dual wrapper: regional block_compile walks these dotted paths
-        # (toolkit/regional_compile.py); the plain ['blocks'] inherited from Wan21 matched nothing on it, so
-        # block_compile silently compiled no Wan 2.2 14B block (RL-005 audit)
+        # the trained module is the dual wrapper: regional block_compile and the ARA quantizer walk these dotted
+        # paths (toolkit/regional_compile.py, toolkit/util/quantize.py); the plain ['blocks'] inherited from Wan21
+        # matched nothing on it, so block_compile silently compiled no Wan 2.2 14B block (RL-005 audit). LoRA
+        # discovery may start at a single DiT (train_high_noise / train_low_noise only, get_model_to_train);
+        # toolkit/lora_special.py resolves these paths against its root, so a child root sees ['blocks'] (Astra P1-1)
         return ["transformer_1.blocks", "transformer_2.blocks"]
 
     def lora_save_suffixes(self):
@@ -337,6 +339,10 @@ class Wan2214bModel(Wan21):
         # dual model below, offload attaches per transformer after that
         per_kwargs = self.component_load_kwargs("transformer")
         per_kwargs["offload"] = 0.0
+        # the holder's protected modules (condition_embedder*, proj_out*) are relative to each DiT; a per-DiT load
+        # only sees the component class's own (empty) list, so pass them explicitly or qint8/qfloat8 loads
+        # quantize the modulation path (Astra P1-7)
+        per_kwargs["exclude_quant_modules"] = list(self.get_quantization_exclude_modules() or [])
         if self.model_config.accuracy_recovery_adapter is not None:
             per_kwargs["qtype"] = None
 

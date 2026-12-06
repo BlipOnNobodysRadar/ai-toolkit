@@ -728,8 +728,14 @@ class MiniMaxH3Transformer(nn.Module, OstrisModelMixin):
                 )
                 if offloader is not None:
                     # x (this block's saved input) is not read again until
-                    # this block's recompute
-                    offloader.stash(x, block_out)
+                    # this block's recompute; the producing and consuming
+                    # blocks let the offloader skip a boundary a module hook
+                    # could have kept a reference to
+                    offloader.stash(
+                        x, block_out,
+                        producer=self.blocks[index - 1] if index > 0 else None,
+                        consumer=block,
+                    )
                 x = block_out
             else:
                 x = block(x, temb, adaln_indices, rotary_emb, attn_mask, vsa_ctx, policy)

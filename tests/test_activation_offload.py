@@ -110,9 +110,9 @@ def stash_log(monkeypatch):
     log = []
     orig = ActivationOffloader.stash
 
-    def recording(self, block_input, block_output):
+    def recording(self, block_input, block_output, *args, **kwargs):
         before = self.num_offloaded
-        orig(self, block_input, block_output)
+        orig(self, block_input, block_output, *args, **kwargs)
         if self.num_offloaded > before:
             log.append(block_input)
 
@@ -226,9 +226,9 @@ def test_refilled_inputs_are_released_block_by_block(monkeypatch):
     refs, alive_at_refill = [], []
     orig = ActivationOffloader.stash
 
-    def recording(self, block_input, block_output):
+    def recording(self, block_input, block_output, *args, **kwargs):
         before = self.num_offloaded
-        orig(self, block_input, block_output)
+        orig(self, block_input, block_output, *args, **kwargs)
         if self.num_offloaded > before:
             refs.append(weakref.ref(block_input))
 

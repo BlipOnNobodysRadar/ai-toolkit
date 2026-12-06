@@ -13,10 +13,25 @@ training block loop that diffusers' stock forward does not offer (RL-005, Dec 20
   - ``AITK_WAN_ATTN_BACKEND`` (auto|flash|cudnn|sdpa) for the self-attention kernel, the same policy helper Krea and
     H3 use (flash_attn 2 when installed, otherwise cuDNN-first SDPA).
 
+How it is wired (Astra 6.2 review, Dec 2026):
+  - Every block becomes a ``WanTrainingTransformerBlock`` (a subclass of diffusers' block; same parameters, state
+    dict keys and module tree). The training body is the class's ``forward``, so ``copy.deepcopy(model)`` trains the
+    copy's own blocks and ``block.forward`` is an ordinary bound method that regional ``block_compile`` wraps.
+  - Self-attention goes through ``block.attn1(...)`` like the stock block, so forward hooks fire and an explicitly
+    installed processor, attention backend or context-parallel plan is honoured. The fast kernel path (fused qk-norm +
+    RoPE, FA2/cuDNN policy) lives in ``WanTrainingAttnProcessor``, which delegates to diffusers' own math for
+    anything it was not written for.
+  - ``attention_kwargs={"scale": s}`` keeps diffusers' PEFT ``@apply_lora_scale`` semantics (applied once per forward)
+    and, unlike the stock forward, re-applies the scale to a block's adapters while gradient checkpointing replays
+    it, so the recompute matches the forward.
+  - Checkpointed blocks run through the function configured with ``enable_gradient_checkpointing(fn)``; with
+    activation offloading a custom function is probed once to make sure it replays blocks with the tensors it saved.
+
 Eager, the block body is the same sequence of ops as diffusers' ``WanTransformerBlock.forward`` and the model forward
 is diffusers' with the loop replaced, so outputs and gradients are bit-identical to the stock path (the tests assert
-``torch.equal`` against ``DiffusersWanTransformer3DModel.forward``). ``AITK_WAN_STOCK_FORWARD=1`` routes the call to
-the stock diffusers forward for A/B runs.
+``torch.equal`` against an independent stock ``WanTransformer3DModel`` loaded with the same weights).
+``AITK_WAN_STOCK_FORWARD=1`` (or ``AITK_WAN_CUSTOM_LOOP=0``) routes the call to diffusers' stock forward *and* the
+stock block body for A/B runs; the recompute of such a forward also uses the stock body.
 """
 import inspect
 import os
@@ -27,7 +42,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 from diffusers import WanTransformer3DModel as DiffusersWanTransformer3DModel
-from diffusers.models.transformers.transformer_wan import WanAttention, WanTransformerBlock
+from diffusers.models.transformers.transformer_wan import WanAttention, WanAttnProcessor, WanTransformerBlock
+from diffusers.utils import USE_PEFT_BACKEND, apply_lora_scale, scale_lora_layers, unscale_lora_layers
 
 from toolkit.checkpoint_schedule import checkpoint_block, checkpoint_ratio
 from toolkit.memory_management.activation_offload import ActivationOffloader, fresh_block_input
@@ -56,6 +72,14 @@ def _bind_helpers():
         _attention_policy = m.attention_policy
         _dense_attention = m.dense_attention
         _load_flash = m._load_flash
+
+
+def _stock_route_requested() -> bool:
+    """AITK_WAN_STOCK_FORWARD=1 or AITK_WAN_CUSTOM_LOOP=0: diffusers' stock forward and stock block body."""
+    return (
+        os.environ.get("AITK_WAN_STOCK_FORWARD", "0") == "1"
+        or os.environ.get("AITK_WAN_CUSTOM_LOOP", "1") == "0"
+    )
 
 
 def patch_wan_patch_embedding(transformer) -> bool:
@@ -140,24 +164,53 @@ def _wan_qk_norm_rope(q, k, norm_q, norm_k, heads, freqs_cos, freqs_sin):
     return _wan_rope(q, freqs_cos, freqs_sin), _wan_rope(k, freqs_cos, freqs_sin)
 
 
-def _wan_self_attention(attn: WanAttention, x, rotary_emb, policy, fused, flash_func):
-    if attn.add_k_proj is not None or getattr(attn, "fused_projections", False) or attn.is_cross_attention:
-        # not the plain self-attention layout this fast path is written for: diffusers' own processor
-        return attn(x, None, None, rotary_emb)
-    query = attn.to_q(x)
-    key = attn.to_k(x)
-    value = attn.to_v(x)
-    if rotary_emb is not None:
-        query, key = _pointwise(fused, _wan_qk_norm_rope, query, key, attn.norm_q, attn.norm_k, attn.heads, *rotary_emb)
-    else:
-        query = attn.norm_q(query).unflatten(2, (attn.heads, -1))
-        key = attn.norm_k(key).unflatten(2, (attn.heads, -1))
-    value = value.unflatten(2, (attn.heads, -1))
-    hidden_states = _dense_attention(query, key, value, None, policy, flash_func)
-    hidden_states = hidden_states.flatten(2, 3).type_as(query)
-    hidden_states = attn.to_out[0](hidden_states)
-    hidden_states = attn.to_out[1](hidden_states)
-    return hidden_states
+class WanTrainingAttnProcessor(WanAttnProcessor):
+    """diffusers' ``WanAttnProcessor`` plus the training fast path for plain self-attention: the qk-norm + RoPE chain
+    through ``_pointwise`` (``model_kwargs.fused_pointwise``) and the ``AITK_WAN_ATTN_BACKEND`` kernel policy. The
+    block passes ``policy``/``fused``/``flash_func`` per call (the policy is resolved once per model forward and
+    travels through the checkpoint so the recompute sees it). Everything the fast path was not written for, and every
+    call without a policy (the stock block body), is diffusers' own math via the parent class: cross-attention, image
+    keys (``add_k_proj``), fused projections, an attention backend selected with ``set_attention_backend`` or a
+    context-parallel plan."""
+
+    def __call__(
+        self,
+        attn: WanAttention,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: Optional[torch.Tensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        rotary_emb=None,
+        policy=None,
+        fused: bool = False,
+        flash_func=None,
+    ) -> torch.Tensor:
+        if (
+            policy is None
+            or encoder_hidden_states is not None
+            or attention_mask is not None
+            or attn.is_cross_attention
+            or attn.add_k_proj is not None
+            or getattr(attn, "fused_projections", False)
+            or self._attention_backend is not None
+            or self._parallel_config is not None
+        ):
+            return super().__call__(attn, hidden_states, encoder_hidden_states, attention_mask, rotary_emb)
+        query = attn.to_q(hidden_states)
+        key = attn.to_k(hidden_states)
+        value = attn.to_v(hidden_states)
+        if rotary_emb is not None:
+            query, key = _pointwise(
+                fused, _wan_qk_norm_rope, query, key, attn.norm_q, attn.norm_k, attn.heads, *rotary_emb
+            )
+        else:
+            query = attn.norm_q(query).unflatten(2, (attn.heads, -1))
+            key = attn.norm_k(key).unflatten(2, (attn.heads, -1))
+        value = value.unflatten(2, (attn.heads, -1))
+        hidden_states = _dense_attention(query, key, value, None, policy, flash_func)
+        hidden_states = hidden_states.flatten(2, 3).type_as(query)
+        hidden_states = attn.to_out[0](hidden_states)
+        hidden_states = attn.to_out[1](hidden_states)
+        return hidden_states
 
 
 def wan_block_forward(
@@ -174,9 +227,14 @@ def wan_block_forward(
     flash_func = getattr(block, "_aitk_flash_func", None)
     shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = _wan_modulation(block, temb)
 
-    # 1. Self-attention
+    # 1. Self-attention, through the module like the stock block (hooks fire, an installed processor is honoured)
     norm_hidden_states = _pointwise(fused, _wan_norm_modulate, hidden_states, block.norm1, scale_msa, shift_msa)
-    attn_output = _wan_self_attention(block.attn1, norm_hidden_states, rotary_emb, policy, fused, flash_func)
+    attn1 = block.attn1
+    if isinstance(attn1.processor, WanTrainingAttnProcessor):
+        attn_output = attn1(norm_hidden_states, None, None, rotary_emb, policy=policy, fused=fused, flash_func=flash_func)
+    else:
+        # a processor somebody else installed: diffusers' route, untouched
+        attn_output = attn1(norm_hidden_states, None, None, rotary_emb)
     hidden_states = _pointwise(fused, _wan_gate_residual, hidden_states, attn_output, gate_msa)
 
     # 2. Cross-attention (512 text keys: diffusers' processor as is)
@@ -194,19 +252,103 @@ def wan_block_forward(
     return _pointwise(fused, _wan_ffn_residual, hidden_states, ff_output, c_gate_msa)
 
 
+class _LoraScaleState:
+    """The PEFT adapter scale of one forward. diffusers' ``@apply_lora_scale`` scales the adapters around the
+    original forward only; a checkpointed block replayed in backward would otherwise run at scale 1. The model marks
+    the end of its forward here, and a replaying block re-applies the scale to its own adapters for the recompute."""
+
+    __slots__ = ("scale", "forward_active")
+
+    def __init__(self, scale: float):
+        self.scale = float(scale)
+        self.forward_active = True
+
+    @property
+    def replaying(self) -> bool:
+        return not self.forward_active
+
+    def end_forward(self) -> None:
+        self.forward_active = False
+
+
+class WanTrainingTransformerBlock(WanTransformerBlock):
+    """diffusers' block with the training body as its ``forward``. Instances are diffusers blocks whose class was
+    swapped by ``install_wan_block_forward`` (same parameters, buffers and state dict keys); ``stock_forward`` is the
+    unpatched diffusers body, used when the stock route is requested."""
+
+    _aitk_block_forward = True
+    fused_pointwise = False
+    _aitk_flash_func = None
+    # set by the model on every forward; a backward recompute of a stock-route forward reads it too
+    _aitk_stock = False
+
+    stock_forward = WanTransformerBlock.forward
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        temb: torch.Tensor,
+        rotary_emb,
+        policy=None,
+        scale_state: Optional[_LoraScaleState] = None,
+    ) -> torch.Tensor:
+        if self._aitk_stock:
+            return WanTransformerBlock.forward(self, hidden_states, encoder_hidden_states, temb, rotary_emb)
+        if scale_state is not None and scale_state.replaying and USE_PEFT_BACKEND:
+            scale_lora_layers(self, scale_state.scale)
+            try:
+                return wan_block_forward(self, hidden_states, encoder_hidden_states, temb, rotary_emb, policy)
+            finally:
+                unscale_lora_layers(self, scale_state.scale)
+        return wan_block_forward(self, hidden_states, encoder_hidden_states, temb, rotary_emb, policy)
+
+
 def install_wan_block_forward(block: WanTransformerBlock) -> None:
-    """Bind the training block body onto a diffusers block instance (parameters, state dict keys and the module
-    tree are untouched; regional block_compile wraps ``block.forward`` afterwards as for any other model)."""
-    if getattr(block, "_aitk_block_forward", False):
+    """Turn a diffusers block into a ``WanTrainingTransformerBlock`` in place (parameters, state dict keys and the
+    module tree are untouched; no closures, so copies and deep copies carry their own blocks) and give its
+    self-attention the training processor. Regional block_compile wraps ``block.forward`` afterwards as for any other
+    model."""
+    if isinstance(block, WanTrainingTransformerBlock):
         return
-    block._aitk_block_forward = True
+    if type(block) is not WanTransformerBlock:
+        raise TypeError(f"expected a diffusers WanTransformerBlock, got {type(block).__name__}")
+    _bind_helpers()
+    block.__class__ = WanTrainingTransformerBlock
     block.fused_pointwise = False
     block._aitk_flash_func = None
+    block._aitk_stock = False
+    block.attn1.set_processor(WanTrainingAttnProcessor())
 
-    def forward(hidden_states, encoder_hidden_states, temb, rotary_emb, policy=None, _block=block):
-        return wan_block_forward(_block, hidden_states, encoder_hidden_states, temb, rotary_emb, policy)
 
-    block.forward = forward
+def _default_checkpoint(module, *args):
+    """What diffusers' enable_gradient_checkpointing() installs; used when gradient_checkpointing was set directly."""
+    return checkpoint(module, *args, use_reentrant=False)
+
+
+def checkpoint_fn_offload_incompatibility(fn) -> Optional[str]:
+    """Probe a gradient-checkpointing callback for activation offloading; None when it is compatible, else why not.
+    The offloader frees a block input's storage after the forward and refills it right before the block's backward,
+    so the callback must replay the block in backward on the very tensors it saved (what torch.utils.checkpoint does,
+    reentrant or not). A callback that never replays, or replays on copies, would make the refill unobservable."""
+    seen = []
+
+    class Probe(torch.nn.Module):
+        def forward(self, x):
+            seen.append(x.untyped_storage().data_ptr())
+            return x.sin()  # saves its input, so a checkpoint has something to replay for
+
+    try:
+        x = torch.ones(2, requires_grad=True) * 1.0  # a non-leaf, like a block input
+        y = fn(Probe(), x)
+        y.sum().backward()
+    except Exception as e:  # pragma: no cover - depends on the callback
+        return f"raised {e!r} on a probe block"
+    if len(seen) < 2:
+        return "did not replay the block in backward"
+    if seen[1] != seen[0]:
+        return "replayed the block on a copy of its saved input"
+    return None
 
 
 class WanTransformer3DModel(DiffusersWanTransformer3DModel, OstrisModelMixin):
@@ -317,6 +459,8 @@ class WanTransformer3DModel(DiffusersWanTransformer3DModel, OstrisModelMixin):
         # model.activation_offloading: keep each checkpointed block's saved input in CPU RAM between forward and
         # backward (toolkit/memory_management/activation_offload.py)
         self.activation_offloading = False
+        # the gradient-checkpointing callback last verified to replay blocks with their saved inputs
+        self._aitk_offload_checked_fn = None
         mode = _attention_backend("AITK_WAN_ATTN_BACKEND")
         self.attn_backend = "flash" if mode == "auto" else mode
         self.fused_pointwise = False
@@ -335,6 +479,21 @@ class WanTransformer3DModel(DiffusersWanTransformer3DModel, OstrisModelMixin):
             block.fused_pointwise = enabled
         return enabled
 
+    def _checkpoint_fn_for_offload(self, fn):
+        """The configured checkpoint callback, verified once for activation offloading."""
+        if fn is _default_checkpoint or self._aitk_offload_checked_fn is fn:
+            return fn
+        why = checkpoint_fn_offload_incompatibility(fn)
+        if why is not None:
+            raise ValueError(
+                "activation_offloading needs the gradient checkpointing function to replay each block in backward on "
+                "the input tensors it saved (torch.utils.checkpoint semantics); the callback passed to "
+                f"enable_gradient_checkpointing ({fn!r}) {why}. Use the default callback or turn off "
+                "model.activation_offloading."
+            )
+        self._aitk_offload_checked_fn = fn
+        return fn
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -344,11 +503,35 @@ class WanTransformer3DModel(DiffusersWanTransformer3DModel, OstrisModelMixin):
         return_dict: bool = True,
         attention_kwargs=None,
     ):
-        if os.environ.get("AITK_WAN_STOCK_FORWARD", "0") == "1":
+        stock = _stock_route_requested()
+        for block in self.blocks:
+            # the flag persists past this call so the backward recompute of this forward takes the same body
+            if isinstance(block, WanTrainingTransformerBlock) and block._aitk_stock != stock:
+                block._aitk_stock = stock
+        if stock:
+            # diffusers' forward carries its own @apply_lora_scale; attention_kwargs must travel by keyword for it
             return DiffusersWanTransformer3DModel.forward(
                 self, hidden_states, timestep, encoder_hidden_states, encoder_hidden_states_image, return_dict,
-                attention_kwargs,
+                attention_kwargs=attention_kwargs,
             )
+        # the decorator on _training_forward pops "scale" before the body runs; the checkpoint replay needs it
+        lora_scale = 1.0 if attention_kwargs is None else attention_kwargs.get("scale", 1.0)
+        return self._training_forward(
+            hidden_states, timestep, encoder_hidden_states, encoder_hidden_states_image, return_dict,
+            attention_kwargs=attention_kwargs, lora_scale=lora_scale,
+        )
+
+    @apply_lora_scale("attention_kwargs")
+    def _training_forward(
+        self,
+        hidden_states: torch.Tensor,
+        timestep: torch.LongTensor,
+        encoder_hidden_states: torch.Tensor,
+        encoder_hidden_states_image: Optional[torch.Tensor] = None,
+        return_dict: bool = True,
+        attention_kwargs=None,
+        lora_scale: float = 1.0,
+    ):
         _bind_helpers()
         batch_size, num_channels, num_frames, height, width = hidden_states.shape
         p_t, p_h, p_w = self.config.patch_size
@@ -384,24 +567,34 @@ class WanTransformer3DModel(DiffusersWanTransformer3DModel, OstrisModelMixin):
         # 4. Transformer blocks
         checkpointing = torch.is_grad_enabled() and self.gradient_checkpointing
         ratio = checkpoint_ratio(self.checkpoint_every_n) if checkpointing else None
+        ckpt = None
+        if checkpointing:
+            # the function enable_gradient_checkpointing(fn) configured (diffusers' default is non-reentrant
+            # torch.utils.checkpoint); gradient_checkpointing set by hand gets the same default
+            ckpt = getattr(self, "_gradient_checkpointing_func", None) or _default_checkpoint
         offloader = ActivationOffloader() if checkpointing and self.activation_offloading else None
         if offloader is not None:
+            ckpt = self._checkpoint_fn_for_offload(ckpt)
             # the patchify output is a transposed view; a fresh tensor lets block 0's input be offloaded too
             hidden_states = fresh_block_input(hidden_states)
+        # a PEFT scale other than 1 must survive the checkpoint replay (see _LoraScaleState)
+        scale_state = _LoraScaleState(lora_scale) if checkpointing and lora_scale != 1.0 and USE_PEFT_BACKEND else None
         # resolved once, outside any compiled region, and passed through checkpoint so the recompute sees it
         policy = _attention_policy(self.attn_backend, hidden_states.device)
+        previous = None
         for index, block in enumerate(self.blocks):
             if checkpointing and checkpoint_block(index, ratio):
-                block_out = checkpoint(
-                    block, hidden_states, encoder_hidden_states, timestep_proj, rotary_emb, policy,
-                    use_reentrant=False,
-                )
+                block_out = ckpt(block, hidden_states, encoder_hidden_states, timestep_proj, rotary_emb, policy, scale_state)
                 if offloader is not None:
-                    # hidden_states (this block's saved input) is not read again until this block's recompute
-                    offloader.stash(hidden_states, block_out)
+                    # hidden_states (this block's saved input) is not read again until this block's recompute; the
+                    # producing and consuming blocks let the offloader keep a hook-visible boundary on the device
+                    offloader.stash(hidden_states, block_out, producer=previous, consumer=block)
                 hidden_states = block_out
             else:
                 hidden_states = block(hidden_states, encoder_hidden_states, timestep_proj, rotary_emb, policy)
+            previous = block
+        if scale_state is not None:
+            scale_state.end_forward()
         if offloader is not None:
             offloader.log_once()
 

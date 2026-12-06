@@ -148,6 +148,36 @@ class LoRAModule(ToolkitModuleMixin, ExtractableModuleMixin, torch.nn.Module):
         # del self.org_module
 
 
+def _resolves_on(module: torch.nn.Module, path: str) -> bool:
+    for part in path.split("."):
+        module = getattr(module, part, None)
+        if module is None:
+            return False
+    return True
+
+
+def resolve_block_names_for_root(block_names: Optional[List[str]], root_module: torch.nn.Module) -> Optional[List[str]]:
+    """Block paths are declared against the module the holder trains (wan22_14b: the dual wrapper, so
+    ``transformer_1.blocks``); adapter discovery may be rooted at a child of it (one Wan 2.2 stage). A declared
+    path that resolves on ``root_module`` is kept; one that does not is replaced by its longest trailing sub-path
+    that does (``blocks``); a path that resolves nowhere is kept as declared (the substring match below still
+    applies). Without this, a single-stage Wan 2.2 LoRA run selected zero modules (Astra P1-1)."""
+    if block_names is None:
+        return None
+    resolved: List[str] = []
+    for name in block_names:
+        parts = name.split(".")
+        chosen = name
+        for start in range(len(parts)):
+            candidate = ".".join(parts[start:])
+            if _resolves_on(root_module, candidate):
+                chosen = candidate
+                break
+        if chosen not in resolved:
+            resolved.append(chosen)
+    return resolved
+
+
 def _is_quantized_tensor(t) -> bool:
     # torchao stores quantized weights as tensor subclasses (e.g. AffineQuantizedTensor) under torchao.*
     # that are still nn.Parameter instances and expose .dequantize(). (quanto is intentionally not handled.)
@@ -563,8 +593,10 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
                         if self.transformer_only and is_unet:
                             transformer_block_names = None
                             if base_model is not None:
-                                transformer_block_names = base_model.get_transformer_block_names()
-                            
+                                transformer_block_names = resolve_block_names_for_root(
+                                    base_model.get_transformer_block_names(), root_module
+                                )
+
                             if transformer_block_names is not None:
                                 # match against clean_name (dotted) so block names can be
                                 # dotted paths (e.g. "model.language_model.layers"); lora_name
