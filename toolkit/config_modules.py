@@ -520,6 +520,21 @@ class TrainConfig:
             if self.gradient_accumulation_steps != 1:
                 raise ValueError("gradient_accumulation and gradient_accumulation_steps are mutually exclusive")
 
+        # RL-003 orthogonal LoRA regularisation (toolkit/lora_ortho.py) and RL-010 microbatch gradient consensus
+        # (toolkit/grad_consensus.py). Both default off and add nothing to a step unless configured
+        # (docs/LORA_GEOMETRY.md); the validators below reject bad values at config time.
+        self.ortho_self_weight = kwargs.get('ortho_self_weight', 0.0)
+        self.ortho_bank_paths = kwargs.get('ortho_bank_paths', [])
+        self.ortho_bank_weight = kwargs.get('ortho_bank_weight', 0.0)
+        self.ortho_bank_energy = kwargs.get('ortho_bank_energy', 0.99)
+        self.ortho_bank_basis = kwargs.get('ortho_bank_basis', 'down')
+        self.grad_consensus_mode = kwargs.get('grad_consensus_mode', None)
+        self.grad_consensus_power = kwargs.get('grad_consensus_power', 1.0)
+        self.grad_consensus_floor = kwargs.get('grad_consensus_floor', 0.0)
+        from toolkit import grad_consensus as _grad_consensus, lora_ortho as _lora_ortho
+        _lora_ortho.validate_config(self)
+        _grad_consensus.validate_config(self)
+
         # short long captions will double your batch size. This only works when a dataset is
         # prepared with a json caption file that has both short and long captions in it. It will
         # Double up every image and run it through with both short and long captions. The idea
