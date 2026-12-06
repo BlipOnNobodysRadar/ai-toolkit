@@ -93,8 +93,9 @@ def test_astra_signoff_pyav_pts_gap_refuses_pair(tmp_path, monkeypatch):
 
     chosen, rejected = _pair_tree(tmp_path / "pts")
     target = os.path.normcase(os.path.abspath(rejected / "a.mp4"))
-    real_capture, real_open = cv2.VideoCapture, av.open
-    monkeypatch.setattr(cv2, "VideoCapture", lambda path: _FlakyCapture(real_capture, path, target, fail_from=3))
+    real_open = av.open
+    # Do NOT sabotage cv2.VideoCapture: strict preference pairs must route through timestamp-validated
+    # PyAV decoding even when OpenCV read() would have succeeded silently past a missing frame.
 
     class DroppedFrameContainer(_TruncatedContainer):
         def decode(self, **kwargs):
@@ -1264,7 +1265,7 @@ def test_a_failed_grab_decodes_the_exact_frame_with_pyav_instead_of_storing_the_
     flaky = AiToolkitDataset(cfg, batch_size=1, sd=_FakeVideoSd())._get_single_item(0)
     assert torch.equal(flaky.rejected_item.tensor, clean_rejected)
     assert torch.equal(flaky.tensor, clean.tensor)
-    assert opened == [target], "only the arm whose grab() failed is retried, through PyAV"
+    assert target in opened, "strict preference-pair decoding must route through timestamp-validated PyAV"
 
     # PyAV short of the target index as well: the pair fails naming both clips, nothing is substituted
     @contextmanager

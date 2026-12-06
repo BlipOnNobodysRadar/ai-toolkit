@@ -930,11 +930,13 @@ class ImageProcessingDTOMixin:
 
                 return img
 
-            decode_with_pyav = False
+            # Strict preference-pair arms always decode sequentially through PyAV so every frame index
+            # is validated against presentation timestamps (OpenCV can silently shift past missing frames).
+            decode_with_pyav = bool(strict_pair)
 
             # Set frame position
             pos = unique_frame_idxs[0]
-            if pos > 0:
+            if not decode_with_pyav and pos > 0:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, pos)
 
                 actual_pos = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
@@ -942,9 +944,6 @@ class ImageProcessingDTOMixin:
                     # Silently verify position was set correctly (no warnings unless debug mode)
                     if hasattr(self.dataset_config, 'debug') and self.dataset_config.debug:
                         print_acc(f"Warning: Failed to set exact frame position. Requested: {pos}, Actual: {actual_pos}")
-                    if strict_pair:
-                        # a preference arm decodes exact indices only: PyAV counts decoded frames itself
-                        decode_with_pyav = True
 
             for frame_idx in unique_frame_idxs:
                 if decode_with_pyav:
@@ -1008,19 +1007,24 @@ class ImageProcessingDTOMixin:
                 last_av_frame = None
                 with av.open(self.path) as container:
                     start_time = None
+                    stream_time_base = None
                     if strict_pair:
                         stream = container.streams.video[0]
-                        if stream.start_time is not None and stream.time_base is not None:
-                            start_time = stream.start_time * stream.time_base
+                        stream_time_base = stream.time_base
+                        if stream.start_time is not None and stream_time_base is not None:
+                            start_time = stream.start_time * stream_time_base
                     for decoded_idx, av_frame in enumerate(container.decode(video=0)):
-                        if strict_pair and av_frame.pts is not None and av_frame.time_base is not None:
-                            timestamp = av_frame.pts * av_frame.time_base
-                            if start_time is None:
-                                start_time = timestamp - decoded_idx / video_fps
-                            pts_idx = round((timestamp - start_time) * video_fps)
-                            if pts_idx != decoded_idx:
-                                raise ValueError(f"PyAV frame index {decoded_idx} has presentation timestamp "
-                                                 f"for frame {pts_idx} in {self.path}; preference pair {pair_label(self)}")
+                        if strict_pair:
+                            ts_val = av_frame.pts if av_frame.pts is not None else av_frame.dts
+                            tb = av_frame.time_base if av_frame.time_base is not None else stream_time_base
+                            if ts_val is not None and tb is not None:
+                                timestamp = ts_val * tb
+                                if start_time is None:
+                                    start_time = timestamp - decoded_idx / video_fps
+                                pts_idx = round((timestamp - start_time) * video_fps)
+                                if pts_idx != decoded_idx:
+                                    raise ValueError(f"PyAV frame index {decoded_idx} has presentation timestamp "
+                                                     f"for frame {pts_idx} in {self.path}; preference pair {pair_label(self)}")
                         last_av_frame = av_frame
                         if decoded_idx in needed:
                             processed_frames[decoded_idx] = process_frame(av_frame.to_ndarray(format='rgb24'))
