@@ -6,35 +6,39 @@ GPU: for a block loop that is one hidden-state tensor per block, all alive from 
 block's backward. On long video sequences that is the largest single VRAM cost that scales with tokens (Wan 2.2 14B:
 40 blocks x 5120 x bf16 = 0.39 MiB per token; MiniMax-H3: 50 blocks x 5376 x bf16 = 0.51 MiB per token).
 
-Design (Dec 2026, after the Astra 6.2 re-audit): the checkpoint never saves the real block input. For every
-checkpointed block the offloader allocates a *private* tensor of the input's shape (``ActivationOffloader.boundary``)
-and that private tensor is what the checkpoint call receives and saves for its recompute; the block itself runs on
-the real input in the forward (``Boundary.resolve`` swaps it in) and on the private copy in the replay. Once the
-block's forward is done (``stash``) the real input is copied to CPU RAM straight from the live tensor, the private
-tensor's storage is freed, and a hook on the block's output gradient refills it right before that block's backward
-recompute. Gradients never pass through the CPU (musubi-tuner's ``create_cpu_offloading_wrapper`` instead returns
-CPU outputs from the checkpointed function, so every boundary gradient round-trips through pageable host memory;
-this design does one D2H in forward and one H2D in backward) and the math is bit-identical: the replay sees the same
-values, shape, strides and dtype.
+Design (Dec 2026, after the Astra 6.2 re-audit and its sign-off pass): the checkpoint never *saves* the real block
+input, but everything that runs sees only the real input. For every checkpointed block the offloader allocates a
+*private*, uninitialised tensor of the input's shape (``ActivationOffloader.boundary``) and installs a saved-tensor
+pack hook (``Boundary`` is a ``torch.autograd.graph.saved_tensors_hooks`` context) for the duration of the checkpoint
+call. The checkpoint call itself receives the real input, as does the block, any module hook and any custom
+gradient-checkpointing callback; the one place that would keep the real input alive until backward, autograd's saved
+copy of the checkpoint's inputs (``_NoopSaveInputs`` for the non-reentrant checkpoint, ``save_for_backward`` for the
+reentrant one), gets the private tensor instead. Once the block's forward is done (``stash``) the real input is copied
+to CPU RAM straight from the live tensor, the private tensor's storage is freed, and a hook on the block's output
+gradient refills it right before that block's backward recompute unpacks it. Gradients never pass through the CPU
+(musubi-tuner's ``create_cpu_offloading_wrapper`` instead returns CPU outputs from the checkpointed function, so every
+boundary gradient round-trips through pageable host memory; this design does one D2H in forward and one H2D in
+backward) and the math is bit-identical: the replay sees the same values, shape, strides and dtype.
 
 Why a private copy: the real block input is also the previous block's output, and *anyone* may hold a reference to
 that object (a forward hook on the producing block, a pre-hook on a submodule of the consuming block that sees the
 same object because ``x.float()`` is a no-op on fp32, a hook that removed itself after keeping the tensor, a detached
-alias, the caller's own variable). No ownership check can establish that nobody does, so the offloader simply never
-touches a storage it did not allocate itself. The private tensor is only ever handed to the checkpoint call and to
-the replay, after it has been refilled, and its storage is never resized again, so nothing that observes it can be
-left with an emptied tensor. The real input is released by ordinary reference counting as soon as the loop moves to
-the next block (the checkpoint does not hold it; ``Boundary.live`` is cleared by ``stash``), so the VRAM saving is the
-same as before and does not depend on the input being fresh, contiguous or resizable (CUDA Graph replay outputs,
-views and aliases are all fine as inputs now).
+alias, the caller's own variable, the checkpoint callback itself). No ownership check can establish that nobody does,
+so the offloader simply never touches a storage it did not allocate itself. The private tensor exists only inside
+autograd's saved-tensor slot until the refill has written it, and its storage is never resized again after that, so
+nothing that can observe it is ever left with an uninitialised or emptied tensor. The real input is released by
+ordinary reference counting as soon as the loop moves to the next block (the checkpoint does not hold it;
+``Boundary.live`` is cleared by ``stash``), so the VRAM saving does not depend on the input being fresh, contiguous
+or resizable (CUDA Graph replay outputs, views and aliases are all fine as inputs).
 
-The private tensor is produced by a differentiable identity (``_PrivateInput``): a non-reentrant checkpoint ignores
-it for gradients (the forward ran on the real input, so the graph connects to that), while a reentrant checkpoint
-(``use_reentrant=True``) differentiates its saved inputs and that gradient is routed to the real input through the
-identity's backward. Both callback styles are therefore exact. The private tensor stays allocated (uninitialised)
-while its block runs, so a checkpoint callback that touches ``hidden_states`` before calling the module (a clone, a
-cast) keeps working; that is one block input of transient device memory, recycled by the caching allocator block
-after block, against the N block inputs the offloading removes.
+The substitution only happens when the input itself is saved (same storage, offset, shape and strides). A callback
+that checkpoints a clone or a cast of ``hidden_states`` saves that derived tensor, which the hook leaves alone: the
+block is then simply not offloaded (``Boundary.captured`` stays False, ``stash`` releases the private tensor and
+takes no host copy) and the math is untouched. The private tensor mirrors the input's ``requires_grad`` so a replay
+on it records exactly the autograd nodes the forward did (the non-reentrant checkpoint counts them; the reentrant one
+detaches its unpacked inputs and needs the flag to produce the input gradient). With a hooks-packed saved tensor
+autograd skips its version check, and the refill still writes through its own alias so no observer's version counter
+moves.
 
 Streams (CUDA only; CPU runs everything synchronously and is what the unit tests exercise):
   - D2H: a dedicated side stream waits for the compute stream (the block's kernels that read the input are done),
@@ -65,18 +69,19 @@ writes through an alias with its own version counter, so the saved tensor's vers
 unpacks it) is untouched.
 
 Compile: compatible with regional ``block_compile`` (toolkit/regional_compile.py). ``boundary``/``stash`` run in the
-eager loop between checkpoint calls, the compiled block's saved tensors go through the checkpoint pack hooks like any
-other, and the refilled private input passes the same guards on recompute. The trainer still compiles offloaded
-regions without CUDA Graph capture (``cudagraphs=False``), which keeps Inductor fusion and drops only the graph
-capture. Whole-model ``torch.compile`` would trace the offloader itself and cannot; ModelConfig refuses that
-combination.
+eager loop between checkpoint calls, the compiled block runs inside the checkpoint's own (innermost) saved-tensor
+hooks exactly as without offloading, and the refilled private input passes the same guards on recompute. The trainer
+still compiles offloaded regions without CUDA Graph capture (``cudagraphs=False``), which keeps Inductor fusion and
+drops only the graph capture. Whole-model ``torch.compile`` would trace the offloader itself and cannot; ModelConfig
+refuses that combination.
 
 Usage, for a sequential block loop::
 
     offloader = ActivationOffloader()
     for block in blocks:
         boundary = offloader.boundary(x)                       # x: this block's input
-        out = checkpoint(boundary.wrap(block), boundary.saved, *rest, use_reentrant=False)
+        with boundary:                                         # the checkpoint saves the private tensor, not x
+            out = checkpoint(block, x, *rest, use_reentrant=False)
         offloader.stash(boundary, out)                         # D2H, free the private storage, hook the refill
         x = out
 """
@@ -93,42 +98,43 @@ from toolkit.print import print_acc
 _STREAM_ENV = "AITK_ACT_OFFLOAD_STREAM"
 
 
-class _PrivateInput(torch.autograd.Function):
-    """A fresh, uninitialised tensor shaped like ``x`` that the offloader owns outright; differentiable so a reentrant
-    checkpoint's gradient for it reaches ``x``. Its bytes are never read before the refill writes them."""
-
-    @staticmethod
-    def forward(ctx, x):
-        return torch.empty_like(x)
-
-    @staticmethod
-    def backward(ctx, grad):
-        return grad
-
-
-class Boundary:
-    """One checkpointed block input. ``saved`` is the private tensor the checkpoint call must receive (and will save
-    for its recompute); ``live`` is the real input, present only during the block's forward. ``resolve`` returns the
-    tensor the block should run on: the live input while it is set, the (refilled) private copy in a replay."""
-
-    __slots__ = ("live", "saved")
+class Boundary(torch.autograd.graph.saved_tensors_hooks):
+    """One checkpointed block input. ``live`` is the real input, present only during the block's forward; ``saved``
+    is the private, uninitialised tensor the offloader owns. Used as a context manager around the checkpoint call
+    (``with boundary: out = checkpoint(block, live, ...)``) it is a saved-tensor pack hook that hands autograd
+    ``saved`` whenever the checkpoint saves ``live`` itself, so the recompute later unpacks the (refilled) private
+    copy while the call, the block and every hook only ever saw the real input. ``captured`` records whether that
+    substitution happened; when it did not (the callback saved a clone or a cast instead) ``stash`` has nothing to
+    offload and releases the private tensor."""
 
     def __init__(self, block_input: torch.Tensor):
         self.live = block_input
-        self.saved = _PrivateInput.apply(block_input)
+        # mirrors requires_grad so a replay on the private tensor records the same autograd nodes as the forward
+        self.saved = torch.empty_like(block_input).requires_grad_(block_input.requires_grad)
+        self.captured = False
+        super().__init__(self._pack, self._unpack)
 
-    def resolve(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def __exit__(self, *exc):
+        super().__exit__(*exc)
+        # the pack hook is a bound method of this object and the base class keeps it on the instance: that cycle would
+        # hand the private tensor's release to the cyclic collector instead of freeing it with its block's backward.
+        # Autograd's saved tensors hold their own reference to the hooks for exactly as long as they need them.
+        self.pack_hook = self.unpack_hook = None
+
+    def _pack(self, t: torch.Tensor):
         live = self.live
-        return hidden_states if live is None else live
+        if live is not None and t.dtype is live.dtype and t.is_set_to(live):
+            self.captured = True
+            return self.saved
+        # anything else is saved exactly as autograd would without hooks (same object, so a checkpoint input keeps
+        # its requires_grad for the replay). Only the checkpoint's input saver runs in this scope on the standard
+        # paths; a custom callback that records extra autograd ops outside its checkpoint call would have their
+        # saved outputs collected by the cyclic GC instead of by reference count, nothing worse.
+        return t
 
-    def wrap(self, fn):
-        """``fn`` with its first argument routed through ``resolve`` (for loops that call torch.utils.checkpoint
-        directly; models with their own per-call wrapper call ``resolve`` themselves)."""
-
-        def run(hidden_states, *args, **kwargs):
-            return fn(self.resolve(hidden_states), *args, **kwargs)
-
-        return run
+    @staticmethod
+    def _unpack(t):
+        return t
 
 
 class _Stash:
@@ -178,6 +184,8 @@ class ActivationOffloader:
     def __init__(self, prefetch: bool = True):
         self.num_offloaded = 0
         self.bytes_offloaded = 0
+        # checkpointed block inputs the callback saved only as a copy (clone / cast): correct, but kept resident
+        self.num_not_captured = 0
         self.prefetch = prefetch
         self._stashes: List[_Stash] = []
 
@@ -211,28 +219,35 @@ class ActivationOffloader:
 
     # ------------------------------------------------------------------ forward side
     def boundary(self, block_input: torch.Tensor) -> Boundary:
-        """The private stand-in for ``block_input``; pass ``boundary.saved`` to the checkpoint call and run the block
-        through ``boundary.resolve`` / ``boundary.wrap``."""
+        """The ``Boundary`` for ``block_input``: run the checkpoint call inside ``with boundary:`` (passing the real
+        ``block_input`` to it), then ``stash(boundary, block_output)``."""
         if not isinstance(block_input, torch.Tensor):
             raise TypeError(f"activation offloading: block input must be a tensor, got {type(block_input).__name__}")
         return Boundary(block_input)
 
     def stash(self, boundary: Boundary, block_output: torch.Tensor) -> None:
-        """Called right after the checkpointed block ran on ``boundary``. Copies the live input to host, frees the
+        """Called right after the checkpointed block ran inside ``boundary``. Copies the live input to host, frees the
         private tensor's storage and arranges the refill on the block output's gradient. When nothing will replay
-        (the output does not require grad: frozen range or inference) the private tensor is just released."""
+        from the private tensor (the output does not require grad: frozen range or inference; or the checkpoint saved
+        a copy of the input rather than the input itself) the private tensor is just released."""
         if not isinstance(boundary, Boundary):
             raise TypeError("activation offloading: stash() takes the Boundary returned by boundary()")
         x = boundary.live
-        boundary.live = None  # the checkpoint holds the boundary through its wrapper; the real input must not stay with it
+        boundary.live = None  # from here on only the refill hook may read the real input's values (from the host copy)
         saved = boundary.saved
         storage = saved.untyped_storage()
-        if not (
+        replays = (
             torch.is_grad_enabled()
             and isinstance(block_output, torch.Tensor)
             and block_output.requires_grad
             and x is not None
-        ):
+        )
+        if replays and not boundary.captured:
+            # the callback checkpointed a clone or cast of the input: that copy is what autograd saved and will
+            # replay on, so there is nothing to offload for this block (and nothing that could ever read ``saved``)
+            self.num_not_captured += 1
+            replays = False
+        if not replays:
             storage.resize_(0)
             return
         host, pinned = self._host_buffer(x)
@@ -274,8 +289,8 @@ class ActivationOffloader:
         with torch.no_grad():
             try:
                 storage.resize_(stash.nbytes)
-                # write through an alias with its own version counter, so the saved input's version (checked when
-                # the checkpoint unpacks it) is untouched
+                # write through an alias with its own version counter, so no tensor sharing this storage sees its
+                # version move (autograd skips the version check for a hooks-packed saved tensor anyway)
                 alias = torch.empty(0, dtype=stash.dtype, device=stash.device).set_(
                     storage, 0, stash.size, stash.stride
                 )
@@ -322,14 +337,20 @@ class ActivationOffloader:
         return sum(1 for s in self._stashes if not s.done)
 
     def log_once(self) -> None:
-        if self.num_offloaded and not ActivationOffloader._logged:
+        if (self.num_offloaded or self.num_not_captured) and not ActivationOffloader._logged:
             ActivationOffloader._logged = True
+            side = bool(self._stashes) and self._stashes[0].stream is not None
             path = (
-                "side stream, double buffered" if self._stashes[0].stream is not None and self.prefetch
-                else "side stream" if self._stashes[0].stream is not None
+                "side stream, double buffered" if side and self.prefetch
+                else "side stream" if side
                 else "compute stream"
+            )
+            resident = (
+                f"; {self.num_not_captured} checkpointed block inputs stay resident (the gradient-checkpointing "
+                "callback saves a copy of its input rather than the input itself)"
+                if self.num_not_captured else ""
             )
             print_acc(
                 f"activation offloading: {self.num_offloaded} block inputs, "
-                f"{self.bytes_offloaded / 2**30:.2f} GiB per forward kept in CPU RAM ({path})"
+                f"{self.bytes_offloaded / 2**30:.2f} GiB per forward kept in CPU RAM ({path}){resident}"
             )

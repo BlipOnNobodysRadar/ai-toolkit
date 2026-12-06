@@ -26,13 +26,17 @@ How it is wired (Astra 6.2 review, Dec 2026):
     it, so the recompute matches the forward.
   - Checkpointed blocks run through the function configured with ``enable_gradient_checkpointing(fn)`` with diffusers'
     exact call shape ``fn(module, hidden_states, encoder_hidden_states, temb, rotary_emb)``. Everything the fork adds
-    per invocation (attention policy, adapter scale, the stock/training route, the activation-offload boundary)
-    travels inside ``module``, a small ``_BlockCall`` wrapper created for that one call, so a later forward can never
-    change what an earlier graph replays (Astra 6.2 re-audit, P1). With activation offloading a custom function is
-    probed once, with the same five arguments, to make sure it replays blocks in backward at all.
-  - Activation offloading never touches the real block input: the checkpoint saves a private tensor the offloader
-    owns and the block runs on the live input in the forward (toolkit/memory_management/activation_offload.py), so
-    module hooks anywhere in the model may keep whatever they see.
+    per invocation (attention policy, adapter scale, the stock/training route) travels inside ``module``, a small
+    ``_BlockCall`` wrapper created for that one call, so a later forward can never change what an earlier graph
+    replays (Astra 6.2 re-audit, P1). The wrapper behaves as the block to the callback (``module.forward``,
+    ``isinstance``, attribute access). With activation offloading a custom function is probed once, with the same
+    five arguments, to make sure it replays blocks in backward at all.
+  - Activation offloading never touches the real block input and never shows anyone an uninitialised one: the
+    callback, the block and every hook receive the real ``hidden_states``; a saved-tensor hook scoped to the
+    checkpoint call hands autograd a private tensor the offloader owns in place of its saved copy of that input
+    (toolkit/memory_management/activation_offload.py), so module hooks and callbacks may keep whatever they see.
+  - The stock A/B route runs diffusers' forward on a ``_StockRouteView`` of the model (nothing on the model is
+    mutated), whose checkpoint callback wraps each block once, so nested forwards of the same model from a hook work.
   - The patch-embedding GEMM forward is bound to its own Conv3d instance, so ``copy.deepcopy(model)`` routes every
     gradient, including the patch embedding's, to the copy.
 
@@ -57,7 +61,7 @@ from diffusers.models.transformers.transformer_wan import WanAttention, WanAttnP
 from diffusers.utils import USE_PEFT_BACKEND, apply_lora_scale, scale_lora_layers, unscale_lora_layers
 
 from toolkit.checkpoint_schedule import checkpoint_block, checkpoint_ratio
-from toolkit.memory_management.activation_offload import ActivationOffloader, Boundary
+from toolkit.memory_management.activation_offload import ActivationOffloader
 from .._mixin import OstrisModelMixin
 
 
@@ -363,29 +367,76 @@ def install_wan_block_forward(block: WanTransformerBlock) -> None:
 class _BlockCall:
     """One checkpointed block invocation, handed to the gradient-checkpointing callback as its ``module`` so the
     callback keeps diffusers' exact five-argument shape ``fn(module, hidden_states, encoder_hidden_states, temb,
-    rotary_emb)``. Everything the fork adds for this call lives here: the attention policy, the adapter scale state,
-    the stock/training route and, with activation offloading, the ``Boundary`` whose private tensor the checkpoint
-    saved in place of the real input (``resolve`` hands the block the live input in the forward and the refilled
-    private copy in the replay). The callback replays by calling this object again, so the replay sees exactly the
-    state of its own forward; module hooks fire on the real block as always."""
+    rotary_emb)``. Everything the fork adds for this call lives here: the attention policy, the adapter scale state
+    and the stock/training route. The callback replays by calling this object again (``module(...)``,
+    ``module.forward(...)`` or ``module.__call__``), so the replay sees exactly the state of its own forward; module
+    hooks fire on the real block as always. To a callback that looks at ``module`` it is the block: ``isinstance``
+    and attribute access (``module.attn1``, ``module.training``, ``module.parameters()``) all resolve to the real
+    block. The activation-offload boundary does not travel here: the callback receives the real ``hidden_states`` and
+    the offloader swaps only autograd's saved copy of it (toolkit/memory_management/activation_offload.py)."""
 
-    __slots__ = ("block", "policy", "scale_state", "stock", "boundary")
+    __slots__ = ("block", "policy", "scale_state", "stock")
 
-    def __init__(self, block: WanTransformerBlock, policy=None, scale_state=None, stock: bool = False,
-                 boundary: Optional[Boundary] = None):
+    def __init__(self, block: WanTransformerBlock, policy=None, scale_state=None, stock: bool = False):
         self.block = block
         self.policy = policy
         self.scale_state = scale_state
         self.stock = stock
-        self.boundary = boundary
 
     def __call__(self, hidden_states, encoder_hidden_states, temb, rotary_emb):
-        if self.boundary is not None:
-            hidden_states = self.boundary.resolve(hidden_states)
         return self.block(
             hidden_states, encoder_hidden_states, temb, rotary_emb,
             policy=self.policy, scale_state=self.scale_state, stock=self.stock,
         )
+
+    # diffusers-style callbacks commonly checkpoint ``module.forward`` rather than ``module``
+    def forward(self, hidden_states, encoder_hidden_states, temb, rotary_emb):
+        return self(hidden_states, encoder_hidden_states, temb, rotary_emb)
+
+    def __getattr__(self, name):
+        # only reached for names that are not slots / methods of this wrapper; before __init__ set ``block`` there is
+        # nothing to delegate to
+        if name == "block":
+            raise AttributeError(name)
+        return getattr(self.block, name)
+
+    @property
+    def __class__(self):
+        # isinstance(module, WanTransformerBlock) holds for a callback that checks what it was given; type(module)
+        # still reports _BlockCall
+        return type(self.block)
+
+    def __repr__(self):
+        route = "stock" if self.stock else "training"
+        return f"_BlockCall({self.block.__class__.__name__}, {route} route)"
+
+
+class _StockRouteView:
+    """``self`` as diffusers' stock forward sees it on the A/B route: every attribute is the real model's, except that
+    the gradient-checkpointing callback diffusers' loop reads receives each block as a ``_BlockCall(block,
+    stock=True)``, so the route is captured with that one checkpoint invocation and its backward replay runs the stock
+    block body whatever route later forwards take. Nothing on the model is mutated, so a hook that runs another
+    forward of the same model (stock or training) in the middle of this one sees the configured callback and gets its
+    own, single wrapper per block: wrappers never stack."""
+
+    __slots__ = ("_model",)
+
+    def __init__(self, model):
+        self._model = model
+
+    def __getattr__(self, name):
+        return getattr(self._model, name)
+
+    @property
+    def _gradient_checkpointing_func(self):
+        configured = getattr(self._model, "_gradient_checkpointing_func", None) or _default_checkpoint
+
+        def routed(module, *block_args):
+            if type(module) is not _BlockCall:
+                module = _BlockCall(module, stock=True)
+            return configured(module, *block_args)
+
+        return routed
 
 
 def _default_checkpoint(module, *args):
@@ -588,27 +639,13 @@ class WanTransformer3DModel(DiffusersWanTransformer3DModel, OstrisModelMixin):
 
     def _stock_forward(self, *args, attention_kwargs=None):
         """diffusers' stock forward and stock block body (A/B route). The route is captured per checkpoint invocation:
-        diffusers' loop calls the configured checkpoint function with the block, and for the duration of this call
-        that function receives a ``_BlockCall(block, stock=True)`` instead, so a backward replay of this forward runs
-        the stock body no matter which route later forwards take. Blocks the loop calls without checkpointing (never
-        replayed) read the route from ``_stock_route_depth`` while this call runs. diffusers' own @apply_lora_scale
-        handles attention_kwargs, which must travel by keyword for it."""
-        configured = self.__dict__.get("_gradient_checkpointing_func") or _default_checkpoint
-
-        def routed(module, *block_args):
-            return configured(_BlockCall(module, stock=True), *block_args)
-
-        had = "_gradient_checkpointing_func" in self.__dict__
-        original = self.__dict__.get("_gradient_checkpointing_func")
-        self._gradient_checkpointing_func = routed
-        try:
-            with _stock_route():
-                return DiffusersWanTransformer3DModel.forward(self, *args, attention_kwargs=attention_kwargs)
-        finally:
-            if had:
-                self._gradient_checkpointing_func = original
-            else:
-                del self._gradient_checkpointing_func
+        diffusers' loop runs on a ``_StockRouteView`` of this model, whose checkpoint callback hands the configured
+        function a ``_BlockCall(block, stock=True)`` for each block, so a backward replay of this forward runs the
+        stock body no matter which route later forwards take; the model itself is not mutated. Blocks the loop calls
+        without checkpointing (never replayed) read the route from ``_stock_route_depth`` while this call runs.
+        diffusers' own @apply_lora_scale handles attention_kwargs, which must travel by keyword for it."""
+        with _stock_route():
+            return DiffusersWanTransformer3DModel.forward(_StockRouteView(self), *args, attention_kwargs=attention_kwargs)
 
     @apply_lora_scale("attention_kwargs")
     def _training_forward(
@@ -676,11 +713,12 @@ class WanTransformer3DModel(DiffusersWanTransformer3DModel, OstrisModelMixin):
                 if offloader is None:
                     block_out = ckpt(call, hidden_states, encoder_hidden_states, timestep_proj, rotary_emb)
                 else:
-                    # the checkpoint saves the offloader's private tensor; the block runs on hidden_states now and on
-                    # the refilled private copy in the replay, so hidden_states is never resized under anyone
-                    call.boundary = offloader.boundary(hidden_states)
-                    block_out = ckpt(call, call.boundary.saved, encoder_hidden_states, timestep_proj, rotary_emb)
-                    offloader.stash(call.boundary, block_out)
+                    # the callback, the block and every hook see the real hidden_states; only autograd's saved copy
+                    # of it (the checkpoint's input) is the offloader's private tensor, refilled before the replay
+                    boundary = offloader.boundary(hidden_states)
+                    with boundary:
+                        block_out = ckpt(call, hidden_states, encoder_hidden_states, timestep_proj, rotary_emb)
+                    offloader.stash(boundary, block_out)
                 hidden_states = block_out
             else:
                 hidden_states = block(

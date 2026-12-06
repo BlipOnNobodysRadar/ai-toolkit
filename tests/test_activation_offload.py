@@ -210,10 +210,10 @@ def test_inputs_are_offloaded_through_a_private_copy(make_view):
     w = torch.ones(view.shape[-1], requires_grad=True)  # so the output needs grad for every variant
     offloader = ActivationOffloader()
     boundary = offloader.boundary(view)
-    out = checkpoint(boundary.wrap(lambda v, w: (v * w).sum(dim=1, keepdim=True)), boundary.saved, w,
-                     use_reentrant=False)
+    with boundary:
+        out = checkpoint(lambda v, w: (v * w).sum(dim=1, keepdim=True), view, w, use_reentrant=False)
     offloader.stash(boundary, out)
-    assert offloader.num_offloaded == 1
+    assert offloader.num_offloaded == 1 and boundary.captured
     assert boundary.saved.untyped_storage().nbytes() == 0 and boundary.live is None
     assert base.untyped_storage().nbytes() == base.numel() * base.element_size()
     assert view.untyped_storage().nbytes() == base.numel() * base.element_size()

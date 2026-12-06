@@ -20,7 +20,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
-from diffusers.models.transformers.transformer_wan import WanAttnProcessor, WanTransformerBlock
+from diffusers.models.transformers.transformer_wan import WanAttention, WanAttnProcessor, WanTransformerBlock
 
 from toolkit.checkpoint_schedule import checkpoint_block, checkpoint_ratio
 from toolkit.memory_management import activation_offload as ao
@@ -52,6 +52,10 @@ class ToyBlock(nn.Module):
         return x + self.fc2(F.gelu(self.fc1(self.norm(x) * scale)))
 
 
+def default_toy_ckpt(module, *args):
+    return checkpoint(module, *args, use_reentrant=False)
+
+
 class ToyStack(nn.Module):
     def __init__(self, dim=16, layers=5):
         super().__init__()
@@ -63,6 +67,8 @@ class ToyStack(nn.Module):
         self.activation_offloading = False
         self.prefetch = True
         self.last_offloader = None
+        # the gradient-checkpointing callable (diffusers' default shape: fn(module, *args)); tests swap it
+        self.ckpt = default_toy_ckpt
 
     def forward(self, x, scale):
         x = self.embed(x)  # a Linear over a 3-D input returns a view of its matmul output
@@ -73,10 +79,11 @@ class ToyStack(nn.Module):
         for index, block in enumerate(self.blocks):
             if checkpointing and checkpoint_block(index, ratio):
                 if offloader is None:
-                    out = checkpoint(block, x, scale, use_reentrant=False)
+                    out = self.ckpt(block, x, scale)
                 else:
                     boundary = offloader.boundary(x)
-                    out = checkpoint(boundary.wrap(block), boundary.saved, scale, use_reentrant=False)
+                    with boundary:
+                        out = self.ckpt(block, x, scale)
                     offloader.stash(boundary, out)
                 x = out
             else:
@@ -344,9 +351,10 @@ def test_any_block_input_is_offloaded_and_its_base_untouched(make):
     base.grad = w.grad = None
     off = ActivationOffloader()
     boundary = off.boundary(view)
-    out = checkpoint(boundary.wrap(lambda v, w: (v * w).sum(dim=-1, keepdim=True)), boundary.saved, w, use_reentrant=False)
+    with boundary:
+        out = checkpoint(lambda v, w: (v * w).sum(dim=-1, keepdim=True), view, w, use_reentrant=False)
     off.stash(boundary, out)
-    assert off.num_offloaded == 1 and boundary.live is None
+    assert off.num_offloaded == 1 and boundary.live is None and boundary.captured
     assert boundary.saved.untyped_storage().nbytes() == 0 and boundary.saved.shape == view.shape
     assert full_bytes(base) and torch.equal(base.detach(), base_before)
     assert view.untyped_storage().nbytes() == base_bytes and torch.equal(view.detach(), view_before)
@@ -368,7 +376,8 @@ def test_detached_alias_keeps_its_bytes_when_stashed():
     before = alias.clone()
     off = ActivationOffloader()
     boundary = off.boundary(x)
-    out = checkpoint(boundary.wrap(lambda t: t * 2), boundary.saved, use_reentrant=False)
+    with boundary:
+        out = checkpoint(lambda t: t * 2, x, use_reentrant=False)
     off.stash(boundary, out)
     assert off.num_offloaded == 1
     assert full_bytes(alias) and torch.equal(alias, before) and full_bytes(x)
@@ -384,11 +393,64 @@ def test_non_resizable_input_is_offloaded_through_the_private_copy():
     off = ActivationOffloader()
     boundary = off.boundary(x)
     assert boundary.saved.untyped_storage().resizable()
-    out = checkpoint(boundary.wrap(lambda t: t.sin()), boundary.saved, use_reentrant=False)
+    with boundary:
+        out = checkpoint(lambda t: t.sin(), x, use_reentrant=False)
     off.stash(boundary, out)
     assert off.num_offloaded == 1 and x.untyped_storage().nbytes() == 48
     out.sum().backward()
     assert torch.equal(x.grad, torch.cos(torch.ones(3, 4))) and off.pending == 0
+
+
+@pytest.fixture
+def deterministic_fill():
+    """Astra's probe setting: uninitialised memory is filled with NaN, so reading a private tensor before its refill
+    cannot go unnoticed."""
+    torch.use_deterministic_algorithms(True)
+    torch.utils.deterministic.fill_uninitialized_memory = True
+    try:
+        yield
+    finally:
+        torch.use_deterministic_algorithms(False)
+
+
+def test_callback_that_copies_its_input_before_checkpointing_is_exact(deterministic_fill, boundary_log):
+    """Astra sign-off P0, generic form: the gradient-checkpointing callback receives the real block input (never the
+    offloader's private tensor), so a callback that keeps it and checkpoints a clone of it (``checkpoint(module,
+    h.clone(), ...)``) is exact: the clone holds real values, the kept tensor keeps all its bytes, and the gradients
+    equal the plain computation. The checkpoint then saved the clone, not the input, so that block is simply not
+    offloaded (``captured`` is False, nothing is stashed) and the log says so."""
+    kept = []
+
+    def cloning(module, h, *rest):
+        kept.append(h)
+        return checkpoint(module, h.clone(), *rest, use_reentrant=False)
+
+    model = build_stack(layers=4)
+    batches = [toy_inputs()]
+    plain = run_stack(model, batches, offload=False)
+    model.ckpt = cloning
+    kept.clear()
+    with_copies = run_stack(model, batches, offload=True)
+    assert_identical(plain, with_copies)
+    assert all(torch.isfinite(g).all() for g in with_copies[1].values())
+    assert len(kept) == 4 and all(full_bytes(t) for t in kept)
+    off = model.last_offloader
+    assert off.num_offloaded == 0 and off.num_not_captured == 4 and off.pending == 0
+    # nothing saved the private tensors, so they were released at stash time (or are already gone)
+    assert len(boundary_log) == 4
+    assert all(saved() is None or saved().untyped_storage().nbytes() == 0 for _, saved in boundary_log)
+    # the default callback on the same model still offloads every block and frees every real input
+    model.ckpt = default_toy_ckpt
+    boundary_log.clear()
+    model.zero_grad(set_to_none=True)
+    x, scale = toy_inputs()
+    y = model(x, scale)
+    gc.collect()
+    assert model.last_offloader.num_offloaded == 4 and model.last_offloader.num_not_captured == 0
+    assert all(live() is None for live, _ in boundary_log)
+    (y * torch.linspace(-1, 1, y.shape[-1])).sum().backward()
+    grads = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+    assert_identical(plain, ([y.detach().clone()], grads))
 
 
 def _global_forward_hook(kept):
@@ -1126,7 +1188,7 @@ def test_wan_uses_the_configured_checkpoint_callback():
 
 
 @pytest.mark.parametrize("reentrant", [False, True], ids=["non-reentrant", "reentrant"])
-def test_wan_checkpoint_callback_keeps_diffusers_five_argument_shape(reentrant):
+def test_wan_checkpoint_callback_keeps_diffusers_five_argument_shape(reentrant, boundary_log):
     """Astra re-audit P1: a callback written against diffusers' exact signature
     ``fn(module, hidden_states, encoder_hidden_states, temb, rotary_emb)`` (Python raises TypeError for any other
     arity) completes forward and backward with and without activation offloading and matches the stock model running
@@ -1152,6 +1214,7 @@ def test_wan_checkpoint_callback_keeps_diffusers_five_argument_shape(reentrant):
     assert len(seen) == TINY_WAN["num_layers"] and all(type(m) is WanTransformerBlock for m in seen)
     for offload in (False, True):
         seen.clear()
+        boundary_log.clear()
         ours = wan_run(model, inputs, offload=offload)
         if reentrant:
             assert torch.equal(ours[0], reference[0])
@@ -1159,10 +1222,12 @@ def test_wan_checkpoint_callback_keeps_diffusers_five_argument_shape(reentrant):
                 torch.testing.assert_close(ours[1][k], reference[1][k], rtol=1e-6, atol=1e-5)
         else:
             assert_wan_identical(reference, ours)
-        calls = [m for m in seen if isinstance(m, wan_module._BlockCall)]
+        calls = [m for m in seen if type(m) is wan_module._BlockCall]
         assert len(calls) == TINY_WAN["num_layers"] and [c.block for c in calls] == list(model.blocks)
         assert all(not c.stock and c.policy is not None for c in calls)
-        assert all((c.boundary is not None) is offload for c in calls)
+        # the callback saw the block itself (isinstance, attributes), never an offload wrapper or a private tensor
+        assert all(isinstance(c, WanTransformerBlock) and c.attn1 is c.block.attn1 for c in calls)
+        assert len(boundary_log) == (TINY_WAN["num_layers"] if offload else 0)
 
 
 def test_dual_wrapper_forwards_a_custom_checkpoint_callback(wan22):
@@ -1190,6 +1255,224 @@ def test_dual_wrapper_forwards_a_custom_checkpoint_callback(wan22):
         assert_wan_identical(reference, (y.detach().clone(), grads))
     dual.enable_gradient_checkpointing()  # the default still works and replaces the callback
     assert t1._gradient_checkpointing_func is not strict and t1.gradient_checkpointing
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Astra 6.2 sign-off pass: the callback never sees a private tensor, module.forward works, nested stock forwards
+# ---------------------------------------------------------------------------------------------------------------
+def test_wan_callback_that_clones_its_input_before_checkpointing_is_exact(deterministic_fill, boundary_log):
+    """Astra sign-off P0, exact probe: a valid five-argument callback that keeps ``hidden_states`` and checkpoints
+    ``hidden_states.clone()``. The old design handed the callback the offloader's uninitialised private tensor, so the
+    clone was garbage (65 of 69 parameter gradients nonfinite under NaN fill) and the kept tensor ended with 0 of 768
+    bytes. The callback now receives the real input: 0 nonfinite gradients, bit-identical to the same callback with
+    offloading off and to the independent stock model running it, and the kept (1, 8, 24) tensors keep all 768 bytes
+    and their values. Those blocks are not offloaded (the checkpoint saved the clone), which the offloader reports;
+    the default callback on the same model still offloads every block and frees every real input."""
+    kept = []
+
+    def cb(module, h, enc, temb, rot):
+        if h.ndim == 3:  # the offload compatibility probe runs this callback once on a toy block with a 1-D input
+            kept.append(h)
+        return checkpoint(module, h.clone(), enc, temb, rot, use_reentrant=False)
+
+    model = build_wan()
+    model.train()
+    model.enable_gradient_checkpointing(cb)
+    stock = stock_twin(model, checkpointing=False)
+    stock.enable_gradient_checkpointing(cb)
+    inputs = wan_inputs(model, frames=2, size=4)  # (1, 8, 24) block inputs, 768 bytes
+    reference = wan_run(stock, inputs)
+    kept.clear()
+    resident = wan_run(model, inputs, offload=False)
+    assert_wan_identical(reference, resident)
+    kept.clear()
+    boundary_log.clear()
+    model.zero_grad(set_to_none=True)
+    model.activation_offloading = True
+    y = model(**inputs)[0]
+    assert len(kept) == TINY_WAN["num_layers"] and all(t.shape == (1, 8, 24) and full_bytes(t) for t in kept)
+    snapshot = [t.detach().clone() for t in kept]
+    assert len(boundary_log) == TINY_WAN["num_layers"]
+    # nothing saved the private tensors: released at stash time (and possibly already collected)
+    assert all(saved() is None or saved().untyped_storage().nbytes() == 0 for _, saved in boundary_log)
+    wan_loss(y).backward()
+    grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+    nonfinite = sum(1 for g in grads.values() if not torch.isfinite(g).all())
+    assert nonfinite == 0, f"{nonfinite} of {len(grads)} parameter gradients nonfinite"
+    assert_wan_identical(reference, (y.detach().clone(), grads))
+    assert_wan_identical(resident, (y.detach().clone(), grads))
+    for t, before in zip(kept, snapshot):
+        assert full_bytes(t) and t.untyped_storage().nbytes() == 768 and torch.equal(t.detach(), before)
+    # the default callback: every block offloaded, every real input freed once the loop moved on
+    model.enable_gradient_checkpointing()
+    boundary_log.clear()
+    model.zero_grad(set_to_none=True)
+    y = model(**inputs)[0]
+    gc.collect()
+    assert len(boundary_log) == TINY_WAN["num_layers"] and all(live() is None for live, _ in boundary_log)
+    assert all(saved() is not None and saved().untyped_storage().nbytes() == 0 for _, saved in boundary_log)
+    wan_loss(y).backward()
+    grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+    assert_wan_identical(reference, (y.detach().clone(), grads))
+
+
+@pytest.mark.parametrize("reentrant", [False, True], ids=["non-reentrant", "reentrant"])
+def test_wan_callback_may_checkpoint_module_forward(reentrant):
+    """Astra sign-off P1: diffusers-style callbacks checkpoint ``module.forward`` and look at ``module`` as the block.
+    The per-invocation wrapper exposes ``forward``, delegates attributes to the real block and passes ``isinstance``,
+    so such a callback completes forward and backward with offloading off and on and matches the stock model running
+    the same callback (the old wrapper raised AttributeError on ``.forward``)."""
+    seen = []
+
+    def cb(module, hidden_states, encoder_hidden_states, temb, rotary_emb):
+        assert isinstance(module, nn.Module)  # also for the offload compatibility probe's toy block
+        seen.append(module)
+        return checkpoint(module.forward, hidden_states, encoder_hidden_states, temb, rotary_emb,
+                          use_reentrant=reentrant)
+
+    model = build_wan()
+    model.train()
+    model.enable_gradient_checkpointing(cb)
+    stock = stock_twin(model, checkpointing=False)
+    stock.enable_gradient_checkpointing(cb)
+    inputs = wan_inputs(model)
+    reference = wan_run(stock, inputs)
+    assert len(seen) == TINY_WAN["num_layers"] and all(type(m) is WanTransformerBlock for m in seen)
+    for offload in (False, True):
+        seen.clear()
+        ours = wan_run(model, inputs, offload=offload)
+        if reentrant:
+            assert torch.equal(ours[0], reference[0])
+            for k in reference[1]:
+                torch.testing.assert_close(ours[1][k], reference[1][k], rtol=1e-6, atol=1e-5)
+        else:
+            assert_wan_identical(reference, ours)
+        calls = [m for m in seen if type(m) is wan_module._BlockCall]
+        assert len(calls) == TINY_WAN["num_layers"] and [c.block for c in calls] == list(model.blocks)
+        # what the callback saw: the block, by isinstance and by attribute
+        assert all(isinstance(c, WanTransformerBlock) and isinstance(c.attn1, WanAttention) for c in calls)
+        assert all(c.training and c.norm1 is c.block.norm1 for c in calls)
+        assert all(list(c.parameters()) == list(c.block.parameters()) for c in calls)
+        assert "training route" in repr(calls[0])
+
+
+def test_wan_stock_route_view_wraps_each_block_once():
+    """The stock route never mutates the model: diffusers' loop runs on a ``_StockRouteView`` whose checkpoint
+    callback hands the configured function one ``_BlockCall(block, stock=True)`` per block and passes an existing
+    wrapper through unchanged, so nested routes cannot stack wrappers."""
+    model = build_wan()
+    model.train()
+    calls = []
+    configured = lambda module, *args: calls.append(module) or checkpoint(module, *args, use_reentrant=False)  # noqa: E731
+    model.enable_gradient_checkpointing(configured)
+    view = wan_module._StockRouteView(model)
+    assert view.blocks is model.blocks and view.config is model.config and view.gradient_checkpointing
+    routed = view._gradient_checkpointing_func
+    assert routed is not configured and model._gradient_checkpointing_func is configured
+    block = model.blocks[0]
+    tokens, dim = 8, model.config.num_attention_heads * model.config.attention_head_dim
+    h = torch.randn(1, tokens, dim, requires_grad=True)
+    enc = torch.randn(1, 3, dim)
+    temb = torch.randn(1, 6, dim)
+    rot = model.rope(torch.randn(1, model.config.in_channels, 2, 4, 4))
+    routed(block, h, enc, temb, rot).sum().backward()
+    assert type(calls[0]) is wan_module._BlockCall and calls[0].block is block and calls[0].stock
+    inner = wan_module._BlockCall(block, stock=False)
+    routed(inner, h, enc, temb, rot)
+    assert calls[1] is inner and not calls[1].stock  # passed through: an explicit route is never re-wrapped
+    # without a configured callback the view installs the default for its own call only
+    del model._gradient_checkpointing_func
+    assert wan_module._StockRouteView(model)._gradient_checkpointing_func(block, h, enc, temb, rot).shape == h.shape
+    assert "_gradient_checkpointing_func" not in model.__dict__
+
+
+@pytest.mark.parametrize("outer", ["stock", "training"])
+def test_wan_nested_forward_from_a_hook_does_not_stack_wrappers(monkeypatch, outer):
+    """Astra sign-off P1, exact probe: a block pre-hook runs a nested, checkpointed (grad-enabled) stock-route forward
+    of the same model in the middle of an outer checkpointed forward, then the outer forward's backward runs. With
+    the stock route both outside and inside (``AITK_WAN_CUSTOM_LOOP=0`` for the whole test) the old code wrapped the
+    callback twice (``TypeError: unexpected keyword argument 'policy'``) in the forward. Now the model's callback is
+    never replaced, the nested forwards match the stock model, and the outer forward and its gradients match the
+    clean reference; the second case nests the stock forward inside a training-route forward.
+
+    The hook stays registered so the recompute repeats the nested forward: torch's non-reentrant checkpoint requires
+    the recompute to save the same tensors as the forward, so a *one-shot* hook doing grad-enabled work inside a
+    checkpointed block raises CheckpointError in backward on the stock diffusers model too (pinned below as parity);
+    a one-shot hook that runs its nested forward under no_grad (a monitoring hook) is also exact."""
+    model = build_wan()
+    model.train()
+    model.enable_gradient_checkpointing()
+    configured = model._gradient_checkpointing_func
+    inputs = wan_inputs(model)
+    reference = wan_run(stock_twin(model), inputs)
+    if outer == "stock":
+        monkeypatch.setenv("AITK_WAN_CUSTOM_LOOP", "0")
+    nested_out, callback_untouched, busy = [], [], []
+
+    def nested_stock_forward():
+        if busy:  # the nested forward runs block 1 too; nest one level only
+            return
+        busy.append(1)
+        callback_untouched.append(model.__dict__.get("_gradient_checkpointing_func") is configured)
+        previous = os.environ.get("AITK_WAN_STOCK_FORWARD")
+        os.environ["AITK_WAN_STOCK_FORWARD"] = "1"
+        try:
+            nested_out.append(model(**inputs)[0].detach())
+        finally:
+            if previous is None:
+                del os.environ["AITK_WAN_STOCK_FORWARD"]
+            else:
+                os.environ["AITK_WAN_STOCK_FORWARD"] = previous
+            busy.clear()
+        callback_untouched.append(model.__dict__.get("_gradient_checkpointing_func") is configured)
+
+    handle = model.blocks[1].register_forward_pre_hook(lambda m, args: nested_stock_forward())
+    try:
+        model.zero_grad(set_to_none=True)
+        model.activation_offloading = True
+        y = model(**inputs)[0]
+        assert callback_untouched == [True, True] and wan_module._stock_route_depth == 0
+        assert len(nested_out) == 1 and torch.equal(nested_out[0], reference[0])
+        wan_loss(y).backward()  # the recompute of block 1 runs the nested stock forward again
+        assert len(nested_out) == 2 and torch.equal(nested_out[1], reference[0]) and all(callback_untouched)
+    finally:
+        handle.remove()
+    grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+    assert_wan_identical(reference, (y.detach().clone(), grads))
+    assert model._gradient_checkpointing_func is configured and wan_module._stock_route_depth == 0
+    # a one-shot monitoring hook (nested forward under no_grad) is exact as well
+    nested_out.clear()
+    handles = []
+
+    def one_shot(m, args):
+        handles[0].remove()
+        with torch.no_grad():
+            nested_stock_forward()
+
+    handles.append(model.blocks[1].register_forward_pre_hook(one_shot))
+    model.zero_grad(set_to_none=True)
+    y = model(**inputs)[0]
+    wan_loss(y).backward()
+    grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+    assert len(nested_out) == 1 and torch.equal(nested_out[0], reference[0])
+    assert_wan_identical(reference, (y.detach().clone(), grads))
+    # parity on torch's contract: a one-shot hook doing grad-enabled work inside a checkpointed block changes what
+    # the recompute saves; the stock diffusers model raises the same CheckpointError in backward
+    from torch.utils.checkpoint import CheckpointError
+
+    for candidate in (model, stock_twin(model)):
+        handles.clear()
+
+        def grad_one_shot(m, args, candidate=candidate):
+            handles[0].remove()
+            candidate(**inputs)
+
+        handles.append(candidate.blocks[1].register_forward_pre_hook(grad_one_shot))
+        candidate.zero_grad(set_to_none=True)
+        y = candidate(**inputs)[0]
+        with pytest.raises(CheckpointError, match="different number of tensors"):
+            wan_loss(y).backward()
+        assert handles[0].id not in candidate.blocks[1]._forward_pre_hooks
 
 
 def test_wan_repeated_blocks_name_the_training_block(monkeypatch):
