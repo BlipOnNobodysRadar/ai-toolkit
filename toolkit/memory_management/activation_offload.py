@@ -172,14 +172,16 @@ class _Stash:
 
 
 def _h2d_copy(alias: torch.Tensor, host: torch.Tensor, stream, pinned: bool):
-    """Queue the host -> device copy into ``alias`` and return the event to wait on (None when it ran on the compute
-    stream). Split out so tests can inject a failure at the copy."""
+    """Queue the host -> device copy into ``alias`` and return the completion event to wait on.
+    Split out so tests can inject a failure at the copy."""
     if stream is not None:
         stream.wait_stream(torch.cuda.current_stream(alias.device))
         with torch.cuda.stream(stream):
             alias.copy_(host, non_blocking=True)
             return stream.record_event()
     alias.copy_(host, non_blocking=pinned)
+    if alias.is_cuda or pinned:
+        return torch.cuda.current_stream(alias.device).record_event()
     return None
 
 

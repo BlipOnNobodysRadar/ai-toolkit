@@ -1888,19 +1888,25 @@ def test_auxiliary_stream_unpack_waits_for_h2d_event_after_output_refill(monkeyp
         def __init__(self, name):
             self.name = name
 
+        def record_event(self):
+            ev = (self.name, len(waits))
+            recorded.append(ev)
+            return ev
+
         def wait_event(self, event):
             waits.append((self.name, event))
 
+    recorded = []
     stream_a = FakeStream("stream_a")
     stream_b = FakeStream("stream_b")
     active = [stream_a]
-    h2d_event = object()
 
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: active[0])
+    monkeypatch.setenv("AITK_ACT_OFFLOAD_STREAM", "0")
     monkeypatch.setattr(
-        offload_module,
-        "_h2d_copy",
-        lambda dst, src, stream, pinned: (dst.copy_(src), h2d_event)[1],
+        ActivationOffloader,
+        "_host_buffer",
+        lambda self, t: (torch.empty(t.shape, dtype=t.dtype, device="cpu"), True),
     )
 
     offloader = ActivationOffloader(prefetch=False)
@@ -1911,8 +1917,10 @@ def test_auxiliary_stream_unpack_waits_for_h2d_event_after_output_refill(monkeyp
     y = x * 2.0
     offloader.stash(boundary, y)
 
-    # First refill happens on stream A via the output gradient hook.
+    # First refill happens on stream A via the production compute-stream _h2d_copy (AITK_ACT_OFFLOAD_STREAM=0).
     offloader._on_output_grad(0)
+    assert len(recorded) == 1
+    h2d_event = recorded[0]
     assert waits == [("stream_a", h2d_event)]
     assert offloader._stashes[0].done is True
     assert offloader._stashes[0].storage is None and offloader._stashes[0].host is None
