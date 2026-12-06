@@ -143,7 +143,8 @@ class Boundary(torch.autograd.graph.saved_tensors_hooks):
                 return self.live.detach()
             if self._refill_saved is not None:
                 self._refill_saved()
-                self._refill_saved = None
+                if payload.is_cuda:
+                    payload.record_stream(torch.cuda.current_stream(payload.device))
         return payload
 
 
@@ -282,7 +283,9 @@ class ActivationOffloader:
 
         def refill_saved():
             if not stash.done:
-                self._refill(stash, synchronize=True)
+                self._refill(stash)
+            else:
+                self._wait_refill(stash)
 
         boundary._refill_saved = refill_saved
         boundary.live = None
@@ -325,21 +328,21 @@ class ActivationOffloader:
         # the caching host allocator records the copy's event before reusing the pinned block
         stash.host = None
 
-    def _refill(self, stash: _Stash, *, synchronize: bool = False) -> None:
-        if stash.done:
-            return
-        self._issue(stash)
+    def _wait_refill(self, stash: _Stash) -> None:
         if stash.event is not None:
             torch.cuda.current_stream(stash.device).wait_event(stash.event)
-        if synchronize and stash.device.type == "cuda":
-            # An auxiliary unpack can run on a different stream from the regular output hook.
-            torch.cuda.current_stream(stash.device).synchronize()
+
+    def _refill(self, stash: _Stash) -> None:
+        if stash.done:
+            self._wait_refill(stash)
+            return
+        self._issue(stash)
+        self._wait_refill(stash)
         stash.done = True
         # holding the storage past this point would keep the refilled input alive until the offloader dies (end of
         # backward) instead of until its own block's backward is done (the checkpoint frame releases it then)
         stash.storage = None
         stash.host = None
-        stash.event = None
 
     def _on_output_grad(self, index: int) -> None:
         self._refill(self._stashes[index])

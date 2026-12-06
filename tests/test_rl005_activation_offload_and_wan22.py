@@ -1876,3 +1876,49 @@ def test_portfolio_wan22_configs_parse_with_new_options(path):
     train["checkpoint_every_n"] = "2/3"
     tc = TrainConfig(**train)
     assert tc.gradient_checkpointing and tc.checkpoint_every_n == "2/3" and tc.batch_size == 1
+
+
+def test_auxiliary_stream_unpack_waits_for_h2d_event_after_output_refill(monkeypatch):
+    """After _on_output_grad refills on stream A, a subsequent unpack on stream B must still wait on the H2D event."""
+    from toolkit.memory_management import activation_offload as offload_module
+
+    waits = []
+
+    class FakeStream:
+        def __init__(self, name):
+            self.name = name
+
+        def wait_event(self, event):
+            waits.append((self.name, event))
+
+    stream_a = FakeStream("stream_a")
+    stream_b = FakeStream("stream_b")
+    active = [stream_a]
+    h2d_event = object()
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: active[0])
+    monkeypatch.setattr(
+        offload_module,
+        "_h2d_copy",
+        lambda dst, src, stream, pinned: (dst.copy_(src), h2d_event)[1],
+    )
+
+    offloader = ActivationOffloader(prefetch=False)
+    x = torch.randn(2, 4, requires_grad=True)
+    expected = x.detach().clone()
+    boundary = offloader.boundary(x)
+    packed = boundary._pack(x)
+    y = x * 2.0
+    offloader.stash(boundary, y)
+
+    # First refill happens on stream A via the output gradient hook.
+    offloader._on_output_grad(0)
+    assert waits == [("stream_a", h2d_event)]
+    assert offloader._stashes[0].done is True
+    assert offloader._stashes[0].storage is None and offloader._stashes[0].host is None
+
+    # A later unpack on auxiliary stream B must still wait on the recorded H2D completion event.
+    active[0] = stream_b
+    unpacked = boundary._unpack(packed)
+    assert torch.equal(unpacked, expected)
+    assert waits == [("stream_a", h2d_event), ("stream_b", h2d_event)]
