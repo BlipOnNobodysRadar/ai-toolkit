@@ -6,23 +6,46 @@ GPU: for a block loop that is one hidden-state tensor per block, all alive from 
 block's backward. On long video sequences that is the largest single VRAM cost that scales with tokens (Wan 2.2 14B:
 40 blocks x 5120 x bf16 = 0.39 MiB per token; MiniMax-H3: 50 blocks x 5376 x bf16 = 0.51 MiB per token).
 
-ActivationOffloader moves each block input to CPU RAM once the block's forward is done and frees its GPU storage;
-a hook on the block's output gradient refills it just before that block's backward recompute. The tensor object
-itself never changes (same shape, strides, version counter), so torch.utils.checkpoint (non-reentrant) unpacks it
-as if nothing happened and the math is bit-identical. Gradients never pass through the CPU (musubi-tuner's
-``create_cpu_offloading_wrapper`` instead returns CPU outputs from the checkpointed function, so every boundary
-gradient round-trips through pageable host memory; this design does one D2H in forward and one H2D in backward).
+Design (Dec 2026, after the Astra 6.2 re-audit): the checkpoint never saves the real block input. For every
+checkpointed block the offloader allocates a *private* tensor of the input's shape (``ActivationOffloader.boundary``)
+and that private tensor is what the checkpoint call receives and saves for its recompute; the block itself runs on
+the real input in the forward (``Boundary.resolve`` swaps it in) and on the private copy in the replay. Once the
+block's forward is done (``stash``) the real input is copied to CPU RAM straight from the live tensor, the private
+tensor's storage is freed, and a hook on the block's output gradient refills it right before that block's backward
+recompute. Gradients never pass through the CPU (musubi-tuner's ``create_cpu_offloading_wrapper`` instead returns
+CPU outputs from the checkpointed function, so every boundary gradient round-trips through pageable host memory;
+this design does one D2H in forward and one H2D in backward) and the math is bit-identical: the replay sees the same
+values, shape, strides and dtype.
+
+Why a private copy: the real block input is also the previous block's output, and *anyone* may hold a reference to
+that object (a forward hook on the producing block, a pre-hook on a submodule of the consuming block that sees the
+same object because ``x.float()`` is a no-op on fp32, a hook that removed itself after keeping the tensor, a detached
+alias, the caller's own variable). No ownership check can establish that nobody does, so the offloader simply never
+touches a storage it did not allocate itself. The private tensor is only ever handed to the checkpoint call and to
+the replay, after it has been refilled, and its storage is never resized again, so nothing that observes it can be
+left with an emptied tensor. The real input is released by ordinary reference counting as soon as the loop moves to
+the next block (the checkpoint does not hold it; ``Boundary.live`` is cleared by ``stash``), so the VRAM saving is the
+same as before and does not depend on the input being fresh, contiguous or resizable (CUDA Graph replay outputs,
+views and aliases are all fine as inputs now).
+
+The private tensor is produced by a differentiable identity (``_PrivateInput``): a non-reentrant checkpoint ignores
+it for gradients (the forward ran on the real input, so the graph connects to that), while a reentrant checkpoint
+(``use_reentrant=True``) differentiates its saved inputs and that gradient is routed to the real input through the
+identity's backward. Both callback styles are therefore exact. The private tensor stays allocated (uninitialised)
+while its block runs, so a checkpoint callback that touches ``hidden_states`` before calling the module (a clone, a
+cast) keeps working; that is one block input of transient device memory, recycled by the caching allocator block
+after block, against the N block inputs the offloading removes.
 
 Streams (CUDA only; CPU runs everything synchronously and is what the unit tests exercise):
   - D2H: a dedicated side stream waits for the compute stream (the block's kernels that read the input are done),
-    copies into a pinned buffer, and the input's storage is ``record_stream``-ed to the side stream before it is
-    freed, so the caching allocator does not hand the bytes to a compute-stream allocation while the copy is still
-    reading them. The next block's forward is not stalled by the copy.
-  - H2D: the refill reallocates the storage on the compute stream (the autograd engine runs the hook on the node's
-    stream), ``record_stream``-s the destination to the side stream *before* any copy is queued (so an exception
-    between the copy and its event can never expose half-written bytes to reuse), the side stream waits for the
-    compute stream (earlier compute kernels that may have used those bytes are done), copies from the pinned buffer,
-    records an event, and the compute stream waits on that event before the recompute reads the input.
+    copies the live input into a pinned buffer, and the live input is ``record_stream``-ed to the side stream, so
+    the caching allocator does not hand its bytes to a compute-stream allocation while the copy is still reading them
+    once the loop drops the last reference. The next block's forward is not stalled by the copy.
+  - H2D: the refill reallocates the private storage on the compute stream (the autograd engine runs the hook on the
+    node's stream), ``record_stream``-s the destination to the side stream *before* any copy is queued (so an
+    exception between the copy and its event can never expose half-written bytes to reuse), the side stream waits for
+    the compute stream (earlier compute kernels that may have used those bytes are done), copies from the pinned
+    buffer, records an event, and the compute stream waits on that event before the recompute reads the input.
   - The stream a stash uses is chosen at forward time and stored in the stash; backward never re-reads the
     environment, so flipping ``AITK_ACT_OFFLOAD_STREAM`` between the two passes cannot break the D2H -> H2D ordering
     (both copies run on the one stream the stash recorded).
@@ -32,123 +55,80 @@ Streams (CUDA only; CPU runs everything synchronously and is what the unit tests
   a buffer, so they are dropped right after the copy is queued. ``AITK_ACT_OFFLOAD_STREAM=0`` forces both copies onto
   the compute stream (the pre-Dec-2026 behaviour; no overlap, same math).
 
-Ownership (storage safety; fails closed): an input is offloaded only when
-  - it is a fresh tensor: no view base, contiguous, offset 0, storage sized exactly to the tensor, and
-  - its storage is resizable (CUDA Graph Trees hands replay outputs out on raw-pointer storages that are not;
-    ``torch.from_numpy`` is the CPU analogue), and
-  - torch exposes ``torch._C._storage_Use_Count`` and it reports exactly two references (the tensor and the handle
-    taken here), which rules out the structurally invisible full-size aliases ``x.detach()`` / ``x.view_as(x)``.
-    Without the use count nothing is offloaded: a detached alias would otherwise keep its shape and lose its bytes.
-  - no module hook can have kept a reference to the boundary tensor: a forward hook on the producing block sees the
-    very tensor object the next block's checkpoint saves (a second Python reference to the same object does not show
-    in the storage use count), so a boundary whose producer has forward/backward hooks, whose consumer has pre/backward
-    hooks, or that runs under global module hooks is left on the device (``stash(..., producer=, consumer=)``).
-Frozen block ranges and inference are never offloaded (the block output does not require grad). Skipped inputs are
-counted per reason and logged once.
+Frozen block ranges and inference are never offloaded (the block output does not require grad, so nothing will ever
+replay: the private tensor is released and no host copy is made).
 
 Refill safety: a stash is marked issued only after its storage is reallocated, the copy is queued and its event
 recorded; on any failure the storage is released again, the host copy is kept and the stash stays retryable, so a
-later hook either re-runs the refill cleanly or raises again instead of handing the recompute stale bytes.
+later hook either re-runs the refill cleanly or raises again instead of handing the recompute stale bytes. The refill
+writes through an alias with its own version counter, so the saved tensor's version (checked when the checkpoint
+unpacks it) is untouched.
 
-Compile: compatible with regional ``block_compile`` (toolkit/regional_compile.py). ``stash`` runs in the eager loop
-between checkpoint calls, the compiled block's saved tensors go through the checkpoint pack hooks like any other,
-Dynamo guards do not cover storage size, and the refilled input passes the same guards on recompute. Regional
-compile must not wrap offloaded regions in CUDA graphs (``reduce-overhead`` / ``max-autotune``): the trainer passes
-``cudagraphs=False`` when offloading is on, which keeps Inductor fusion and drops only the graph capture. Whole-model
-``torch.compile`` would trace ``stash`` itself and cannot; ModelConfig refuses that combination.
+Compile: compatible with regional ``block_compile`` (toolkit/regional_compile.py). ``boundary``/``stash`` run in the
+eager loop between checkpoint calls, the compiled block's saved tensors go through the checkpoint pack hooks like any
+other, and the refilled private input passes the same guards on recompute. The trainer still compiles offloaded
+regions without CUDA Graph capture (``cudagraphs=False``), which keeps Inductor fusion and drops only the graph
+capture. Whole-model ``torch.compile`` would trace the offloader itself and cannot; ModelConfig refuses that
+combination.
 
-Limits: relies on torch.utils.checkpoint (non-reentrant) keeping the saved input as the same tensor object (true in
-torch 2.13; version-sensitive). With retain_graph=True the refilled inputs stay alive with the retained graph, so
-the saving only holds until the first backward.
+Usage, for a sequential block loop::
+
+    offloader = ActivationOffloader()
+    for block in blocks:
+        boundary = offloader.boundary(x)                       # x: this block's input
+        out = checkpoint(boundary.wrap(block), boundary.saved, *rest, use_reentrant=False)
+        offloader.stash(boundary, out)                         # D2H, free the private storage, hook the refill
+        x = out
 """
 
 import os
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 import torch
-import torch.nn.modules.module as _module
 
 from toolkit.print import print_acc
 
 
-_storage_use_count = getattr(torch._C, "_storage_Use_Count", None)
-
 # auto | 1 | 0: use a side CUDA stream for the copies (0 = everything on the compute stream)
 _STREAM_ENV = "AITK_ACT_OFFLOAD_STREAM"
 
-_GLOBAL_HOOK_DICTS = (
-    "_global_forward_hooks",
-    "_global_forward_pre_hooks",
-    "_global_backward_hooks",
-    "_global_backward_pre_hooks",
-)
+
+class _PrivateInput(torch.autograd.Function):
+    """A fresh, uninitialised tensor shaped like ``x`` that the offloader owns outright; differentiable so a reentrant
+    checkpoint's gradient for it reaches ``x``. Its bytes are never read before the refill writes them."""
+
+    @staticmethod
+    def forward(ctx, x):
+        return torch.empty_like(x)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad
 
 
-def unsupported_reason() -> Optional[str]:
-    """Why offloading cannot run on this torch build (None when it can)."""
-    if _storage_use_count is None:
-        return "torch._C._storage_Use_Count is unavailable, so a full-size alias of a block input cannot be ruled out"
-    return None
+class Boundary:
+    """One checkpointed block input. ``saved`` is the private tensor the checkpoint call must receive (and will save
+    for its recompute); ``live`` is the real input, present only during the block's forward. ``resolve`` returns the
+    tensor the block should run on: the live input while it is set, the (refilled) private copy in a replay."""
 
+    __slots__ = ("live", "saved")
 
-def owns_whole_storage(t: torch.Tensor) -> bool:
-    """True when ``t`` is a fresh tensor on a resizable storage sized exactly to it and nothing else references that
-    storage, so freeing it frees ``t`` and nothing else, and refilling it restores ``t`` exactly. Views are rejected
-    structurally; a full-size alias (``x.view_as(x)``, ``x.detach()``) can only be ruled out through the storage's
-    reference count (``t``'s own reference plus the handle taken here), so without that API the answer is False."""
-    if not isinstance(t, torch.Tensor):
-        return False
-    if t.is_sparse or t._base is not None or not t.is_contiguous() or t.storage_offset() != 0:
-        return False
-    try:
-        storage = t.untyped_storage()
-    except (RuntimeError, NotImplementedError):
-        return False
-    nbytes = t.numel() * t.element_size()
-    if nbytes == 0 or storage.nbytes() != nbytes:
-        return False
-    try:
-        if not storage.resizable():
-            # CUDA Graph Trees replay outputs, from_numpy, from_file: resize_ would raise on these
-            return False
-    except (RuntimeError, NotImplementedError):
-        return False
-    if _storage_use_count is None:
-        return False
-    return _storage_use_count(storage._cdata) == 2
+    def __init__(self, block_input: torch.Tensor):
+        self.live = block_input
+        self.saved = _PrivateInput.apply(block_input)
 
+    def resolve(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        live = self.live
+        return hidden_states if live is None else live
 
-# kept for callers of the pre-Dec-2026 name
-_owns_whole_storage = owns_whole_storage
+    def wrap(self, fn):
+        """``fn`` with its first argument routed through ``resolve`` (for loops that call torch.utils.checkpoint
+        directly; models with their own per-call wrapper call ``resolve`` themselves)."""
 
+        def run(hidden_states, *args, **kwargs):
+            return fn(self.resolve(hidden_states), *args, **kwargs)
 
-def boundary_escapes(producer: Optional[torch.nn.Module], consumer: Optional[torch.nn.Module]) -> bool:
-    """True when a module hook may hold a reference to the tensor that flows from ``producer``'s output into
-    ``consumer``'s input: forward (and full backward) hooks on the producer see the output object, forward pre-hooks
-    and forward hooks (their ``args``) and full backward hooks on the consumer see the input object, and global
-    module hooks see both."""
-    if any(len(getattr(_module, name, ())) for name in _GLOBAL_HOOK_DICTS):
-        return True
-    if producer is not None and (producer._forward_hooks or producer._backward_hooks or producer._backward_pre_hooks):
-        return True
-    if consumer is not None and (
-        consumer._forward_pre_hooks
-        or consumer._forward_hooks
-        or consumer._backward_hooks
-        or consumer._backward_pre_hooks
-    ):
-        return True
-    return False
-
-
-def fresh_block_input(t: torch.Tensor) -> torch.Tensor:
-    """``t`` when it can be offloaded as is, else a fresh contiguous copy. Block loops call this on the first block's
-    input, which is usually a view (a Linear over a 3-D input returns a view of its matmul output; a patchify ends in
-    a transpose); every later block input is the previous block's fresh output. Values are unchanged. When the build
-    cannot offload at all the copy is pointless and ``t`` is returned."""
-    if _storage_use_count is None or owns_whole_storage(t):
-        return t
-    return t.clone(memory_format=torch.contiguous_format)
+        return run
 
 
 class _Stash:
@@ -187,10 +167,9 @@ def _h2d_copy(alias: torch.Tensor, host: torch.Tensor, stream, pinned: bool):
 
 
 class ActivationOffloader:
-    """One instance per forward pass of a block loop. Call ``stash(block_input, block_output, producer, consumer)``
-    after each checkpointed block; ``block_input`` must not be read again in that forward pass. Backward is expected
-    to visit the blocks in reverse stash order (a sequential block loop); any other order is still correct, only the
-    prefetch stops overlapping."""
+    """One instance per forward pass of a block loop. ``boundary(block_input)`` before each checkpointed block,
+    ``stash(boundary, block_output)`` after it. Backward is expected to visit the blocks in reverse stash order (a
+    sequential block loop); any other order is still correct, only the prefetch stops overlapping."""
 
     _logged = False
     _warned_pin = False
@@ -198,8 +177,6 @@ class ActivationOffloader:
 
     def __init__(self, prefetch: bool = True):
         self.num_offloaded = 0
-        self.num_skipped = 0
-        self.skipped_by_reason: Dict[str, int] = {}
         self.bytes_offloaded = 0
         self.prefetch = prefetch
         self._stashes: List[_Stash] = []
@@ -232,52 +209,48 @@ class ActivationOffloader:
                     )
         return torch.empty(t.shape, dtype=t.dtype, device="cpu"), False
 
-    def _skip(self, reason: str) -> None:
-        self.num_skipped += 1
-        self.skipped_by_reason[reason] = self.skipped_by_reason.get(reason, 0) + 1
-
     # ------------------------------------------------------------------ forward side
-    def stash(
-        self,
-        block_input: torch.Tensor,
-        block_output: torch.Tensor,
-        producer: Optional[torch.nn.Module] = None,
-        consumer: Optional[torch.nn.Module] = None,
-    ) -> None:
+    def boundary(self, block_input: torch.Tensor) -> Boundary:
+        """The private stand-in for ``block_input``; pass ``boundary.saved`` to the checkpoint call and run the block
+        through ``boundary.resolve`` / ``boundary.wrap``."""
+        if not isinstance(block_input, torch.Tensor):
+            raise TypeError(f"activation offloading: block input must be a tensor, got {type(block_input).__name__}")
+        return Boundary(block_input)
+
+    def stash(self, boundary: Boundary, block_output: torch.Tensor) -> None:
+        """Called right after the checkpointed block ran on ``boundary``. Copies the live input to host, frees the
+        private tensor's storage and arranges the refill on the block output's gradient. When nothing will replay
+        (the output does not require grad: frozen range or inference) the private tensor is just released."""
+        if not isinstance(boundary, Boundary):
+            raise TypeError("activation offloading: stash() takes the Boundary returned by boundary()")
+        x = boundary.live
+        boundary.live = None  # the checkpoint holds the boundary through its wrapper; the real input must not stay with it
+        saved = boundary.saved
+        storage = saved.untyped_storage()
         if not (
             torch.is_grad_enabled()
             and isinstance(block_output, torch.Tensor)
             and block_output.requires_grad
-            and isinstance(block_input, torch.Tensor)
+            and x is not None
         ):
+            storage.resize_(0)
             return
-        if _storage_use_count is None:
-            self._skip("use count unavailable")
-            return
-        if boundary_escapes(producer, consumer):
-            # a hook may hold this very tensor object; resizing its storage would empty the hook's copy
-            self._skip("module hooks on the block boundary")
-            return
-        if not owns_whole_storage(block_input):
-            self._skip("not sole owner of a resizable storage")
-            return
-        x = block_input
         host, pinned = self._host_buffer(x)
         side = self._side_stream(x.device) if pinned else None
         if side is not None:
             side.wait_stream(torch.cuda.current_stream(x.device))
             with torch.cuda.stream(side):
                 host.copy_(x.detach(), non_blocking=True)
-            # the storage is freed below; keep the allocator from recycling it under the copy
+            # the loop drops x next; keep the allocator from recycling its bytes under the copy
             x.record_stream(side)
         else:
             host.copy_(x.detach(), non_blocking=pinned)
+        del x
 
-        storage = x.untyped_storage()
         nbytes = storage.nbytes()
         storage.resize_(0)
 
-        stash = _Stash(storage, host, pinned, nbytes, x.dtype, x.device, x.size(), x.stride(), side)
+        stash = _Stash(storage, host, pinned, nbytes, saved.dtype, saved.device, saved.size(), saved.stride(), side)
         index = len(self._stashes)
         self._stashes.append(stash)
 
@@ -349,21 +322,14 @@ class ActivationOffloader:
         return sum(1 for s in self._stashes if not s.done)
 
     def log_once(self) -> None:
-        if (self.num_offloaded or self.num_skipped) and not ActivationOffloader._logged:
+        if self.num_offloaded and not ActivationOffloader._logged:
             ActivationOffloader._logged = True
-            if self._stashes:
-                path = (
-                    "side stream, double buffered" if self._stashes[0].stream is not None and self.prefetch
-                    else "side stream" if self._stashes[0].stream is not None
-                    else "compute stream"
-                )
-            else:
-                path = "nothing offloaded"
-            skipped = ""
-            if self.num_skipped:
-                reasons = ", ".join(f"{n} {why}" for why, n in self.skipped_by_reason.items())
-                skipped = f"; {self.num_skipped} skipped ({reasons})"
+            path = (
+                "side stream, double buffered" if self._stashes[0].stream is not None and self.prefetch
+                else "side stream" if self._stashes[0].stream is not None
+                else "compute stream"
+            )
             print_acc(
                 f"activation offloading: {self.num_offloaded} block inputs, "
-                f"{self.bytes_offloaded / 2**30:.2f} GiB per forward kept in CPU RAM ({path}){skipped}"
+                f"{self.bytes_offloaded / 2**30:.2f} GiB per forward kept in CPU RAM ({path})"
             )

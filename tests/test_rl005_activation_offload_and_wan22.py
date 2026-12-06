@@ -10,6 +10,7 @@ import copy
 import gc
 import inspect
 import os
+import types
 import weakref
 from types import SimpleNamespace
 
@@ -23,12 +24,7 @@ from diffusers.models.transformers.transformer_wan import WanAttnProcessor, WanT
 
 from toolkit.checkpoint_schedule import checkpoint_block, checkpoint_ratio
 from toolkit.memory_management import activation_offload as ao
-from toolkit.memory_management.activation_offload import (
-    ActivationOffloader,
-    boundary_escapes,
-    fresh_block_input,
-    owns_whole_storage,
-)
+from toolkit.memory_management.activation_offload import ActivationOffloader, Boundary
 from toolkit.models.v2.diffusion_models import wan as wan_module
 from toolkit.models.v2.diffusion_models.wan import (
     DiffusersWanTransformer3DModel,
@@ -74,18 +70,17 @@ class ToyStack(nn.Module):
         ratio = checkpoint_ratio(self.checkpoint_every_n) if checkpointing else None
         offloader = ActivationOffloader(prefetch=self.prefetch) if checkpointing and self.activation_offloading else None
         self.last_offloader = offloader
-        if offloader is not None:
-            x = fresh_block_input(x)
-        previous = None
         for index, block in enumerate(self.blocks):
             if checkpointing and checkpoint_block(index, ratio):
-                out = checkpoint(block, x, scale, use_reentrant=False)
-                if offloader is not None:
-                    offloader.stash(x, out, producer=previous, consumer=block)
+                if offloader is None:
+                    out = checkpoint(block, x, scale, use_reentrant=False)
+                else:
+                    boundary = offloader.boundary(x)
+                    out = checkpoint(boundary.wrap(block), boundary.saved, scale, use_reentrant=False)
+                    offloader.stash(boundary, out)
                 x = out
             else:
                 x = block(x, scale)
-            previous = block
         return self.head(x)
 
 
@@ -125,6 +120,11 @@ def build_stack(**kw):
     return ToyStack(**kw)
 
 
+def full_bytes(t):
+    """True when ``t``'s storage still holds every byte of ``t``."""
+    return t.untyped_storage().nbytes() == t.numel() * t.element_size()
+
+
 @pytest.fixture
 def host_log(monkeypatch):
     """Weak references to every host buffer the offloader allocates (so lifetimes can be checked)."""
@@ -140,6 +140,20 @@ def host_log(monkeypatch):
     return refs
 
 
+@pytest.fixture
+def boundary_log(monkeypatch):
+    """Weak references to (live input, private saved tensor) of every stashed boundary, in order."""
+    refs = []
+    orig = ActivationOffloader.stash
+
+    def recording(self, boundary, block_output):
+        refs.append((weakref.ref(boundary.live), weakref.ref(boundary.saved)))
+        orig(self, boundary, block_output)
+
+    monkeypatch.setattr(ActivationOffloader, "stash", recording)
+    return refs
+
+
 @pytest.mark.parametrize("prefetch", [True, False], ids=["double-buffered", "serial"])
 def test_stack_offload_matches_plain(prefetch, host_log):
     model = build_stack()
@@ -150,27 +164,16 @@ def test_stack_offload_matches_plain(prefetch, host_log):
     offloaded = run_stack(model, batches, offload=True)
     assert_identical(plain, offloaded)
     off = model.last_offloader
-    assert off.num_offloaded == len(model.blocks) and off.num_skipped == 0
+    assert off.num_offloaded == len(model.blocks)
     assert off.pending == 0 and all(s.done and s.storage is None and s.host is None for s in off._stashes)
     gc.collect()
     assert all(r() is None for r in host_log)  # every host buffer released once its refill ran
 
 
-def test_fresh_block_input_copies_views_only():
-    base = torch.randn(4, 8)
-    assert owns_whole_storage(base) and fresh_block_input(base) is base
-    view = base[:, :4]
-    assert not owns_whole_storage(view)
-    assert not owns_whole_storage(base)  # a live view shares the storage: no longer the sole owner
-    fresh = fresh_block_input(view)
-    assert fresh is not view and owns_whole_storage(fresh) and torch.equal(fresh, view)
-    del view
-    assert owns_whole_storage(base)
-
-
 def test_frozen_prefix_blocks_are_not_offloaded():
     """LoRA-style: the first blocks have no trainable parameters and their inputs carry no grad, so their outputs do
-    not require grad and nothing is stashed for them; the trainable tail is offloaded and the math is unchanged."""
+    not require grad, nothing will ever replay, and no host copy is made for them (the private tensor is released);
+    the trainable tail is offloaded and the math is unchanged."""
     model = build_stack(layers=6)
     for block in list(model.blocks)[:3]:
         block.requires_grad_(False)
@@ -179,7 +182,7 @@ def test_frozen_prefix_blocks_are_not_offloaded():
     plain = run_stack(model, batches, offload=False)
     offloaded = run_stack(model, batches, offload=True)
     assert_identical(plain, offloaded)
-    assert model.last_offloader.num_offloaded == 3 and model.last_offloader.num_skipped == 0
+    assert model.last_offloader.num_offloaded == 3
 
 
 def test_gradient_accumulation_and_retain_graph():
@@ -265,176 +268,221 @@ def test_refill_and_prefetch_order(monkeypatch):
     assert refilled == [4, 3, 2, 1, 0] and issued == [4, 3, 2, 1, 0]
 
 
-def test_refilled_inputs_live_block_by_block(monkeypatch):
-    """At each refill at most two block inputs hold memory (the one just refilled and the prefetched one), and none
-    after backward: the offloader never pins a refilled input past its block's backward."""
-    refs, alive_at_refill = [], []
-    orig = ActivationOffloader.stash
-
-    def recording(self, block_input, block_output, *args, **kwargs):
-        before = self.num_offloaded
-        orig(self, block_input, block_output, *args, **kwargs)
-        if self.num_offloaded > before:
-            refs.append(weakref.ref(block_input))
-
-            def count(_grad):  # registered after the refill hook on the same tensor, so it runs right after it
-                alive_at_refill.append(
-                    sum(1 for r in refs if r() is not None and r().untyped_storage().nbytes() > 0))
-
-            block_output.register_hook(count)
-
-    monkeypatch.setattr(ActivationOffloader, "stash", recording)
+def test_refilled_inputs_live_block_by_block(boundary_log):
+    """At each refill at most two private block inputs hold memory (the one just refilled and the prefetched one), and
+    none after backward: the offloader never pins a refilled input past its block's backward (the checkpoint frame
+    owns the private tensor and releases it with the block's saved tensors)."""
+    alive_at_refill = []
     model = build_stack(layers=6)
     model.activation_offloading = True
     x, scale = toy_inputs()
-    y = model(x, scale)
-    assert len(refs) == 6 and all(r() is None or r().untyped_storage().nbytes() == 0 for r in refs)
+    saved = []
+    orig = ActivationOffloader.stash
+
+    def counting(self, boundary, block_output):
+        saved.append(weakref.ref(boundary.saved))
+        orig(self, boundary, block_output)
+
+        def count(_grad):  # registered after the refill hook on the same tensor, so it runs right after it
+            alive_at_refill.append(sum(1 for r in saved if r() is not None and r().untyped_storage().nbytes() > 0))
+
+        block_output.register_hook(count)
+
+    ActivationOffloader.stash = counting
+    try:
+        y = model(x, scale)
+    finally:
+        ActivationOffloader.stash = orig
+    assert len(saved) == 6 and all(r() is not None and r().untyped_storage().nbytes() == 0 for r in saved)
     y.sum().backward()
     assert len(alive_at_refill) == 6 and max(alive_at_refill) <= 2, alive_at_refill
     del y
     gc.collect()
-    assert all(r() is None or r().untyped_storage().nbytes() == 0 for r in refs)
+    assert all(r() is None or r().untyped_storage().nbytes() == 0 for r in saved)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Astra 6.2 P0 (review + re-audit): storage safety. The offloader never resizes a storage it did not allocate.
+# ---------------------------------------------------------------------------------------------------------------
+def test_live_inputs_are_freed_once_the_loop_moves_on(boundary_log):
+    """The memory saving: after the forward every real block input is gone (nothing holds it: the checkpoint saved
+    the private tensor, whose storage is empty), so the device memory is back in the allocator without any storage
+    having been resized under a possible holder. After backward the private tensors are released with their frames."""
+    model = build_stack(layers=5)
+    model.activation_offloading = True
+    x, scale = toy_inputs()
+    y = model(x, scale)
+    gc.collect()
+    assert len(boundary_log) == 5
+    assert all(live() is None for live, _ in boundary_log)
+    assert all(saved() is not None and saved().untyped_storage().nbytes() == 0 for _, saved in boundary_log)
+    plain = run_stack(build_stack(layers=5), [(x, scale)], offload=False)
+    (y * torch.linspace(-1, 1, y.shape[-1])).sum().backward()
+    grads = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+    assert_identical(plain, ([y.detach().clone()], grads))
+    del y
+    gc.collect()
+    assert all(saved() is None for _, saved in boundary_log)
 
 
 @pytest.mark.parametrize("make", [
-    lambda b: b[:, :4], lambda b: b.view_as(b), lambda b: b.detach(), lambda b: b.transpose(0, 1),
+    lambda b: b, lambda b: b[:, :4], lambda b: b.view_as(b), lambda b: b.detach(), lambda b: b.transpose(0, 1),
     lambda b: b[None].expand(2, *b.shape), lambda b: b.flatten(0, 1),
-], ids=["slice", "full-size-alias", "detached-alias", "transposed", "expanded", "flattened-view"])
-def test_ownership_rejects_views_and_aliases(make):
-    base = torch.randn(4, 8)
-    assert not owns_whole_storage(make(base))
-    assert owns_whole_storage(base) and owns_whole_storage(base.contiguous().clone())
-    assert not owns_whole_storage(torch.empty(0)) and not owns_whole_storage("not a tensor")
+], ids=["fresh", "slice", "full-size-alias", "detached-alias", "transposed", "expanded", "flattened-view"])
+def test_any_block_input_is_offloaded_and_its_base_untouched(make):
+    """Views, aliases and non-contiguous inputs all offload (through the private copy); the base tensor and the alias
+    keep every byte and their values, and the gradient equals the plain computation."""
+    base = (torch.randn(2, 4, 8) * 1).requires_grad_(True)
+    base_before = base.detach().clone()
+    base_bytes = base.untyped_storage().nbytes()
+    view = make(base)
+    view_before = view.detach().clone()
+    w = torch.ones(view.shape[-1], requires_grad=True)
+    plain = (view * w).sum(dim=-1, keepdim=True)
+    (plain * torch.arange(plain.numel(), dtype=plain.dtype).view_as(plain)).sum().backward()
+    ref_grads = None if base.grad is None else base.grad.clone(), w.grad.clone()  # a detached alias feeds no grad back
+    base.grad = w.grad = None
+    off = ActivationOffloader()
+    boundary = off.boundary(view)
+    out = checkpoint(boundary.wrap(lambda v, w: (v * w).sum(dim=-1, keepdim=True)), boundary.saved, w, use_reentrant=False)
+    off.stash(boundary, out)
+    assert off.num_offloaded == 1 and boundary.live is None
+    assert boundary.saved.untyped_storage().nbytes() == 0 and boundary.saved.shape == view.shape
+    assert full_bytes(base) and torch.equal(base.detach(), base_before)
+    assert view.untyped_storage().nbytes() == base_bytes and torch.equal(view.detach(), view_before)
+    assert torch.equal(out, plain)
+    (out * torch.arange(out.numel(), dtype=out.dtype).view_as(out)).sum().backward()
+    assert (base.grad is None) == (ref_grads[0] is None)
+    if ref_grads[0] is not None:
+        assert torch.equal(base.grad, ref_grads[0])
+    assert torch.equal(w.grad, ref_grads[1])
+    assert off.pending == 0 and torch.equal(boundary.saved.detach(), view_before)  # refilled, never resized again
 
 
-# ---------------------------------------------------------------------------------------------------------------
-# Astra 6.2 P0: storage safety
-# ---------------------------------------------------------------------------------------------------------------
 def test_detached_alias_keeps_its_bytes_when_stashed():
-    """P0-1 (a): an alias sharing the input's storage is structurally invisible; the use count sees it and the stash
-    is skipped, so the alias is never emptied."""
-    x = torch.randn(3, 4, requires_grad=True) * 1.0
+    """P0-1 (a): an alias sharing the input's storage is structurally invisible; it is simply never touched now (and
+    the input is still offloaded, where the old sole-owner check had to skip it)."""
+    leaf = torch.randn(3, 4, requires_grad=True)
+    x = leaf * 1.0  # a non-leaf, like a block input
     alias = x.detach()
     before = alias.clone()
     off = ActivationOffloader()
-    off.stash(x, x * 2)
-    assert off.num_offloaded == 0
-    assert off.skipped_by_reason == {"not sole owner of a resizable storage": 1}
-    assert alias.untyped_storage().nbytes() == alias.numel() * alias.element_size()
-    assert torch.equal(alias, before)
+    boundary = off.boundary(x)
+    out = checkpoint(boundary.wrap(lambda t: t * 2), boundary.saved, use_reentrant=False)
+    off.stash(boundary, out)
+    assert off.num_offloaded == 1
+    assert full_bytes(alias) and torch.equal(alias, before) and full_bytes(x)
+    out.sum().backward()
+    assert torch.equal(leaf.grad, torch.full_like(leaf, 2.0)) and full_bytes(alias) and torch.equal(alias, before)
 
 
-def test_without_use_count_offloading_fails_closed(monkeypatch):
-    """P0-1 (a): with torch._C._storage_Use_Count missing nothing is offloaded (the pre-fix structural fallback let a
-    detached alias lose its storage), the math is untouched and the skip is counted with its reason."""
-    monkeypatch.setattr(ao, "_storage_use_count", None)
-    base = torch.randn(4, 8)
-    assert ao.unsupported_reason() is not None
-    assert not owns_whole_storage(base) and not owns_whole_storage(base.detach()) and not owns_whole_storage(base[:, :4])
-    assert fresh_block_input(base) is base and fresh_block_input(base[:, :4]) is not base  # no pointless copy
-    alias = base.detach()
-    model = build_stack()
-    batches = [toy_inputs()]
-    plain = run_stack(model, batches, offload=False)
-    offloaded = run_stack(model, batches, offload=True)
-    assert_identical(plain, offloaded)
-    off = model.last_offloader
-    assert off.num_offloaded == 0 and off.skipped_by_reason == {"use count unavailable": len(model.blocks)}
-    assert alias.untyped_storage().nbytes() == 128
-    ActivationOffloader._logged = False
-    off.log_once()  # the one-line log names the reason
+def test_non_resizable_input_is_offloaded_through_the_private_copy():
+    """P0-2: CUDA Graph Trees hands replay outputs out on storages that cannot be resized (torch.from_numpy is the CPU
+    analogue). The old code had to skip them; now the input is never resized at all, so it offloads like any other."""
+    x = torch.from_numpy(np.ones((3, 4), dtype=np.float32)).requires_grad_()
+    assert not x.untyped_storage().resizable()
+    off = ActivationOffloader()
+    boundary = off.boundary(x)
+    assert boundary.saved.untyped_storage().resizable()
+    out = checkpoint(boundary.wrap(lambda t: t.sin()), boundary.saved, use_reentrant=False)
+    off.stash(boundary, out)
+    assert off.num_offloaded == 1 and x.untyped_storage().nbytes() == 48
+    out.sum().backward()
+    assert torch.equal(x.grad, torch.cos(torch.ones(3, 4))) and off.pending == 0
 
 
 def _global_forward_hook(kept):
     return nn.modules.module.register_module_forward_hook(lambda m, args, out: kept.append(out) if isinstance(m, ToyBlock) else None)
 
 
-@pytest.mark.parametrize("where", ["producer-forward-hook", "consumer-pre-hook", "consumer-forward-hook-args", "global-forward-hook"])
-def test_hook_visible_boundaries_stay_on_device(where, host_log):
-    """P0-1 (b): a module hook that keeps the exact boundary tensor (block 2's output = block 3's saved input) must
-    never see it emptied: after the forward, after the backward, and when the graph is dropped without a backward.
-    That boundary is left on the device (counted, with its reason); every other boundary still offloads and the math
-    is unchanged. A full-size alias check cannot catch this (same tensor object), so the hooks are inspected."""
+HOOK_CASES = [
+    "producer-forward-hook", "consumer-pre-hook", "consumer-forward-hook-args", "global-forward-hook",
+    "one-shot-producer-hook", "nested-submodule-pre-hook",
+]
+
+
+def _register_hook(model, where, kept):
+    """A hook that keeps the exact boundary tensor (block 2's output = block 3's saved input, or the input norm sees)."""
+    if where == "producer-forward-hook":
+        return model.blocks[2].register_forward_hook(lambda m, args, out: kept.append(out))
+    if where == "consumer-pre-hook":
+        return model.blocks[3].register_forward_pre_hook(lambda m, args: kept.append(args[0]))
+    if where == "consumer-forward-hook-args":
+        return model.blocks[3].register_forward_hook(lambda m, args, out: kept.append(args[0]))
+    if where == "global-forward-hook":
+        return _global_forward_hook(kept)
+    if where == "one-shot-producer-hook":
+        # Astra re-audit reproducer (a): keeps the output and removes itself inside the hook, so no registry
+        # inspection after the block ran could ever see it
+        handles = []
+
+        def one_shot(m, args, out):
+            kept.append(out)
+            handles[0].remove()
+
+        handles.append(model.blocks[2].register_forward_hook(one_shot))
+        return handles[0]
+    if where == "nested-submodule-pre-hook":
+        # Astra re-audit reproducer (b): a pre-hook on a child of the consuming block sees the block input itself
+        return model.blocks[3].norm.register_forward_pre_hook(lambda m, args: kept.append(args[0]))
+    raise AssertionError(where)
+
+
+@pytest.mark.parametrize("where", HOOK_CASES)
+def test_hooks_keep_their_tensors_and_every_boundary_is_still_offloaded(where):
+    """P0-1 (b) and the re-audit P0: a module hook anywhere (on the producing block, the consuming block, a nested
+    submodule, a one-shot hook that removed itself, a global hook) keeps the exact boundary tensor and must never see
+    it emptied: after the forward, after the backward, and when the graph is dropped without a backward. Nothing is
+    skipped for it any more: every block is offloaded, the math is unchanged, and the kept tensors keep all their
+    bytes and values because the offloader only ever resizes its own private tensors."""
     model = build_stack(layers=5)
     kept = []
-    if where == "producer-forward-hook":
-        handle = model.blocks[2].register_forward_hook(lambda m, args, out: kept.append(out))
-        expected_skips = 2  # a forward hook also receives its block's args: block 2's input escapes as well
-    elif where == "consumer-pre-hook":
-        handle = model.blocks[3].register_forward_pre_hook(lambda m, args: kept.append(args[0]))
-        expected_skips = 1
-    elif where == "consumer-forward-hook-args":
-        handle = model.blocks[3].register_forward_hook(lambda m, args, out: kept.append(args[0]))
-        expected_skips = 2  # block 3's input and (its output =) block 4's input both escape through this hook
-    else:
-        handle = _global_forward_hook(kept)
-        expected_skips = 5
-    try:
-        batches = [toy_inputs()]
-        plain = run_stack(model, batches, offload=False)
-        reference = [t.detach().clone() for t in kept]
-        kept.clear()
-        offloaded = run_stack(model, batches, offload=True)
-        assert_identical(plain, offloaded)
-        off = model.last_offloader
-        assert off.num_skipped == expected_skips and off.num_offloaded == 5 - expected_skips
-        assert off.skipped_by_reason == {"module hooks on the block boundary": expected_skips}
-        assert len(kept) == len(reference)
-        for seen, ref in zip(kept, reference):
-            assert seen.untyped_storage().nbytes() == seen.numel() * seen.element_size()
-            assert torch.equal(seen.detach(), ref)
-        # the graph is dropped before any backward: the hook's tensor still has its bytes
-        kept.clear()
-        model.activation_offloading = True
-        x, scale = toy_inputs()
-        y = model(x, scale)
-        del y
-        model.last_offloader = None
-        gc.collect()
-        for seen, ref in zip(kept, reference):
-            assert seen.untyped_storage().nbytes() > 0 and torch.equal(seen.detach(), ref)
-    finally:
-        handle.remove()
-    # with the hook gone the boundary is private again
-    assert not boundary_escapes(model.blocks[2], model.blocks[3])
-    run_stack(model, [toy_inputs()], offload=True)
-    assert model.last_offloader.num_skipped == 0 and model.last_offloader.num_offloaded == 5
+    batches = [toy_inputs()]
+    handle = _register_hook(model, where, kept)
+    plain = run_stack(model, batches, offload=False)
+    handle.remove()
+    reference = [t.detach().clone() for t in kept]
+    assert reference
+    kept.clear()
+    handle = _register_hook(model, where, kept)
+    offloaded = run_stack(model, batches, offload=True)
+    handle.remove()
+    assert_identical(plain, offloaded)
+    assert model.last_offloader.num_offloaded == 5 and model.last_offloader.pending == 0
+    assert len(kept) == len(reference)
+    for seen, ref in zip(kept, reference):
+        assert full_bytes(seen) and torch.equal(seen.detach(), ref)
+    # the graph is dropped before any backward: the hook's tensors still have their bytes
+    kept.clear()
+    handle = _register_hook(model, where, kept)
+    model.activation_offloading = True
+    x, scale = toy_inputs()
+    y = model(x, scale)
+    handle.remove()
+    del y
+    model.last_offloader = None
+    gc.collect()
+    assert len(kept) >= 1
+    for seen, ref in zip(kept, reference):
+        assert full_bytes(seen) and torch.equal(seen.detach(), ref)
 
 
-def test_boundary_escapes_semantics():
-    a, b = ToyBlock(4), ToyBlock(4)
-    assert not boundary_escapes(a, b) and not boundary_escapes(None, b) and not boundary_escapes(a, None)
-    h = a.register_forward_pre_hook(lambda m, args: None)  # the producer's input is not the boundary
-    assert not boundary_escapes(a, b)
-    h.remove()
-    h = a.register_forward_hook(lambda m, args, out: None)
-    assert boundary_escapes(a, b) and boundary_escapes(a, None) and not boundary_escapes(None, b)
-    h.remove()
-    h = b.register_full_backward_hook(lambda m, gi, go: None)
-    assert boundary_escapes(a, b) and boundary_escapes(None, b)
-    h.remove()
-    h = nn.modules.module.register_module_forward_pre_hook(lambda m, args: None)
-    assert boundary_escapes(None, None)
-    h.remove()
-    assert not boundary_escapes(a, b)
-
-
-def test_non_resizable_storage_is_skipped_without_raising(monkeypatch):
-    """P0-2: CUDA Graph Trees reconstructs replay outputs on raw-pointer storages that cannot be resized;
-    torch.from_numpy is the CPU analogue (fresh, contiguous, sole owner, but not resizable). The old check accepted it
-    and ``resize_(0)`` raised inside stash; now the input is skipped cleanly."""
-    x = torch.from_numpy(np.ones((3, 4), dtype=np.float32)).requires_grad_()
-    assert x._base is None and x.is_contiguous() and not x.untyped_storage().resizable()
-    assert not owns_whole_storage(x)
+def test_stash_api_is_strict():
     off = ActivationOffloader()
-    off.stash(x, x * 2)
-    assert off.num_offloaded == 0 and off.skipped_by_reason == {"not sole owner of a resizable storage": 1}
-    assert x.untyped_storage().nbytes() == 48
-    # a storage that merely reports itself non-resizable (mock) is rejected before anything is copied
-    fresh = torch.randn(3, 4)
-    assert owns_whole_storage(fresh)
-    monkeypatch.setattr(torch.UntypedStorage, "resizable", lambda self: False)
-    assert not owns_whole_storage(fresh)
+    with pytest.raises(TypeError, match="Boundary"):
+        off.stash(torch.ones(2), torch.ones(2, requires_grad=True))
+    with pytest.raises(TypeError, match="tensor"):
+        off.boundary("not a tensor")
+    # a boundary whose output needs no grad is just released (inference / frozen range), nothing is stashed
+    x = torch.randn(2, 3)
+    boundary = off.boundary(x)
+    assert isinstance(boundary, Boundary) and boundary.saved.shape == x.shape and not boundary.saved.requires_grad
+    off.stash(boundary, x * 2)
+    assert off.num_offloaded == 0 and boundary.saved.untyped_storage().nbytes() == 0 and boundary.live is None
+    with torch.no_grad():
+        boundary = off.boundary(x.requires_grad_())
+        off.stash(boundary, x * 2)
+    assert off.num_offloaded == 0 and boundary.saved.untyped_storage().nbytes() == 0
 
 
 def test_regional_backend_can_drop_cudagraphs(monkeypatch):
@@ -573,7 +621,7 @@ def test_regional_compile_block_with_offload(stub_inductor, monkeypatch):
     assert outer and all(p.get("triton.cudagraphs") is False for p in outer)
     # offloading changes nothing about what the compiled blocks compute: bit-identical to the compiled run without it
     assert_identical(compiled_plain, compiled_offloaded)
-    assert model.last_offloader.num_offloaded == 4 and model.last_offloader.num_skipped == 0
+    assert model.last_offloader.num_offloaded == 4
     # the AOT-partitioned graph itself is only close to eager (decomposed norms/gelu), as in test_h3_krea_compile_opt
     torch.testing.assert_close(compiled_plain[0], reference[0], rtol=2e-4, atol=2e-5)
     for k in reference[1]:
@@ -648,13 +696,17 @@ def wan_inputs(model, batch=1, frames=3, size=8, text=6, per_token_t=False, imag
     return kwargs
 
 
+def wan_loss(y):
+    return (y.float() * torch.linspace(-1, 1, y.shape[-1])).sum()
+
+
 def wan_run(model, inputs, offload=False, every=1):
     model.zero_grad(set_to_none=True)
     if isinstance(model, WanTransformer3DModel):
         model.activation_offloading = offload
         model.checkpoint_every_n = every
     y = model(**inputs)[0]
-    (y.float() * torch.linspace(-1, 1, y.shape[-1])).sum().backward()
+    wan_loss(y).backward()
     return y.detach().clone(), {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
 
 
@@ -718,23 +770,22 @@ def test_wan_checkpointed_training_matches_stock(variant, offload):
     assert_wan_identical(reference, ours)
 
 
-def test_wan_offload_covers_every_block(monkeypatch):
-    stashed = []
-    orig = ActivationOffloader.stash
-
-    def recording(self, block_input, block_output, *args, **kwargs):
-        before = self.num_offloaded
-        orig(self, block_input, block_output, *args, **kwargs)
-        stashed.append(self.num_offloaded > before)
-        assert kwargs["consumer"] is not None
-
-    monkeypatch.setattr(ActivationOffloader, "stash", recording)
+def test_wan_offload_covers_every_block_and_frees_every_live_input(boundary_log):
+    """Every checkpointed block is offloaded, block 0's input included (the patchify output is a transposed view; it
+    needs no copy now), and after the forward no real block input is alive any more."""
     model = build_wan()
     model.train()
     model.enable_gradient_checkpointing()
-    wan_run(model, wan_inputs(model), offload=True)
-    # block 0's input is the patchify output, made contiguous so it is a fresh tensor and offloads too
-    assert stashed == [True] * model.config.num_layers
+    model.activation_offloading = True
+    inputs = wan_inputs(model)
+    y = model(**inputs)[0]
+    gc.collect()
+    assert len(boundary_log) == model.config.num_layers
+    assert all(live() is None for live, _ in boundary_log)
+    assert all(saved() is not None and saved().untyped_storage().nbytes() == 0 for _, saved in boundary_log)
+    wan_loss(y).backward()
+    grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+    assert_wan_identical(wan_run(stock_twin(model), inputs), (y.detach().clone(), grads))
 
 
 def test_wan_without_checkpointing_matches_stock_and_stashes_nothing(monkeypatch):
@@ -758,6 +809,48 @@ def test_wan_fused_pointwise_flag_is_eager_on_cpu_and_exact():
     inputs = wan_inputs(model, batch=2)
     assert_wan_identical(wan_run(stock_twin(model), inputs), wan_run(model, inputs, offload=True))
     assert model.set_fused_pointwise(False) is False
+
+
+@pytest.mark.parametrize("where", ["one-shot-producer-hook", "nested-norm1-pre-hook", "consumer-pre-hook"])
+def test_wan_hooks_keep_the_boundary_tensor_with_offloading(where):
+    """Astra re-audit P0, on the real model in fp32 (where ``hidden_states.float()`` is the block input itself): a
+    one-shot forward hook on block 1 that keeps its output and removes itself, and a pre-hook on block 2's ``norm1``
+    that keeps its input, both hold a (1, 8, 24) boundary tensor. Before the fix both ended with 0 of 768 bytes after
+    the forward; now they keep every byte and value, after the forward and after the backward, every block is still
+    offloaded and the gradients match the stock model."""
+    model = build_wan()
+    model.train()
+    model.enable_gradient_checkpointing()
+    inputs = wan_inputs(model, frames=2, size=4)  # 2 x 2 x 2 = 8 tokens x 24 = (1, 8, 24)
+    reference = wan_run(stock_twin(model), inputs)
+    kept = []
+    if where == "one-shot-producer-hook":
+        handles = []
+
+        def one_shot(m, args, out):
+            kept.append(out)
+            handles[0].remove()
+
+        handles.append(model.blocks[1].register_forward_hook(one_shot))
+        handle = handles[0]
+    elif where == "nested-norm1-pre-hook":
+        handle = model.blocks[2].norm1.register_forward_pre_hook(lambda m, args: kept.append(args[0]))
+    else:
+        handle = model.blocks[2].register_forward_pre_hook(lambda m, args: kept.append(args[0]))
+    try:
+        model.zero_grad(set_to_none=True)
+        model.activation_offloading = True
+        y = model(**inputs)[0]
+        assert kept and kept[0].shape == (1, 8, 24) and kept[0].requires_grad
+        assert all(full_bytes(t) for t in kept) and kept[0].untyped_storage().nbytes() == 768
+        snapshot = [t.detach().clone() for t in kept]
+        wan_loss(y).backward()
+        grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+        assert_wan_identical(reference, (y.detach().clone(), grads))
+        for t, before in zip(kept, snapshot):
+            assert full_bytes(t) and torch.equal(t.detach(), before)
+    finally:
+        handle.remove()
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -843,10 +936,12 @@ def test_wan_attn1_hooks_and_installed_processors_match_stock():
 @pytest.mark.parametrize("env", [("AITK_WAN_STOCK_FORWARD", "1"), ("AITK_WAN_CUSTOM_LOOP", "0")])
 def test_wan_stock_route_runs_the_unpatched_block_body(monkeypatch, env):
     """P1-4: the stock escape route runs diffusers' forward *and* diffusers' block body (also for the backward
-    replay), stashes nothing, passes attention_kwargs by keyword, and matches the independent stock model."""
+    replay), stashes nothing, passes attention_kwargs by keyword, and matches the independent stock model. The route
+    leaves no state behind on the blocks or the model."""
     model = build_wan()
     model.train()
     model.enable_gradient_checkpointing()
+    configured = model._gradient_checkpointing_func
     inputs = wan_inputs(model)
     reference = wan_run(stock_twin(model), inputs)
     stashes = []
@@ -856,18 +951,65 @@ def test_wan_stock_route_runs_the_unpatched_block_body(monkeypatch, env):
         m.setattr(ActivationOffloader, "stash", lambda self, *a, **k: stashes.append(1))
         m.setenv(*env)
         ours = wan_run(model, inputs, offload=True)
-        assert all(b._aitk_stock for b in model.blocks)
     assert_wan_identical(reference, ours) and stashes == []
+    assert wan_module._stock_route_depth == 0 and model._gradient_checkpointing_func is configured
+    assert not any("_aitk_stock" in b.__dict__ for b in model.blocks)
     # PEFT scale on the stock route: diffusers' own decorator, attention_kwargs by keyword
     peft_model = add_peft_lora(build_wan()).eval()
     peft_inputs = dict(wan_inputs(peft_model), attention_kwargs={"scale": 0.0})
     with monkeypatch.context() as m, torch.no_grad():
         m.setenv(*env)
         assert torch.equal(peft_model(**peft_inputs)[0], stock_twin(peft_model, peft=True)(**peft_inputs)[0])
-    # back on the training route the flag is cleared and the same numbers come out
-    ours_again = wan_run(model, inputs, offload=True)
-    assert not any(b._aitk_stock for b in model.blocks)
-    assert_wan_identical(reference, ours_again)
+    # gradient_checkpointing set by hand (no callback configured): the route installs the default for the call only
+    del model._gradient_checkpointing_func
+    with monkeypatch.context() as m:
+        m.setenv(*env)
+        assert_wan_identical(reference, wan_run(model, inputs, offload=True))
+    assert "_gradient_checkpointing_func" not in model.__dict__
+    # back on the training route the same numbers come out
+    assert_wan_identical(reference, wan_run(model, inputs, offload=True))
+
+
+def test_wan_route_is_captured_per_checkpoint_invocation(monkeypatch):
+    """Astra re-audit P1 (new regression), exact probe: forward #1 on the training route with PEFT scale 0.5, then an
+    intervening stock-route no_grad forward, then forward #1's backward. The old per-block ``_aitk_stock`` flag made
+    the replay run the stock body at scale 1 (output unchanged, max parameter-gradient error 0.300394). The route now
+    travels with each checkpoint invocation, so the gradients equal the clean single-forward reference exactly.
+    The other direction holds too: a stock-route forward replays the stock body after a training-route forward."""
+    model = add_peft_lora(build_wan())
+    model.train()
+    model.enable_gradient_checkpointing()
+    model.activation_offloading = True
+    inputs = dict(wan_inputs(model), attention_kwargs={"scale": 0.5})
+    reference = wan_run(stock_twin(model, peft=True, checkpointing=False), inputs)
+    model.zero_grad(set_to_none=True)
+    y = model(**inputs)[0]
+    with monkeypatch.context() as m, torch.no_grad():
+        m.setenv("AITK_WAN_STOCK_FORWARD", "1")
+        intervening = model(**inputs)[0]
+    assert torch.equal(intervening, reference[0]) and wan_module._stock_route_depth == 0
+    wan_loss(y).backward()
+    grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+    assert torch.equal(y, reference[0])
+    assert max((grads[k] - reference[1][k]).abs().max().item() for k in reference[1]) == 0.0
+    assert_wan_identical(reference, (y.detach().clone(), grads))
+    # stock-route forward #1, training-route forward #2, backward #1: the replay must still be the stock body
+    model.zero_grad(set_to_none=True)
+    with monkeypatch.context() as m:
+        m.setenv("AITK_WAN_STOCK_FORWARD", "1")
+        y_stock = model(**inputs)[0]
+    y_train = model(**inputs)[0]
+    with monkeypatch.context() as m:
+        m.setattr(wan_module, "wan_block_forward",
+                  lambda *a, **k: pytest.fail("a stock-route forward replayed with the training body"))
+        wan_loss(y_stock).backward()
+    stock_grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+    assert_wan_identical(wan_run(stock_twin(model, peft=True, checkpointing=True), inputs),
+                         (y_stock.detach().clone(), stock_grads))
+    model.zero_grad(set_to_none=True)
+    wan_loss(y_train).backward()  # and the training graph still replays its own body at its own scale
+    train_grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+    assert_wan_identical(reference, (y_train.detach().clone(), train_grads))
 
 
 def test_wan_deepcopy_trains_its_own_blocks():
@@ -888,15 +1030,47 @@ def test_wan_deepcopy_trains_its_own_blocks():
     assert_wan_identical(reference, wan_run(model, inputs))
 
 
+def test_wan_deepcopy_after_post_load_routes_every_gradient_to_the_copy():
+    """Astra re-audit P1 (loaded-model defect): after ``aitk_post_load()`` the patch-embedding GEMM forward used to
+    close over the original Conv3d, so a deep copy's backward wrote the patch-embedding gradient into the original.
+    The forward is now bound to the receiving conv; the copy owns all of its gradients. The holder-level
+    ``time_text_monkeypatch`` binding (wan22) is checked the same way."""
+    from extensions_built_in.diffusion_models.wan22.wan22_5b_model import time_text_monkeypatch
+
+    model = build_wan()
+    model.aitk_post_load(dtype=torch.float32, device=torch.device("cpu"))
+    assert model.patch_embedding.forward.__func__ is wan_module._patch_embedding_gemm_forward
+    assert model.patch_embedding.forward.__self__ is model.patch_embedding
+    model.condition_embedder.forward = types.MethodType(time_text_monkeypatch, model.condition_embedder)
+    model.train()
+    model.enable_gradient_checkpointing()
+    clone = copy.deepcopy(model)
+    assert clone.patch_embedding.forward.__self__ is clone.patch_embedding
+    assert clone.condition_embedder.forward.__self__ is clone.condition_embedder
+    inputs = wan_inputs(model)
+    ours = wan_run(clone, inputs, offload=True)
+    assert clone.patch_embedding.weight.grad is not None and clone.condition_embedder.time_proj.weight.grad is not None
+    assert clone.blocks[0].attn1.to_q.weight.grad is not None
+    assert all(p.grad is None for p in model.parameters()), [n for n, p in model.named_parameters() if p.grad is not None]
+    # same patched math on the original: identical numbers, and the GEMM patchify is a faithful conv
+    assert_wan_identical(wan_run(model, inputs), ours)
+    stock = wan_run(stock_twin(model), inputs)
+    torch.testing.assert_close(ours[0], stock[0], rtol=1e-5, atol=1e-5)
+    for k in stock[1]:
+        torch.testing.assert_close(ours[1][k], stock[1][k], rtol=1e-4, atol=1e-5)
+
+
 def test_wan_uses_the_configured_checkpoint_callback():
     """P1-6: enable_gradient_checkpointing(fn) is honoured for the selected blocks (the stock model calls fn once per
-    block too), composes with activation offloading, and an incompatible callback is refused up front."""
+    block too), composes with activation offloading, and a callback that never replays is refused up front."""
     calls = []
 
     def counting(module, *args):
-        # the offload compatibility probe runs the callback once on a tiny probe module; only blocks are counted
-        if isinstance(module, WanTransformerBlock):
-            calls.append(module)
+        # the fork hands the callback a per-invocation wrapper whose .block is the real block; the offload probe's
+        # module has none and is not counted
+        block = getattr(module, "block", module)
+        if isinstance(block, WanTransformerBlock):
+            calls.append(block)
         return checkpoint(module.__call__, *args, use_reentrant=False)
 
     model = build_wan()
@@ -925,23 +1099,116 @@ def test_wan_uses_the_configured_checkpoint_callback():
     assert torch.equal(reentrant[0], reference[0]) and reentrant[1].keys() == reference[1].keys()
     for k in reference[1]:
         torch.testing.assert_close(reentrant[1][k], reference[1][k], rtol=1e-6, atol=1e-5)
-    # one that replays on copies, or never replays, cannot be combined with offloading
+    # a callback that replays on copies of its saved tensors is fine now: the copy is taken from the refilled
+    # private tensor, so offloading composes with it (the clones change the accumulation order of the shared
+    # text-embedding gradient: equal up to float rounding, like the reentrant case)
     def on_copies(module, *args):
         return checkpoint(lambda *a: module(*[t.clone() if isinstance(t, torch.Tensor) else t for t in a]), *args,
                           use_reentrant=False)
 
-    for bad, why in [(on_copies, "on a copy"), (lambda module, *args: module(*args), "did not replay")]:
-        model.enable_gradient_checkpointing(bad)
-        with pytest.raises(ValueError, match=why):
-            wan_run(model, inputs, offload=True)
-        without = wan_run(model, inputs, offload=False)  # fine without offloading (accumulation order may differ)
-        assert torch.equal(without[0], reference[0]) and without[1].keys() == reference[1].keys()
-        for k in reference[1]:
-            torch.testing.assert_close(without[1][k], reference[1][k], rtol=1e-6, atol=1e-5)
+    model.enable_gradient_checkpointing(on_copies)
+    copied = wan_run(model, inputs, offload=True)
+    assert torch.equal(copied[0], reference[0]) and copied[1].keys() == reference[1].keys()
+    for k in reference[1]:
+        torch.testing.assert_close(copied[1][k], reference[1][k], rtol=1e-6, atol=1e-5)
+    # one that never replays cannot be combined with offloading (nothing would be saved); fine without it
+    model.enable_gradient_checkpointing(lambda module, *args: module(*args))
+    with pytest.raises(ValueError, match="did not replay"):
+        wan_run(model, inputs, offload=True)
+    without = wan_run(model, inputs, offload=False)
+    assert torch.equal(without[0], reference[0]) and without[1].keys() == reference[1].keys()
+    for k in reference[1]:
+        torch.testing.assert_close(without[1][k], reference[1][k], rtol=1e-6, atol=1e-5)
     # gradient_checkpointing set by hand (no callback configured) gets the default
     model.enable_gradient_checkpointing()
     model._gradient_checkpointing_func = None
     assert_wan_identical(reference, wan_run(model, inputs, offload=True))
+
+
+@pytest.mark.parametrize("reentrant", [False, True], ids=["non-reentrant", "reentrant"])
+def test_wan_checkpoint_callback_keeps_diffusers_five_argument_shape(reentrant):
+    """Astra re-audit P1: a callback written against diffusers' exact signature
+    ``fn(module, hidden_states, encoder_hidden_states, temb, rotary_emb)`` (Python raises TypeError for any other
+    arity) completes forward and backward with and without activation offloading and matches the stock model running
+    the same callback. The fork used to pass seven arguments in training and two in its offload probe."""
+    seen = []
+
+    def strict(module, hidden_states, encoder_hidden_states, temb, rotary_emb):
+        seen.append(module)
+        return checkpoint(module.__call__, hidden_states, encoder_hidden_states, temb, rotary_emb,
+                          use_reentrant=reentrant)
+
+    with pytest.raises(TypeError):
+        strict(None, 1, 2, 3, 4, 5, 6)
+    with pytest.raises(TypeError):
+        strict(None, 1)
+    model = build_wan()
+    model.train()
+    model.enable_gradient_checkpointing(strict)
+    stock = stock_twin(model, checkpointing=False)
+    stock.enable_gradient_checkpointing(strict)
+    inputs = wan_inputs(model)
+    reference = wan_run(stock, inputs)
+    assert len(seen) == TINY_WAN["num_layers"] and all(type(m) is WanTransformerBlock for m in seen)
+    for offload in (False, True):
+        seen.clear()
+        ours = wan_run(model, inputs, offload=offload)
+        if reentrant:
+            assert torch.equal(ours[0], reference[0])
+            for k in reference[1]:
+                torch.testing.assert_close(ours[1][k], reference[1][k], rtol=1e-6, atol=1e-5)
+        else:
+            assert_wan_identical(reference, ours)
+        calls = [m for m in seen if isinstance(m, wan_module._BlockCall)]
+        assert len(calls) == TINY_WAN["num_layers"] and [c.block for c in calls] == list(model.blocks)
+        assert all(not c.stock and c.policy is not None for c in calls)
+        assert all((c.boundary is not None) is offload for c in calls)
+
+
+def test_dual_wrapper_forwards_a_custom_checkpoint_callback(wan22):
+    """Astra re-audit P1: DualWanTransformer3DModel.enable_gradient_checkpointing(fn) accepts diffusers' optional
+    callback and wires it into both DiTs; a strict five-argument callback then trains through the wrapper."""
+    def strict(module, hidden_states, encoder_hidden_states, temb, rotary_emb):
+        return checkpoint(module.__call__, hidden_states, encoder_hidden_states, temb, rotary_emb, use_reentrant=False)
+
+    t1, t2 = build_wan(), build_wan(ffn_dim=40)
+    dual = wan22.DualWanTransformer3DModel(t1, t2, torch_dtype=torch.float32, device=torch.device("cpu"))
+    dual.enable_gradient_checkpointing(strict)
+    assert t1.gradient_checkpointing and t2.gradient_checkpointing
+    assert t1._gradient_checkpointing_func is strict and t2._gradient_checkpointing_func is strict
+    dual.train()
+    dual.activation_offloading = True
+    for dit, t in ((t1, 950.0), (t2, 300.0)):
+        inputs = dict(wan_inputs(dit), timestep=torch.tensor([t]))
+        stock = stock_twin(dit, checkpointing=False)
+        stock.enable_gradient_checkpointing(strict)
+        reference = wan_run(stock, inputs)
+        dual.zero_grad(set_to_none=True)
+        y = dual(**inputs)[0]
+        wan_loss(y).backward()
+        grads = {n: p.grad.clone() for n, p in dit.named_parameters() if p.grad is not None}
+        assert_wan_identical(reference, (y.detach().clone(), grads))
+    dual.enable_gradient_checkpointing()  # the default still works and replaces the callback
+    assert t1._gradient_checkpointing_func is not strict and t1.gradient_checkpointing
+
+
+def test_wan_repeated_blocks_name_the_training_block(monkeypatch):
+    """Astra re-audit P1 (new regression): the block class swap left diffusers' ``_repeated_blocks`` and
+    ``_no_split_modules`` naming only WanTransformerBlock, so ``compile_repeated_blocks()`` (which matches on the
+    concrete class name) raised ValueError. Both lists now name the training block as well."""
+    model = build_wan()
+    for attr in ("_repeated_blocks", "_no_split_modules"):
+        names = getattr(model, attr)
+        assert "WanTrainingTransformerBlock" in names and "WanTransformerBlock" in names, attr
+    compiled = []
+    monkeypatch.setattr(nn.Module, "compile", lambda self, *a, **k: compiled.append(self))
+    model.compile_repeated_blocks(mode="default")  # diffusers' own discovery, over the live module tree
+    assert compiled == list(model.blocks)
+    assert "WanTrainingTransformerBlock" in model._get_no_split_modules("auto")
+    # the inherited list alone misses every block (the regression)
+    monkeypatch.setattr(WanTransformer3DModel, "_repeated_blocks", ["WanTransformerBlock"])
+    with pytest.raises(ValueError, match="not found"):
+        model.compile_repeated_blocks()
 
 
 def test_wan_regional_block_compile_with_offload(stub_inductor):
@@ -1062,6 +1329,14 @@ def test_wan22_lora_discovery_selects_modules_for_dual_and_single_stage(wan22):
     assert resolve_block_names_for_root(None, t1) is None
 
 
+def _holder_model_config(qtype):
+    return SimpleNamespace(
+        split_model_over_gpus=False, assistant_lora_path=None, inference_lora_path=None, lora_path=None,
+        accuracy_recovery_adapter=None, quantize=True, qtype=qtype, quantize_te=False, qtype_te=None,
+        layer_offloading=False, layer_offloading_transformer_percent=0.0, low_vram=False, model_kwargs={},
+    )
+
+
 @pytest.mark.parametrize("qtype", ["qint8", "qfloat8"])
 def test_wan22_per_dit_load_keeps_protected_modules_unquantized(wan22, qtype, monkeypatch):
     """P1-7: the 14B holder protects condition_embedder* and proj_out* but used to load each DiT without passing
@@ -1073,11 +1348,7 @@ def test_wan22_per_dit_load_keeps_protected_modules_unquantized(wan22, qtype, mo
     captured = []
     monkeypatch.setattr(WanTransformer3DModel, "load", classmethod(
         lambda cls, path, subfolder=None, **kw: captured.append(dict(kw, subfolder=subfolder)) or build_wan()))
-    holder.model_config = SimpleNamespace(
-        split_model_over_gpus=False, assistant_lora_path=None, inference_lora_path=None, lora_path=None,
-        accuracy_recovery_adapter=None, quantize=True, qtype=qtype, quantize_te=False, qtype_te=None,
-        layer_offloading=False, layer_offloading_transformer_percent=0.0, low_vram=False, model_kwargs={},
-    )
+    holder.model_config = _holder_model_config(qtype)
     holder.torch_dtype = torch.float32
     holder.device_torch = torch.device("cpu")
     holder.print_and_status_update = lambda msg: None
@@ -1098,6 +1369,50 @@ def test_wan22_per_dit_load_keeps_protected_modules_unquantized(wan22, qtype, mo
     leaky.aitk_post_load(qtype=qtype, device=torch.device("cpu"), dtype=torch.float32)
     assert type(leaky.proj_out).__name__ == "QLinear"
     assert type(leaky.condition_embedder.time_proj).__name__ == "QLinear"
+
+
+@pytest.mark.parametrize("qtype", ["qint8", "qfloat8"])
+def test_wan22_5b_load_passes_protected_modules_through_the_shared_loader(qtype, monkeypatch):
+    """Astra re-audit P1 (loaded-model defect): the 5B holder declares the same protected modules but went through
+    the shared Wan21 loader, which never passed them, so both qint8 and qfloat8 still converted proj_out and
+    condition_embedder.time_proj to QLinear. The shared loader now passes the holder's exclusions; the real CPU
+    quantization inside the (stubbed-source) load leaves them as nn.Linear."""
+    from extensions_built_in.diffusion_models.wan22 import wan22_5b_model
+    from toolkit.models.wan21 import wan21 as wan21_module
+
+    holder = wan22_5b_model.Wan225bModel.__new__(wan22_5b_model.Wan225bModel)
+    exclusions = holder.get_quantization_exclude_modules()
+    assert exclusions == ["condition_embedder*", "proj_out*"]
+    captured = []
+
+    def fake_load(cls, path, subfolder=None, **kw):
+        captured.append(dict(kw, subfolder=subfolder))
+        # the real post-load half of .load(): quantize on CPU with whatever exclusions the loader passed
+        return build_wan().aitk_post_load(qtype=kw["qtype"], device=torch.device("cpu"), dtype=torch.float32,
+                                          exclude_quant_modules=kw.get("exclude_quant_modules"))
+
+    monkeypatch.setattr(WanTransformer3DModel, "load", classmethod(fake_load))
+    holder.model_config = _holder_model_config(qtype)
+    holder.torch_dtype = torch.float32
+    holder.device_torch = torch.device("cpu")
+    holder.print_and_status_update = lambda msg: None
+    transformer = holder.load_wan_transformer("Wan-AI/Wan2.2-TI2V-5B-Diffusers", subfolder="transformer")
+    assert captured[0]["subfolder"] == "transformer" and captured[0]["qtype"] == qtype
+    assert captured[0]["exclude_quant_modules"] == exclusions
+    assert type(transformer.blocks[0].attn1.to_q).__name__ == "QLinear"
+    assert type(transformer.proj_out) is nn.Linear
+    assert type(transformer.condition_embedder.time_proj) is nn.Linear
+    embed_linears = [m for m in transformer.condition_embedder.modules() if isinstance(m, nn.Linear)]
+    assert len(embed_linears) == 5 and all(type(m) is nn.Linear for m in embed_linears)
+    # Wan 2.1 declares no exclusions: the shared loader passes an empty list and quantizes as before
+    plain = wan21_module.Wan21.__new__(wan21_module.Wan21)
+    plain.model_config = _holder_model_config(qtype)
+    plain.torch_dtype = torch.float32
+    plain.device_torch = torch.device("cpu")
+    plain.print_and_status_update = lambda msg: None
+    captured.clear()
+    unprotected = plain.load_wan_transformer("Wan-AI/Wan2.1-T2V-1.3B-Diffusers", subfolder="transformer")
+    assert captured[0]["exclude_quant_modules"] == [] and type(unprotected.proj_out).__name__ == "QLinear"
 
 
 def test_model_config_guard_and_defaults():

@@ -24,17 +24,28 @@ How it is wired (Astra 6.2 review, Dec 2026):
   - ``attention_kwargs={"scale": s}`` keeps diffusers' PEFT ``@apply_lora_scale`` semantics (applied once per forward)
     and, unlike the stock forward, re-applies the scale to a block's adapters while gradient checkpointing replays
     it, so the recompute matches the forward.
-  - Checkpointed blocks run through the function configured with ``enable_gradient_checkpointing(fn)``; with
-    activation offloading a custom function is probed once to make sure it replays blocks with the tensors it saved.
+  - Checkpointed blocks run through the function configured with ``enable_gradient_checkpointing(fn)`` with diffusers'
+    exact call shape ``fn(module, hidden_states, encoder_hidden_states, temb, rotary_emb)``. Everything the fork adds
+    per invocation (attention policy, adapter scale, the stock/training route, the activation-offload boundary)
+    travels inside ``module``, a small ``_BlockCall`` wrapper created for that one call, so a later forward can never
+    change what an earlier graph replays (Astra 6.2 re-audit, P1). With activation offloading a custom function is
+    probed once, with the same five arguments, to make sure it replays blocks in backward at all.
+  - Activation offloading never touches the real block input: the checkpoint saves a private tensor the offloader
+    owns and the block runs on the live input in the forward (toolkit/memory_management/activation_offload.py), so
+    module hooks anywhere in the model may keep whatever they see.
+  - The patch-embedding GEMM forward is bound to its own Conv3d instance, so ``copy.deepcopy(model)`` routes every
+    gradient, including the patch embedding's, to the copy.
 
 Eager, the block body is the same sequence of ops as diffusers' ``WanTransformerBlock.forward`` and the model forward
 is diffusers' with the loop replaced, so outputs and gradients are bit-identical to the stock path (the tests assert
 ``torch.equal`` against an independent stock ``WanTransformer3DModel`` loaded with the same weights).
 ``AITK_WAN_STOCK_FORWARD=1`` (or ``AITK_WAN_CUSTOM_LOOP=0``) routes the call to diffusers' stock forward *and* the
-stock block body for A/B runs; the recompute of such a forward also uses the stock body.
+stock block body for A/B runs; the route is captured with each checkpoint invocation, so the recompute of such a
+forward uses the stock body even when a training-route forward ran in between (and vice versa).
 """
 import inspect
 import os
+import types
 from typing import Optional
 
 import torch
@@ -46,7 +57,7 @@ from diffusers.models.transformers.transformer_wan import WanAttention, WanAttnP
 from diffusers.utils import USE_PEFT_BACKEND, apply_lora_scale, scale_lora_layers, unscale_lora_layers
 
 from toolkit.checkpoint_schedule import checkpoint_block, checkpoint_ratio
-from toolkit.memory_management.activation_offload import ActivationOffloader, fresh_block_input
+from toolkit.memory_management.activation_offload import ActivationOffloader, Boundary
 from .._mixin import OstrisModelMixin
 
 
@@ -82,13 +93,51 @@ def _stock_route_requested() -> bool:
     )
 
 
+# > 0 while a stock-route model forward is running in this process. Only the blocks diffusers' stock loop calls
+# *without* checkpointing read it (they are never replayed); every checkpointed invocation carries its route
+# explicitly in its _BlockCall, so a backward replay never consults this. A plain module global (not a ContextVar):
+# regional block_compile traces block.forward, and Dynamo guards on a global int where it cannot trace a ContextVar.
+_stock_route_depth = 0
+
+
+class _stock_route:
+    """``with _stock_route():`` marks the dynamic extent of one stock-route forward."""
+
+    def __enter__(self):
+        global _stock_route_depth
+        _stock_route_depth += 1
+
+    def __exit__(self, *exc):
+        global _stock_route_depth
+        _stock_route_depth -= 1
+        return False
+
+
+def _patch_embedding_gemm_forward(self: torch.nn.Conv3d, x: torch.Tensor) -> torch.Tensor:
+    """The exactly-equivalent GEMM form of a non-overlapping Conv3d patchify (see patch_wan_patch_embedding). Bound to
+    the Conv3d instance as a method, so ``copy.deepcopy`` rebinds it to the copy's conv and the original never sees the
+    copy's gradients (Astra 6.2 re-audit, P1)."""
+    weight = self.weight
+    out_c = weight.shape[0]
+    kt, kh, kw = self.kernel_size
+    b, c, t, h, w = x.shape
+    tp, hp, wp = t // kt, h // kh, w // kw
+    # patchify with (c, kt, kh, kw) fastest — matches weight.reshape below
+    x = x.reshape(b, c, tp, kt, hp, kh, wp, kw)
+    x = x.permute(0, 2, 4, 6, 1, 3, 5, 7).reshape(b, tp * hp * wp, -1)
+    w2d = weight.reshape(out_c, -1)
+    x = F.linear(x.to(w2d.dtype), w2d, self.bias)
+    return x.transpose(1, 2).reshape(b, out_c, tp, hp, wp)
+
+
 def patch_wan_patch_embedding(transformer) -> bool:
     """Wan's patch_embedding is a Conv3d whose kernel == stride (non-overlapping
     patchify), i.e. a plain linear projection of each flattened patch. bf16
     Conv3d has no fast cuDNN kernel and falls back to a slow, GPU-underutilizing
     path — swap the forward for the exactly-equivalent F.linear (a GEMM),
     returning the conv's own [b, out, t', h', w'] layout so it stays a drop-in.
-    The weight is read lazily so this survives later .to(device)/dtype moves."""
+    The weight is read through ``self`` at call time, so this survives later
+    .to(device)/dtype moves and deep copies alike."""
     conv = getattr(transformer, "patch_embedding", None)
     if not isinstance(conv, torch.nn.Conv3d):
         return False
@@ -99,21 +148,7 @@ def patch_wan_patch_embedding(transformer) -> bool:
         or conv.groups != 1
     ):
         return False
-
-    def fast_forward(x, _conv=conv):
-        weight = _conv.weight
-        out_c = weight.shape[0]
-        kt, kh, kw = _conv.kernel_size
-        b, c, t, h, w = x.shape
-        tp, hp, wp = t // kt, h // kh, w // kw
-        # patchify with (c, kt, kh, kw) fastest — matches weight.reshape below
-        x = x.reshape(b, c, tp, kt, hp, kh, wp, kw)
-        x = x.permute(0, 2, 4, 6, 1, 3, 5, 7).reshape(b, tp * hp * wp, -1)
-        w2d = weight.reshape(out_c, -1)
-        x = F.linear(x.to(w2d.dtype), w2d, _conv.bias)
-        return x.transpose(1, 2).reshape(b, out_c, tp, hp, wp)
-
-    conv.forward = fast_forward
+    conv.forward = types.MethodType(_patch_embedding_gemm_forward, conv)
     return True
 
 
@@ -274,13 +309,13 @@ class _LoraScaleState:
 class WanTrainingTransformerBlock(WanTransformerBlock):
     """diffusers' block with the training body as its ``forward``. Instances are diffusers blocks whose class was
     swapped by ``install_wan_block_forward`` (same parameters, buffers and state dict keys); ``stock_forward`` is the
-    unpatched diffusers body, used when the stock route is requested."""
+    unpatched diffusers body, used when the stock route is requested. The block carries no per-forward state: the
+    attention policy, the adapter scale and the route arrive as keyword arguments of each call (through ``_BlockCall``
+    for checkpointed invocations), so nothing a later forward does can alter an earlier graph's replay."""
 
     _aitk_block_forward = True
     fused_pointwise = False
     _aitk_flash_func = None
-    # set by the model on every forward; a backward recompute of a stock-route forward reads it too
-    _aitk_stock = False
 
     stock_forward = WanTransformerBlock.forward
 
@@ -292,8 +327,13 @@ class WanTrainingTransformerBlock(WanTransformerBlock):
         rotary_emb,
         policy=None,
         scale_state: Optional[_LoraScaleState] = None,
+        stock: Optional[bool] = None,
     ) -> torch.Tensor:
-        if self._aitk_stock:
+        if stock is None:
+            # diffusers' stock loop calls the block with its four positional arguments; only its non-checkpointed
+            # calls (never replayed) take this path
+            stock = _stock_route_depth > 0
+        if stock:
             return WanTransformerBlock.forward(self, hidden_states, encoder_hidden_states, temb, rotary_emb)
         if scale_state is not None and scale_state.replaying and USE_PEFT_BACKEND:
             scale_lora_layers(self, scale_state.scale)
@@ -317,8 +357,35 @@ def install_wan_block_forward(block: WanTransformerBlock) -> None:
     block.__class__ = WanTrainingTransformerBlock
     block.fused_pointwise = False
     block._aitk_flash_func = None
-    block._aitk_stock = False
     block.attn1.set_processor(WanTrainingAttnProcessor())
+
+
+class _BlockCall:
+    """One checkpointed block invocation, handed to the gradient-checkpointing callback as its ``module`` so the
+    callback keeps diffusers' exact five-argument shape ``fn(module, hidden_states, encoder_hidden_states, temb,
+    rotary_emb)``. Everything the fork adds for this call lives here: the attention policy, the adapter scale state,
+    the stock/training route and, with activation offloading, the ``Boundary`` whose private tensor the checkpoint
+    saved in place of the real input (``resolve`` hands the block the live input in the forward and the refilled
+    private copy in the replay). The callback replays by calling this object again, so the replay sees exactly the
+    state of its own forward; module hooks fire on the real block as always."""
+
+    __slots__ = ("block", "policy", "scale_state", "stock", "boundary")
+
+    def __init__(self, block: WanTransformerBlock, policy=None, scale_state=None, stock: bool = False,
+                 boundary: Optional[Boundary] = None):
+        self.block = block
+        self.policy = policy
+        self.scale_state = scale_state
+        self.stock = stock
+        self.boundary = boundary
+
+    def __call__(self, hidden_states, encoder_hidden_states, temb, rotary_emb):
+        if self.boundary is not None:
+            hidden_states = self.boundary.resolve(hidden_states)
+        return self.block(
+            hidden_states, encoder_hidden_states, temb, rotary_emb,
+            policy=self.policy, scale_state=self.scale_state, stock=self.stock,
+        )
 
 
 def _default_checkpoint(module, *args):
@@ -328,26 +395,25 @@ def _default_checkpoint(module, *args):
 
 def checkpoint_fn_offload_incompatibility(fn) -> Optional[str]:
     """Probe a gradient-checkpointing callback for activation offloading; None when it is compatible, else why not.
-    The offloader frees a block input's storage after the forward and refills it right before the block's backward,
-    so the callback must replay the block in backward on the very tensors it saved (what torch.utils.checkpoint does,
-    reentrant or not). A callback that never replays, or replays on copies, would make the refill unobservable."""
+    The offloader frees the checkpoint's saved copy of a block input after the forward and refills it right before
+    the block's backward, so the callback must replay the block in backward (what torch.utils.checkpoint does,
+    reentrant or not); a callback that never replays would leave nothing for the offloading to save. The probe uses
+    diffusers' five-argument call shape, so a callback written against that exact signature passes."""
     seen = []
 
     class Probe(torch.nn.Module):
-        def forward(self, x):
-            seen.append(x.untyped_storage().data_ptr())
+        def forward(self, x, encoder_hidden_states, temb, rotary_emb):
+            seen.append(1)
             return x.sin()  # saves its input, so a checkpoint has something to replay for
 
     try:
         x = torch.ones(2, requires_grad=True) * 1.0  # a non-leaf, like a block input
-        y = fn(Probe(), x)
+        y = fn(Probe(), x, torch.zeros(1, 1, 2), torch.zeros(1, 6, 2), (torch.zeros(1, 1, 2), torch.zeros(1, 1, 2)))
         y.sum().backward()
     except Exception as e:  # pragma: no cover - depends on the callback
         return f"raised {e!r} on a probe block"
     if len(seen) < 2:
         return "did not replay the block in backward"
-    if seen[1] != seen[0]:
-        return "replayed the block on a copy of its saved input"
     return None
 
 
@@ -355,6 +421,11 @@ class WanTransformer3DModel(DiffusersWanTransformer3DModel, OstrisModelMixin):
     """Wan 2.1/2.2 video DiT (wan22 loads two of these into its dual wrapper)."""
 
     aitk_subfolder = "transformer"
+
+    # the blocks are WanTrainingTransformerBlock after __init__; diffusers' compile_repeated_blocks() and the
+    # accelerate device-map split match on the concrete class name, so both names are listed (Astra 6.2 re-audit)
+    _repeated_blocks = ["WanTransformerBlock", "WanTrainingTransformerBlock"]
+    _no_split_modules = ["WanTransformerBlock", "WanTrainingTransformerBlock"]
 
     aitk_comfy_repo = "Comfy-Org/Wan_2.2_ComfyUI_Repackaged"
     # comfy wan files use the original key layout; convert_state_dict_on_load
@@ -486,8 +557,8 @@ class WanTransformer3DModel(DiffusersWanTransformer3DModel, OstrisModelMixin):
         why = checkpoint_fn_offload_incompatibility(fn)
         if why is not None:
             raise ValueError(
-                "activation_offloading needs the gradient checkpointing function to replay each block in backward on "
-                "the input tensors it saved (torch.utils.checkpoint semantics); the callback passed to "
+                "activation_offloading needs the gradient checkpointing function to replay each block in backward "
+                "(torch.utils.checkpoint semantics); the callback passed to "
                 f"enable_gradient_checkpointing ({fn!r}) {why}. Use the default callback or turn off "
                 "model.activation_offloading."
             )
@@ -503,15 +574,9 @@ class WanTransformer3DModel(DiffusersWanTransformer3DModel, OstrisModelMixin):
         return_dict: bool = True,
         attention_kwargs=None,
     ):
-        stock = _stock_route_requested()
-        for block in self.blocks:
-            # the flag persists past this call so the backward recompute of this forward takes the same body
-            if isinstance(block, WanTrainingTransformerBlock) and block._aitk_stock != stock:
-                block._aitk_stock = stock
-        if stock:
-            # diffusers' forward carries its own @apply_lora_scale; attention_kwargs must travel by keyword for it
-            return DiffusersWanTransformer3DModel.forward(
-                self, hidden_states, timestep, encoder_hidden_states, encoder_hidden_states_image, return_dict,
+        if _stock_route_requested():
+            return self._stock_forward(
+                hidden_states, timestep, encoder_hidden_states, encoder_hidden_states_image, return_dict,
                 attention_kwargs=attention_kwargs,
             )
         # the decorator on _training_forward pops "scale" before the body runs; the checkpoint replay needs it
@@ -520,6 +585,30 @@ class WanTransformer3DModel(DiffusersWanTransformer3DModel, OstrisModelMixin):
             hidden_states, timestep, encoder_hidden_states, encoder_hidden_states_image, return_dict,
             attention_kwargs=attention_kwargs, lora_scale=lora_scale,
         )
+
+    def _stock_forward(self, *args, attention_kwargs=None):
+        """diffusers' stock forward and stock block body (A/B route). The route is captured per checkpoint invocation:
+        diffusers' loop calls the configured checkpoint function with the block, and for the duration of this call
+        that function receives a ``_BlockCall(block, stock=True)`` instead, so a backward replay of this forward runs
+        the stock body no matter which route later forwards take. Blocks the loop calls without checkpointing (never
+        replayed) read the route from ``_stock_route_depth`` while this call runs. diffusers' own @apply_lora_scale
+        handles attention_kwargs, which must travel by keyword for it."""
+        configured = self.__dict__.get("_gradient_checkpointing_func") or _default_checkpoint
+
+        def routed(module, *block_args):
+            return configured(_BlockCall(module, stock=True), *block_args)
+
+        had = "_gradient_checkpointing_func" in self.__dict__
+        original = self.__dict__.get("_gradient_checkpointing_func")
+        self._gradient_checkpointing_func = routed
+        try:
+            with _stock_route():
+                return DiffusersWanTransformer3DModel.forward(self, *args, attention_kwargs=attention_kwargs)
+        finally:
+            if had:
+                self._gradient_checkpointing_func = original
+            else:
+                del self._gradient_checkpointing_func
 
     @apply_lora_scale("attention_kwargs")
     def _training_forward(
@@ -575,24 +664,28 @@ class WanTransformer3DModel(DiffusersWanTransformer3DModel, OstrisModelMixin):
         offloader = ActivationOffloader() if checkpointing and self.activation_offloading else None
         if offloader is not None:
             ckpt = self._checkpoint_fn_for_offload(ckpt)
-            # the patchify output is a transposed view; a fresh tensor lets block 0's input be offloaded too
-            hidden_states = fresh_block_input(hidden_states)
         # a PEFT scale other than 1 must survive the checkpoint replay (see _LoraScaleState)
         scale_state = _LoraScaleState(lora_scale) if checkpointing and lora_scale != 1.0 and USE_PEFT_BACKEND else None
-        # resolved once, outside any compiled region, and passed through checkpoint so the recompute sees it
+        # resolved once, outside any compiled region, and carried by each _BlockCall so the recompute sees it
         policy = _attention_policy(self.attn_backend, hidden_states.device)
-        previous = None
         for index, block in enumerate(self.blocks):
             if checkpointing and checkpoint_block(index, ratio):
-                block_out = ckpt(block, hidden_states, encoder_hidden_states, timestep_proj, rotary_emb, policy, scale_state)
-                if offloader is not None:
-                    # hidden_states (this block's saved input) is not read again until this block's recompute; the
-                    # producing and consuming blocks let the offloader keep a hook-visible boundary on the device
-                    offloader.stash(hidden_states, block_out, producer=previous, consumer=block)
+                # one wrapper per invocation: the callback keeps diffusers' five-argument shape and the replay reads
+                # this call's own policy / scale / route
+                call = _BlockCall(block, policy, scale_state)
+                if offloader is None:
+                    block_out = ckpt(call, hidden_states, encoder_hidden_states, timestep_proj, rotary_emb)
+                else:
+                    # the checkpoint saves the offloader's private tensor; the block runs on hidden_states now and on
+                    # the refilled private copy in the replay, so hidden_states is never resized under anyone
+                    call.boundary = offloader.boundary(hidden_states)
+                    block_out = ckpt(call, call.boundary.saved, encoder_hidden_states, timestep_proj, rotary_emb)
+                    offloader.stash(call.boundary, block_out)
                 hidden_states = block_out
             else:
-                hidden_states = block(hidden_states, encoder_hidden_states, timestep_proj, rotary_emb, policy)
-            previous = block
+                hidden_states = block(
+                    hidden_states, encoder_hidden_states, timestep_proj, rotary_emb, policy=policy, stock=False
+                )
         if scale_state is not None:
             scale_state.end_forward()
         if offloader is not None:

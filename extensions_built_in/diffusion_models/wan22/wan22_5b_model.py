@@ -1,4 +1,4 @@
-from functools import partial
+import types
 import torch
 from toolkit.prompt_utils import PromptEmbeds
 from PIL import Image
@@ -111,8 +111,9 @@ class Wan225bModel(Wan21):
     def load_model(self):
         super().load_model()
         
-        # patch the condition embedder
-        self.model.condition_embedder.forward = partial(time_text_monkeypatch, self.model.condition_embedder)
+        # patch the condition embedder; bound as a method (not a partial over the instance) so a deep copy of the
+        # model runs the copy's embedder, not this one's
+        self.model.condition_embedder.forward = types.MethodType(time_text_monkeypatch, self.model.condition_embedder)
 
     def get_bucket_divisibility(self):
         # 16x compression  and 2x2 patch size

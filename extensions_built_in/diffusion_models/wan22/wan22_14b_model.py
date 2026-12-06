@@ -1,5 +1,5 @@
-from functools import partial
 import os
+import types
 from typing import Any, Dict, Optional, Union, List
 from typing_extensions import Self
 import torch
@@ -111,12 +111,13 @@ class DualWanTransformer3DModel(torch.nn.Module):
     def transformer(self) -> WanTransformer3DModel:
         return getattr(self, self._active_transformer_name)
 
-    def enable_gradient_checkpointing(self):
+    def enable_gradient_checkpointing(self, gradient_checkpointing_func=None):
         """
-        Enable gradient checkpointing for both transformers.
+        Enable gradient checkpointing for both transformers (diffusers' signature: an optional custom checkpoint
+        function is forwarded to each DiT).
         """
-        self.transformer_1.enable_gradient_checkpointing()
-        self.transformer_2.enable_gradient_checkpointing()
+        self.transformer_1.enable_gradient_checkpointing(gradient_checkpointing_func)
+        self.transformer_2.enable_gradient_checkpointing(gradient_checkpointing_func)
 
     def disable_gradient_checkpointing(self):
         self.transformer_1.disable_gradient_checkpointing()
@@ -287,13 +288,10 @@ class Wan2214bModel(Wan21):
         self.pipeline.transformer = self.model.transformer_1
         self.pipeline.transformer_2 = self.model.transformer_2
 
-        # patch the condition embedder
-        self.model.transformer_1.condition_embedder.forward = partial(
-            time_text_monkeypatch, self.model.transformer_1.condition_embedder
-        )
-        self.model.transformer_2.condition_embedder.forward = partial(
-            time_text_monkeypatch, self.model.transformer_2.condition_embedder
-        )
+        # patch the condition embedder; bound as a method (not a partial over the instance) so a deep copy of the
+        # model runs the copy's embedder, not this one's
+        for dit in (self.model.transformer_1, self.model.transformer_2):
+            dit.condition_embedder.forward = types.MethodType(time_text_monkeypatch, dit.condition_embedder)
 
     def get_bucket_divisibility(self):
         # 8x compression  and 2x2 patch size

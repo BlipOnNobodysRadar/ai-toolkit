@@ -715,27 +715,23 @@ class MiniMaxH3Transformer(nn.Module, OstrisModelMixin):
         )
         for index, block in enumerate(self.blocks):
             if checkpointing and checkpoint_block(index, ratio):
-                block_out = checkpoint(
-                    block,
-                    x,
-                    temb,
-                    adaln_indices,
-                    rotary_emb,
-                    attn_mask,
-                    vsa_ctx,
-                    policy,
-                    use_reentrant=False,
-                )
-                if offloader is not None:
-                    # x (this block's saved input) is not read again until
-                    # this block's recompute; the producing and consuming
-                    # blocks let the offloader skip a boundary a module hook
-                    # could have kept a reference to
-                    offloader.stash(
-                        x, block_out,
-                        producer=self.blocks[index - 1] if index > 0 else None,
-                        consumer=block,
+                if offloader is None:
+                    block_out = checkpoint(
+                        block, x, temb, adaln_indices, rotary_emb, attn_mask, vsa_ctx, policy,
+                        use_reentrant=False,
                     )
+                else:
+                    # the checkpoint saves the offloader's private tensor and
+                    # the block runs on x itself; x is never resized under a
+                    # hook or alias that kept it, and is freed by refcount
+                    # once the loop moves on
+                    boundary = offloader.boundary(x)
+                    block_out = checkpoint(
+                        boundary.wrap(block), boundary.saved, temb, adaln_indices, rotary_emb, attn_mask,
+                        vsa_ctx, policy,
+                        use_reentrant=False,
+                    )
+                    offloader.stash(boundary, block_out)
                 x = block_out
             else:
                 x = block(x, temb, adaln_indices, rotary_emb, attn_mask, vsa_ctx, policy)
