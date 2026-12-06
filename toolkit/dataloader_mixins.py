@@ -1011,8 +1011,6 @@ class ImageProcessingDTOMixin:
                     if strict_pair:
                         stream = container.streams.video[0]
                         stream_time_base = stream.time_base
-                        if stream.start_time is not None and stream_time_base is not None:
-                            start_time = stream.start_time * stream_time_base
                     for decoded_idx, av_frame in enumerate(container.decode(video=0)):
                         if strict_pair:
                             ts_val = av_frame.pts if av_frame.pts is not None else av_frame.dts
@@ -1020,6 +1018,7 @@ class ImageProcessingDTOMixin:
                             if ts_val is not None and tb is not None:
                                 timestamp = ts_val * tb
                                 if start_time is None:
+                                    # Anchor to the first presented frame so valid B-frame PTS offsets (e.g. 1..N with stream start 0) pass.
                                     start_time = timestamp - decoded_idx / video_fps
                                 pts_idx = round((timestamp - start_time) * video_fps)
                                 if pts_idx != decoded_idx:
