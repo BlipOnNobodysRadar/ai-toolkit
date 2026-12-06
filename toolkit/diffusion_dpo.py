@@ -49,6 +49,38 @@ from toolkit.prompt_utils import concat_prompt_embeds
 VIDEO_DPO_ARCHS = ('minimax_h3',)
 
 
+def dpo_architecture_flags(trainer):
+    """(moss_t2i, krea_raw_t2i, h3_video): which DPO-capable architecture the trainer targets."""
+    model = trainer.model_config
+    # ModelConfig strips the UI variant suffix, including on hand-written YAML.
+    selected_arch = (getattr(trainer, 'config', None) or {}).get('model', {}).get('arch')
+    moss_t2i = model.arch == 'moss_image' and selected_arch not in ('moss_image:edit', 'moss_image:base_edit')
+    krea_raw_t2i = model.arch == 'krea2' and selected_arch in (None, 'krea2') and not getattr(model, 'assistant_lora_path', None)
+    # MiniMax-H3 (fl2va): text-to-video and first-frame i2v. The pre-quantized
+    # transformer's training adapter is a frozen live module on both arms and
+    # on the reference, so it cancels in the error deltas. The ref2va / omni /
+    # vsa variants condition on per-item reference media and stay out.
+    h3_video = model.arch == 'minimax_h3' and (selected_arch is None or selected_arch.split(':')[0] == 'minimax_h3')
+    return moss_t2i, krea_raw_t2i, h3_video
+
+
+def image_feedback_supported(trainer):
+    """Can this job capture periodic ranked-sample feedback (train.dpo_feedback)?
+
+    Feedback archives still images and encodes each to one [1, C, H, W] latent.
+    MOSS-Image and Krea 2 Raw text-to-image qualify. MiniMax-H3 renders video
+    latents (B, C, T, H, W) even for a single frame, so it is offline pairs only.
+    """
+    moss_t2i, krea_raw_t2i, _ = dpo_architecture_flags(trainer)
+    return bool(moss_t2i or krea_raw_t2i) and not trainer.model_config.model_kwargs.get('edit')
+
+
+def image_feedback_message(arch):
+    return (f'Periodic ranked sample feedback (train.dpo_feedback) captures still images and needs a 4D image latent '
+            f'per sample; {arch} renders video latents even for a still, so it supports offline chosen/rejected '
+            'pairs (loss_type: dpo) only. Remove train.dpo_feedback or train MOSS-Image / Krea 2 Raw.')
+
+
 def validate_dpo_config(trainer):
     train = trainer.train_config
     datasets = trainer.dataset_configs
@@ -60,17 +92,11 @@ def validate_dpo_config(trainer):
             return
 
     model = trainer.model_config
-    # ModelConfig strips the UI variant suffix, including on hand-written YAML.
-    selected_arch = getattr(trainer, 'config', {}).get('model', {}).get('arch')
-    moss_t2i = model.arch == 'moss_image' and selected_arch not in ('moss_image:edit', 'moss_image:base_edit')
-    krea_raw_t2i = model.arch == 'krea2' and selected_arch in (None, 'krea2') and not getattr(model, 'assistant_lora_path', None)
-    # MiniMax-H3 (fl2va): text-to-video and first-frame i2v. The pre-quantized
-    # transformer's training adapter is a frozen live module on both arms and
-    # on the reference, so it cancels in the error deltas. The ref2va / omni /
-    # vsa variants condition on per-item reference media and stay out.
-    h3_video = model.arch == 'minimax_h3' and (selected_arch is None or selected_arch.split(':')[0] == 'minimax_h3')
+    moss_t2i, krea_raw_t2i, h3_video = dpo_architecture_flags(trainer)
     if model.model_kwargs.get('edit') or not (moss_t2i or krea_raw_t2i or h3_video):
         raise ValueError('DPO supports MOSS-Image and Krea 2 Raw text-to-image LoRAs and MiniMax-H3 (fl2va) video LoRAs')
+    if feedback and not image_feedback_supported(trainer):
+        raise ValueError(image_feedback_message(model.arch))
     if train.noise_scheduler != 'flowmatch' or train.loss_target != 'noise':
         raise ValueError("DPO requires noise_scheduler: flowmatch and the default flow target")
     if (trainer.network_config is None or trainer.network_config.type != 'lora'
@@ -113,6 +139,12 @@ def validate_dpo_config(trainer):
         for dataset in datasets:
             # H3 control images condition the text embedding: shared, not per arm
             validate_dpo_config_options(dataset, allow_control=h3_video)
+            if not h3_video and getattr(dataset, 'dpo_pairs_path', None):
+                # a manifest row's control_path on a model without text-embedding controls: refused here and
+                # again at dataset admission, so cached and uncached training enforce one conditioning contract
+                from toolkit.data_loader import manifest_control_unsupported_message, manifest_declares_controls
+                if manifest_declares_controls(dataset.dpo_pairs_path):
+                    raise ValueError(manifest_control_unsupported_message(dataset.dpo_pairs_path, model.arch))
             if dataset.num_frames > 1 or dataset.auto_frame_count:
                 if not h3_video:
                     raise ValueError('Video preference pairs are supported for MiniMax-H3 only')
@@ -130,6 +162,64 @@ def validate_dpo_config(trainer):
         stochastic = stochastic_lora_modes(trainer.network_config)
         if stochastic:
             raise ValueError(sequential_stochastic_lora_message(stochastic))
+    if not feedback:
+        mixed = mixed_pair_batch_sizes(train, datasets)
+        if mixed is not None:
+            raise ValueError(mixed_pair_batch_sizes_message(mixed))
+
+
+def effective_pair_batch_sizes(train_config, dataset_configs):
+    """The per-iteration pair count each preference dataset yields (its own batch_size, else the train one)."""
+    sizes = []
+    for dataset in dataset_configs or []:
+        if not dataset_is_preference(dataset):
+            continue
+        size = getattr(dataset, 'batch_size', None)
+        sizes.append(int(size if size is not None else getattr(train_config, 'batch_size', 1) or 1))
+    return sizes
+
+
+def mixed_pair_batch_sizes(train_config, dataset_configs):
+    """Sorted distinct pair counts when a fixed accumulation window (gradient_accumulation_steps > 1) would mix
+    iterations of different sizes, else None. Buckets pad their last batch to batch_size, so within one dataset
+    every iteration carries the same number of pairs; datasets with different batch sizes are the reachable case."""
+    gas = getattr(train_config, 'gradient_accumulation_steps', 1)
+    if gas is None or gas <= 1:
+        return None
+    sizes = sorted(set(effective_pair_batch_sizes(train_config, dataset_configs)))
+    return sizes if len(sizes) > 1 else None
+
+
+def mixed_pair_batch_sizes_message(sizes):
+    listed = ', '.join(str(size) for size in sizes)
+    return ('Preference datasets with different batch sizes (' + listed + ') would give the iterations of one '
+            'gradient_accumulation_steps window different pair counts, and the window weights its iterations '
+            'equally, so pairs in the smaller iterations would count more. Use one batch_size for every '
+            'preference dataset or gradient_accumulation_steps: 1.')
+
+
+def window_pair_count_message(expected, got, gradient_accumulation_steps):
+    return (f'DPO accumulation window: expected {expected} pairs per iteration, got {got} (gradient_accumulation_'
+            f'steps={gradient_accumulation_steps}). The window weights its iterations equally, so a smaller '
+            'iteration would overweight its pairs. Use one batch_size for every preference dataset (buckets pad '
+            'their remainder batch, so a single dataset always yields batch_size pairs), or '
+            'gradient_accumulation_steps: 1.')
+
+
+def check_window_pair_count(trainer, batch_list):
+    """Fail closed when an iteration of a fixed accumulation window carries another pair count than its first.
+
+    The first iteration of a window records its count on the trainer (``_dpo_window_pair_count``); the optimizer
+    step and the OOM window discard clear it, and RAWR carries it with the pending gradients. Called before any
+    backward of the iteration, so a refused iteration leaves the pending window untouched.
+    """
+    count = sum(len(batch.file_items) for batch in batch_list if batch is not None)
+    expected = getattr(trainer, '_dpo_window_pair_count', None)
+    if expected is None:
+        trainer._dpo_window_pair_count = count
+    elif count != expected:
+        raise ValueError(window_pair_count_message(expected, count, trainer.train_config.gradient_accumulation_steps))
+    return count
 
 
 def sequential_passes_configured(train_config, dataset_configs):

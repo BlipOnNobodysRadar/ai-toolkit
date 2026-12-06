@@ -82,6 +82,21 @@ def _datasets(loader):
     return loader.dataset.datasets if isinstance(loader.dataset, ConcatDataset) else [loader.dataset]
 
 
+def effective_pair_controls(dataset_config, path, manifest_control, sd=None):
+    """The control files a preference item actually conditions on: the manifest row's control when it has one,
+    else the dataset-level ``control_path`` folder matches for its file stem (images, then videos the model takes),
+    resolved through the same lookup the item itself uses. Generated controls (``controls:``) are tracked by the
+    caller from the file list's control tables."""
+    if manifest_control:
+        return list(manifest_control) if isinstance(manifest_control, (list, tuple)) else [manifest_control]
+    if getattr(dataset_config, 'control_path', None) is None:
+        return []
+    from toolkit.dataloader_mixins import find_control_media
+    allow_video = bool(getattr(sd, 'supports_video_control_images', False)) if sd is not None else False
+    images, videos = find_control_media(dataset_config.control_path, path, allow_video)
+    return images + videos
+
+
 def dataset_identity(dataset):
     files = []
     captions = dataset.caption_dict or {}
@@ -90,6 +105,7 @@ def dataset_identity(dataset):
     records = dataset.file_list
     for pos in range(len(records)):
         weight = control = None
+        controls = []
         if isinstance(records, LazyFileList):
             rid = records.get_rid(pos)
             path, cfg = records.path(rid), records.config(rid)
@@ -99,19 +115,27 @@ def dataset_identity(dataset):
             if pair:
                 extras = pair[5] if len(pair) > 5 and pair[5] else {}
                 weight = float(cfg.loss_multiplier) * float(extras.get('pair_weight', 1.0))
-                control = extras.get('control_path')
+                # the manifest override, else the folder-resolved controls the built item would carry
+                controls = effective_pair_controls(cfg, path, extras.get('control_path'),
+                                                   getattr(records, 'sd_view', None))
+                for control_type in getattr(cfg, 'controls', None) or []:
+                    table = (getattr(records, 'control_tables', None) or {}).get(control_type)
+                    if table is not None and table[rid]:
+                        controls.append(table[rid])
         else:
             item = records[pos]
             path, cfg, fx, fy = item.path, item.dataset_config, item.flip_x, item.flip_y
             rejected, signature = getattr(item, 'rejected_path', None), getattr(item, 'dpo_pair_signature', None)
             weight, control = getattr(item, 'loss_multiplier', None), getattr(item, 'control_path', None)
+            controls = list(control) if isinstance(control, (list, tuple)) else ([control] if control else [])
+            controls.extend(getattr(item, 'control_video_paths', None) or [])
         from_dict = 'caption' in (captions.get(path) or {})
         caption = os.path.splitext(path)[0] + cfg.caption_ext
         entry = [_file_stamp(path), None if from_dict else _file_stamp(caption), fx, fy]
         if rejected:
             # the pair's effective weight (dataset multiplier x manifest row weight) and its ordered control
-            # conditioning change the next update as much as the clips do
-            controls = list(control) if isinstance(control, (list, tuple)) else ([control] if control else [])
+            # conditioning (manifest override or control_path folder match) change the next update as much as
+            # the clips do
             entry.extend([_file_stamp(rejected), signature, weight, [file_generation(c) for c in controls]])
         files.append(entry)
     configs = [vars(c).copy() for c in dataset.source_configs]

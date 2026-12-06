@@ -2483,6 +2483,11 @@ class SDTrainer(BaseSDTrainProcess):
         # batch next to full ones) combine into exactly the mean over all pairs of the iteration. Equal microbatches
         # reduce to the ordinary 1 / n_accum.
         pair_shares = _dpo_pair_shares(self.train_config, batch_list)
+        if pair_shares is not None and window_calls > 1:
+            # iterations of a fixed window are weighted equally, so every iteration must carry the same number of
+            # pairs; checked before any backward of this iteration (fail closed, Astra P0-3 re-audit)
+            from toolkit.diffusion_dpo import check_window_pair_count
+            check_window_pair_count(self, batch_list)
         for index, batch in enumerate(batch_list):
             if self.sd.is_multistage:
                 # handle multistage switching
@@ -2556,6 +2561,8 @@ class SDTrainer(BaseSDTrainProcess):
             with self.timer('optimizer_step'):
                 mark_update_commit(self, 'optimizer.step()')
                 self.optimizer.step()
+                # the next window records its own per-iteration pair count
+                self._dpo_window_pair_count = None
                 if dpo_window:
                     from toolkit.diffusion_dpo import publish_dpo_metrics
                     publish_dpo_metrics(self, defer_host=True)

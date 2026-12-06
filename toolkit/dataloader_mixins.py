@@ -700,6 +700,36 @@ def encode_first_frame_latents(sd, first_frames: torch.Tensor) -> torch.Tensor:
     return sd.encode_images(first_frames)
 
 
+def encode_first_frame_latents_per_item(sd, first_frames: torch.Tensor) -> torch.Tensor:
+    """``encode_first_frame_latents`` one keyframe at a time, concatenated along the batch.
+
+    The latent cacher encodes every item on its own (B=1), and the MiniMax-H3
+    recipe reseeds its posterior draw per call, so a keyframe's latent depends
+    on its batch position when several are encoded together: row 2 of a B=2
+    call draws the seed-42 stream's second block, not the first. Held-out
+    setup uses this so every held keyframe is bit-identical to the latent the
+    training cache would hold for it.
+    """
+    if first_frames.shape[0] <= 1:
+        return encode_first_frame_latents(sd, first_frames)
+    return torch.cat([encode_first_frame_latents(sd, first_frames[index:index + 1])
+                      for index in range(first_frames.shape[0])])
+
+
+VIDEO_FRAME_RATE_TOLERANCE = 1e-4
+
+
+def same_frame_rate(a, b) -> bool:
+    """Do two reported frame rates name one timebase?
+
+    Tight enough to tell NTSC rates from their integer neighbours (24000/1001
+    vs 24 and 30000/1001 vs 30 differ by about 1e-3 relative, so they are
+    refused), loose enough for two float representations of one rate (float32
+    storage vs float64 probe, 23.976023976 vs 24000/1001).
+    """
+    return math.isclose(float(a), float(b), rel_tol=VIDEO_FRAME_RATE_TOLERANCE, abs_tol=VIDEO_FRAME_RATE_TOLERANCE)
+
+
 def video_frame_plan(total_frames: int, video_fps: float, num_frames: int, dataset_config: 'DatasetConfig') -> List[int]:
     """The source frame indices a clip with ``total_frames`` at ``video_fps`` contributes for ``num_frames``.
 
@@ -835,8 +865,7 @@ class ImageProcessingDTOMixin:
             pair_source = getattr(self, 'dpo_frame_source', None)
             if pair_source is not None:
                 source_frames, source_fps = int(pair_source[0]), float(pair_source[1])
-                if total_frames != source_frames or not math.isclose(float(video_fps or 0.0), source_fps,
-                                                                      rel_tol=1e-3, abs_tol=1e-3):
+                if total_frames != source_frames or not same_frame_rate(float(video_fps or 0.0), source_fps):
                     raise ValueError(
                         f"Video metadata differs from the admitted pair plan ({source_frames} frames at "
                         f"{source_fps:g} fps): {self.path} has {total_frames} frames at {float(video_fps or 0.0):g} "
@@ -908,16 +937,30 @@ class ImageProcessingDTOMixin:
             if pos > 0:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, pos)
 
-                # Silently verify position was set correctly (no warnings unless debug mode)
-                if hasattr(self.dataset_config, 'debug') and self.dataset_config.debug:
-                    actual_pos = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
-                    if actual_pos != pos:
+                actual_pos = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
+                if actual_pos != pos:
+                    # Silently verify position was set correctly (no warnings unless debug mode)
+                    if hasattr(self.dataset_config, 'debug') and self.dataset_config.debug:
                         print_acc(f"Warning: Failed to set exact frame position. Requested: {pos}, Actual: {actual_pos}")
+                    if strict_pair:
+                        # a preference arm decodes exact indices only: PyAV counts decoded frames itself
+                        decode_with_pyav = True
 
             for frame_idx in unique_frame_idxs:
+                if decode_with_pyav:
+                    break
                 # skip past frames between targets without decoding them to images
                 while pos < frame_idx and cap.grab():
                     pos += 1
+                if pos != frame_idx:
+                    # grab() fell short: the next read() would return frame `pos` and it must not be stored under
+                    # `frame_idx`. A preference arm retries the exact indices with PyAV; an ordinary item re-seeks
+                    # to the index (its read below keeps the nearby-frame recovery when that fails too).
+                    if strict_pair:
+                        decode_with_pyav = True
+                        break
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+                    pos = frame_idx
 
                 ret, frame = cap.read()
                 if ret:
@@ -1370,6 +1413,37 @@ class InpaintControlFileItemDTOMixin:
         self.inpaint_tensor = None
                 
 
+def find_control_media(control_paths, media_path: str, allow_video_controls: bool = False):
+    """The control files a dataset-level ``control_path`` folder (or folders) holds for ``media_path``.
+
+    One match per folder, by file stem: an image first (``img_ext_list`` order),
+    else a video when the model takes video controls. Returns ``(images, videos)``.
+    This is the item's effective control conditioning when no manifest row
+    overrides it, so RAWR's dataset identity and the held-out cache revision
+    resolve controls through the same function as the item itself.
+    """
+    if control_paths is None:
+        return [], []
+    if not isinstance(control_paths, (list, tuple)):
+        control_paths = [control_paths]
+    file_name_no_ext = os.path.splitext(os.path.basename(media_path))[0]
+    images, videos = [], []
+    for control_path in control_paths:
+        for ext in img_ext_list:
+            candidate = os.path.join(control_path, file_name_no_ext + ext)
+            if os.path.exists(candidate):
+                images.append(candidate)
+                break
+        else:
+            if allow_video_controls:
+                for ext in video_ext_list:
+                    candidate = os.path.join(control_path, file_name_no_ext + ext)
+                    if os.path.exists(candidate):
+                        videos.append(candidate)
+                        break
+    return images, videos
+
+
 class ControlFileItemDTOMixin:
     def __init__(self: 'FileItemDTO', *args, **kwargs):
         if hasattr(super(), '__init__'):
@@ -1383,32 +1457,13 @@ class ControlFileItemDTOMixin:
         dataset_config: 'DatasetConfig' = kwargs.get('dataset_config', None)
         self.full_size_control_images = False
         if dataset_config.control_path is not None:
-            # find the control image path
-            control_path_list = dataset_config.control_path
-            if not isinstance(control_path_list, list):
-                control_path_list = [control_path_list]
             self.full_size_control_images = dataset_config.full_size_control_images
-            # we are using control images
-            img_path = kwargs.get('path', None)
-            file_name_no_ext = os.path.splitext(os.path.basename(img_path))[0]
-            
-            found_control_images = []
-            found_control_videos = []
+            # we are using control images: find them by file stem in the control folder(s)
             allow_video_controls = sd is not None and getattr(
                 sd, 'supports_video_control_images', False)
-            for control_path in control_path_list:
-                for ext in img_ext_list:
-                    if os.path.exists(os.path.join(control_path, file_name_no_ext + ext)):
-                        found_control_images.append(os.path.join(control_path, file_name_no_ext + ext))
-                        self.has_control_image = True
-                        break
-                else:
-                    if allow_video_controls:
-                        for ext in video_ext_list:
-                            if os.path.exists(os.path.join(control_path, file_name_no_ext + ext)):
-                                found_control_videos.append(os.path.join(control_path, file_name_no_ext + ext))
-                                self.has_control_image = True
-                                break
+            found_control_images, found_control_videos = find_control_media(
+                dataset_config.control_path, kwargs.get('path', None), allow_video_controls)
+            self.has_control_image = bool(found_control_images or found_control_videos)
             # control VIDEO paths ride on the item; the model encodes and
             # disk-caches them on first use (see minimax_h3 ref2va)
             self.control_video_paths = found_control_videos or None

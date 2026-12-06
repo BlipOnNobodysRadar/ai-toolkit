@@ -186,6 +186,9 @@ def training_state(trainer, checkpoint_step):
         'next_accumulation_step': counter,
         'gradients': gradients,
         'gradient_locations': locations,
+        # the pair count of the unfinished preference window's first iteration (None outside a window), so the
+        # continuation keeps refusing an iteration with another count
+        'dpo_window_pair_count': getattr(trainer, '_dpo_window_pair_count', None),
     }
     stochastic = getattr(trainer, '_rawr_stochastic', None)
     if stochastic is not None:
@@ -207,6 +210,9 @@ def restore_auxiliary_state(trainer, captured):
     state = payload.get('training_state') if isinstance(payload, dict) else None
     if not isinstance(state, dict):
         return
+    # the unfinished preference window's pair count travels with its pending gradients (both paths)
+    count = state.get('dpo_window_pair_count')
+    trainer._dpo_window_pair_count = int(count) if isinstance(count, int) and not isinstance(count, bool) else None
     stochastic = state.get('stochastic')
     if isinstance(stochastic, dict) and stochastic.get('supported'):
         return  # StochasticResume restored SNR and validated the datasets itself

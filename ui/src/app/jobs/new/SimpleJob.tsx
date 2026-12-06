@@ -44,6 +44,7 @@ import {
   handleModelArchChange,
   datasetPreset,
   isDpoEligible,
+  isImageFeedbackEligible,
   isVideoDpoEligible,
   isSequentialDpoPassesOn,
   isValidDpoBeta,
@@ -91,7 +92,9 @@ export default function SimpleJob({
   const isDpoActive = dpoEligible && jobConfig.config.process[0].train.loss_type === 'dpo';
   const sequentialDpoPasses = isSequentialDpoPassesOn(jobConfig.config.process[0].train.dpo_sequential_video_passes);
   const dpoFeedback = jobConfig.config.process[0].train.dpo_feedback;
-  const isDpoFeedbackActive = dpoEligible && isDpoFeedbackEnabled(dpoFeedback);
+  // ranked-sample feedback captures still images; a video DPO arch (MiniMax-H3) is offline pairs only
+  const feedbackEligible = dpoEligible && isImageFeedbackEligible(model.arch);
+  const isDpoFeedbackActive = feedbackEligible && isDpoFeedbackEnabled(dpoFeedback);
   const showDpoBeta = isDpoActive || isDpoFeedbackActive;
   const feedbackEvery = isValidDpoFeedbackEvery(dpoFeedback?.every)
     ? dpoFeedback.every
@@ -855,7 +858,7 @@ export default function SimpleJob({
                         label="Periodic ranked sample feedback (online DPO)"
                         docKey="train.dpo_feedback"
                         checked={isDpoFeedbackActive}
-                        disabled={isDpoActive}
+                        disabled={isDpoActive || !feedbackEligible}
                         onChange={checked => {
                           if (checked) {
                             applyDpoFeedbackMode(jobConfig, setJobConfig);
@@ -870,7 +873,13 @@ export default function SimpleJob({
                         subsequent feedback updates. This is separate from offline DPO, keeps the ordinary target
                         folder, and does not change Loss Type.
                       </p>
-                      {isDpoActive && (
+                      {!feedbackEligible && (
+                        <p className="mt-2 text-xs text-amber-300">
+                          Ranked sample feedback captures still images. {dpoReferenceName} renders video latents even
+                          for a single frame, so this architecture trains on offline chosen/rejected pairs only.
+                        </p>
+                      )}
+                      {isDpoActive && feedbackEligible && (
                         <p className="mt-2 text-xs text-amber-300">
                           Periodic sample feedback uses an ordinary loss. Switch Loss Type away from offline DPO to
                           enable it; choosing offline DPO clears this online mode.

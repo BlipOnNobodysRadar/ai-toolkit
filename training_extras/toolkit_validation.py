@@ -540,6 +540,20 @@ def _setup_revision(cfg):
         if pairs_path:
             files.add(os.fspath(pairs_path))
             files.update(_manifest_media_paths(pairs_path))
+        control_roots = _raw_value(dataset, 'control_path')
+        if control_roots:
+            # folder-resolved controls: the files the held items match by stem in the control folder(s), through
+            # the item's own lookup, so a matched control that changes rebuilds the cache (an unrelated file in
+            # the folder does not)
+            from toolkit.dataloader_mixins import find_control_media
+            media = []
+            if _config_path(dataset):
+                media.extend(_collect_files_from_root(_config_path(dataset)))
+            if pairs_path:
+                media.extend(_manifest_media_paths(pairs_path))
+            for path in media:
+                images, videos = find_control_media(control_roots, path, True)
+                files.update(images + videos)
     manifest = []
     for path in sorted(files):
         try:
@@ -660,8 +674,11 @@ def _encode_paired_arms(trainer, batch, device, dtype):
         if arm == 'chosen' and do_i2v and getattr(batch, 'first_frame_latents', None) is None:
             if pixels.ndim != 5:
                 raise ValueError('i2v paired validation needs the chosen clips\' first frames')
-            from toolkit.dataloader_mixins import encode_first_frame_latents
-            batch.first_frame_latents = encode_first_frame_latents(
+            # one keyframe per call, as the latent cacher does: the H3 recipe reseeds its
+            # posterior draw per call, so a B>1 call would give row 2 another latent than
+            # the one cached for that clip during training
+            from toolkit.dataloader_mixins import encode_first_frame_latents_per_item
+            batch.first_frame_latents = encode_first_frame_latents_per_item(
                 trainer.sd, pixels[:, 0].to(device, dtype=dtype)).detach()
         view = shallow_copy(batch)
         view.tensor = pixels

@@ -14,6 +14,15 @@ DiT, LoRA network and batch builders come from tests/test_h3_video_dpo.py.
   P1-5  no video bytes are read during a scan; cross-volume manifests; pooled manifest-only naming
   P1-6  RAWR dataset_identity sees row weight and control changes
   24 GB held setup: one arm per VAE call, text encoder staged after the VAE is parked
+
+Re-audit of 6ee131a9 (window 5A), the seven remaining edge cases, at the end of the file:
+  P0-3  a fixed accumulation window refuses iterations with another pair count (fail closed; RAWR carries the count)
+  P1-1  held i2v keyframes are encoded per item, bit-identical to the latent cache (real H3 posterior sampler)
+  P1-4  a failed grab() retries the exact index through PyAV; NTSC rates are not their integer neighbours
+  P1-5  the video pair key is the full file_generation record (inode / ctime), zero video byte reads
+  P1-6  folder-resolved controls enter RAWR dataset_identity and the held cache revision
+  P1    a manifest control_path on a model without text-embedding controls is refused (cached and uncached)
+  P1    image-only online feedback is refused on MiniMax-H3 (config time and capture)
 """
 import itertools
 import json
@@ -839,7 +848,8 @@ def test_held_setup_encodes_arms_one_at_a_time_and_stages_the_text_encoder_after
     assert [rows for _, rows, _ in vae_calls] == [pair_count, pair_count]  # one arm per VAE call, never 2B
     assert all(active == "cache_latents" for *_, active in vae_calls)
     keyframes = [event for event in events if event[0] == "keyframe"]
-    assert keyframes == [("keyframe", (pair_count, 3, 1, 64, 96), "cache_latents")]
+    # one keyframe per call (as the latent cacher encodes), never a B>1 call whose rows draw later seed blocks
+    assert keyframes == [("keyframe", (1, 3, 1, 64, 96), "cache_latents")] * pair_count
     te_calls = [event for event in events if event[0] == "te"]
     assert te_calls == [("te", ("held one",), True, "cache_text_encoder"), ("te", ("held two",), False, "cache_text_encoder")]
     assert kinds.index("te") > max(index for index, kind in enumerate(kinds) if kind in ("vae", "keyframe"))
@@ -856,3 +866,432 @@ def test_held_setup_encodes_arms_one_at_a_time_and_stages_the_text_encoder_after
     assert torch.all(entry["first_frame_latents"] == 7.0)
     assert len(entry["embeds"].text_embeds) == pair_count and entry["loss_multipliers"] == [1.0, 0.5]
     assert entry["chosen_image_ids"] == ["h1.mp4", "h2.mp4"]
+
+
+# ===========================================================================
+# Astra 6.2 re-audit of 6ee131a9 (window 5A): the seven remaining edge cases
+# ===========================================================================
+# P0-3 (re-audit): a fixed accumulation window refuses iterations with another pair count
+# ---------------------------------------------------------------------------
+def _window_trainer(sd, gas, sequential):
+    network, network_config = _make_network(sd)
+    trainer = _make_trainer(sd, network, network_config, dpo_anchor_weight=8.0, dpo_sft_weight=0.5,
+                            gradient_accumulation_steps=gas, dpo_sequential_video_passes=sequential)
+    trainer.process_general_training_batch = _deterministic_preprocess(trainer)
+    _perturb_lora(network)
+    trainer.lr_scheduler = SimpleNamespace(step=lambda: None)
+    return trainer, network
+
+
+def _open_window(trainer, network):
+    _clear_grads(network)
+    trainer._dpo_metric_totals = None
+    trainer._dpo_window_pair_count = None
+
+
+def _iteration(trainer, batches):
+    """One trainer call (host iteration) of an open window; the host steps later so gradients stay put."""
+    trainer.is_grad_accumulation_step = True
+    trainer.steps_this_boundary = 0
+    trainer.additional_logs = {}
+    return SDTrainer.hook_train_loop(trainer, batches)
+
+
+def _grads(network):
+    return {name: p.grad.detach().clone() for name, p in network.named_parameters()
+            if p.requires_grad and p.grad is not None}
+
+
+@pytest.mark.parametrize("sequential", [True, False], ids=["sequential", "concatenated"])
+def test_unequal_pair_counts_across_accumulation_steps_fail_closed_before_any_backward(sequential):
+    """Astra's probe: gradient_accumulation_steps=2, an iteration of 3 pairs then one of 1 pair."""
+    trainer, network = _window_trainer(_PairSeededSD(), gas=2, sequential=sequential)
+    four = _make_pairs(4, (1.0, 0.5, 2.0, 0.25))
+    _use_dtype(trainer, four, torch.float64)
+    three, one = _slice_pairs(four, 0, 3), _slice_pairs(four, 3, 4)
+
+    _open_window(trainer, network)
+    _iteration(trainer, [three])
+    assert trainer._dpo_window_pair_count == 3
+    after_first = _grads(network)
+    with pytest.raises(ValueError, match=r"expected 3 pairs per iteration, got 1 \(gradient_accumulation_steps=2\)"):
+        _iteration(trainer, [one])
+    # refused before any backward: the pending window is exactly what the first iteration left
+    assert _grads(network).keys() == after_first.keys()
+    assert all(torch.equal(after_first[name], grad) for name, grad in _grads(network).items())
+    assert trainer._dpo_window_pair_count == 3
+
+    # equal counts: two iterations of 2 pairs accumulate exactly the single 4-pair batch gradient
+    _open_window(trainer, network)
+    _iteration(trainer, [_slice_pairs(four, 0, 2)])
+    _iteration(trainer, [_slice_pairs(four, 2, 4)])
+    window_grads = _grads(network)
+    trainer.train_config.gradient_accumulation_steps = 1
+    _open_window(trainer, network)
+    _iteration(trainer, [four])
+    single_grads = _grads(network)
+    trainer.train_config.gradient_accumulation_steps = 2
+    assert window_grads.keys() == single_grads.keys()
+    for name, grad in single_grads.items():
+        assert torch.allclose(grad, window_grads[name], atol=1e-10, rtol=0.0), name
+    # a microbatch list inside one iteration still weights pairs exactly; the iteration total is what must match
+    _open_window(trainer, network)
+    _iteration(trainer, [_slice_pairs(four, 0, 1), _slice_pairs(four, 1, 2)])
+    assert trainer._dpo_window_pair_count == 2
+    _iteration(trainer, [_slice_pairs(four, 2, 4)])
+    # the optimizer step clears the count, so the next window may use another (consistent) count
+    trainer._dpo_window_pair_count = None
+    _iteration(trainer, [three])
+    assert trainer._dpo_window_pair_count == 3
+
+
+def test_window_pair_count_resets_at_the_optimizer_step_and_on_window_discard_and_rides_with_rawr(tmp_path):
+    from test_accumulation_window import trainer as window_fixture, target
+    from training_extras import rawr_checkpoint
+    f, p, raw = window_fixture(tmp_path, gas=2, rawr=False)
+    f.train_config.loss_type = "dpo"
+    train_one = f.train_single_accumulation
+    f.train_single_accumulation = lambda batch, accum_scale: train_one(target(f.step_num), accum_scale)
+
+    def run(step, pairs):
+        f.step_num = step
+        f.is_grad_accumulation_step = True
+        f._setup_accumulation_iteration()
+        torch.manual_seed(5000 + step)
+        batch = SimpleNamespace(file_items=[object()] * pairs, _feedback_pair_id=None)
+        _, did_oom = f._run_train_step(step, [batch], raw)
+        assert not did_oom
+        f._end_loop_iteration(step)
+
+    run(0, 2)
+    assert f._dpo_window_pair_count == 2
+    run(1, 2)  # the window's update
+    assert len(f.seen_updates) == 1 and f._dpo_window_pair_count is None
+    run(2, 3)  # a new window may carry another count
+    assert f._dpo_window_pair_count == 3
+    with pytest.raises(ValueError, match=r"expected 3 pairs per iteration, got 1"):
+        run(3, 1)
+    assert len(f.seen_updates) == 1
+    # the OOM window discard forgets the count with the pending gradients
+    f._discard_accumulation_window(raw)
+    assert f._dpo_window_pair_count is None and p.grad is None
+    # RAWR: the count travels with the unfinished window and comes back on resume
+    f._dpo_window_pair_count, f.grad_accumulation_step, f.step_num = 3, 1, 4
+    f._rawr_stochastic = SimpleNamespace(state_dict=lambda: {"supported": True})
+    state = rawr_checkpoint.training_state(f, checkpoint_step=4)
+    assert state["dpo_window_pair_count"] == 3
+    resumed = SimpleNamespace()
+    rawr_checkpoint.restore_auxiliary_state(resumed, {"payload": {"training_state": state}})
+    assert resumed._dpo_window_pair_count == 3
+    rawr_checkpoint.restore_auxiliary_state(
+        resumed, {"payload": {"training_state": dict(state, dpo_window_pair_count=None)}})
+    assert resumed._dpo_window_pair_count is None
+
+
+def test_mixed_preference_batch_sizes_are_refused_with_accumulation_steps():
+    mixed = [_video_dataset(batch_size=3), _video_dataset(batch_size=1)]
+    with pytest.raises(ValueError, match=r"different batch sizes \(1, 3\).*gradient_accumulation_steps: 1"):
+        validate_dpo_config(_h3_trainer(mixed, gradient_accumulation_steps=2))
+    validate_dpo_config(_h3_trainer(mixed))  # one iteration per update: every pair already weighs the same
+    validate_dpo_config(_h3_trainer([_video_dataset(batch_size=2), _video_dataset(batch_size=2)],
+                                    gradient_accumulation_steps=2))
+    validate_dpo_config(_h3_trainer([_video_dataset(), _video_dataset()], gradient_accumulation_steps=2,
+                                    batch_size=2))
+
+
+# ---------------------------------------------------------------------------
+# P1-1 (re-audit): held i2v keyframes are encoded one item at a time
+# ---------------------------------------------------------------------------
+def _tiny_h3_vae():
+    """A real MiniMaxH3VideoVAE (its encoder, posterior sampler and fp16 rounding) at toy width, CPU."""
+    from extensions_built_in.diffusion_models.minimax_h3.src.vae import MiniMaxH3VideoVAE
+    torch.manual_seed(0)
+    return MiniMaxH3VideoVAE(latent_channels=4, block_out_channels=(8, 8, 8, 8, 8, 8), layers_per_block=1,
+                             norm_num_groups=4, decoder_num_layers=1, decoder_heads=1, decoder_head_dim=8,
+                             tiling=False).eval().requires_grad_(False)
+
+
+def test_held_keyframes_match_per_item_caching_with_the_real_h3_posterior_sampler():
+    from extensions_built_in.diffusion_models.minimax_h3.minimax_h3 import MinimaxH3Model
+    from toolkit.dataloader_mixins import encode_first_frame_latents, encode_first_frame_latents_per_item
+    vae = _tiny_h3_vae()
+    recipe = SimpleNamespace(vae=vae, video_vae=vae, vae_device_torch=torch.device("cpu"), keyframe_fp16_round=True)
+
+    class _RealKeyframeSd:
+        torch_dtype = torch.float32
+
+        def encode_keyframe_latents(self, clips):
+            return MinimaxH3Model.encode_keyframe_latents(recipe, clips)  # the production recipe, unbound
+
+        def encode_images(self, pixels):
+            raise AssertionError("i2v keyframes must go through the keyframe recipe")
+
+    sd = _RealKeyframeSd()
+    frames = torch.rand(2, 3, 32, 32, generator=torch.Generator().manual_seed(3)) * 2 - 1
+    # what the latent cacher holds for each clip: one item per call (B=1)
+    cached = torch.cat([encode_first_frame_latents(sd, frames[i:i + 1]) for i in range(2)])
+    # Astra's probe: one B=2 call seeds once, so row 2 draws the seed-42 stream's second block
+    batched = encode_first_frame_latents(sd, frames)
+    assert torch.equal(batched[0], cached[0])
+    assert (batched[1] != cached[1]).all(), "every value of row 2 differs from its cached keyframe"
+    # the per-item encoder is bit-identical to the cache, row for row
+    assert torch.equal(encode_first_frame_latents_per_item(sd, frames), cached)
+
+    # held setup uses it: a 2-pair i2v batch gets the cached keyframes exactly
+    clips = torch.zeros(2, 5, 3, 32, 32)
+    clips[:, 0] = frames
+    dataset_config = SimpleNamespace(do_i2v=True, do_audio=False)
+    batch = SimpleNamespace(latents=None, rejected_latents=None, tensor=clips, rejected_tensor=clips.clone(),
+                            first_frame_latents=None, num_frames=5, dataset_config=dataset_config)
+
+    def preprocess(view, **kwargs):
+        view.latents = torch.zeros(view.tensor.shape[0], 4, 1, 2, 2)
+
+    trainer = SimpleNamespace(sd=sd, process_general_training_batch=preprocess)
+    tv._encode_paired_arms(trainer, batch, torch.device("cpu"), torch.float32)
+    assert torch.equal(batch.first_frame_latents, cached)
+    assert batch.tensor is None and batch.rejected_tensor is None
+
+
+# ---------------------------------------------------------------------------
+# P1-4 (re-audit): a failed grab() never stores another frame; NTSC rates are not their neighbours
+# ---------------------------------------------------------------------------
+class _GrabFailCapture(_FlakyCapture):
+    """cv2.VideoCapture whose grab() fails once at one sequential position, for one clip only."""
+
+    def __init__(self, real, path, target, fail_grab_at):
+        super().__init__(real, path, target, fail_from=10 ** 9)
+        self._fail_grab_at = fail_grab_at
+        self._failed = False
+
+    def grab(self):
+        if self._active and not self._failed and self._pos == self._fail_grab_at:
+            self._failed = True
+            return False
+        return super().grab()
+
+
+def test_a_failed_grab_decodes_the_exact_frame_with_pyav_instead_of_storing_the_wrong_one(tmp_path, monkeypatch):
+    import av
+    chosen, rejected = _pair_tree(tmp_path / "grab")
+    cfg = _video_config(chosen, rejected, cache_latents_to_disk=False)  # plan [0, 3, 6, 8, 11], decoded at access
+    target = os.path.normcase(os.path.abspath(str(rejected / "a.mp4")))
+    clean = AiToolkitDataset(cfg, batch_size=1, sd=_FakeVideoSd())._get_single_item(0)
+    clean_rejected = clean.rejected_item.tensor.clone()
+    assert not torch.equal(clean_rejected[0], clean_rejected[1]), "the probe clip's frames differ"
+
+    real_capture, real_open = cv2.VideoCapture, av.open
+    opened = []
+
+    @contextmanager
+    def spying_open(path, *args, **kwargs):
+        opened.append(os.path.normcase(os.path.abspath(path)))
+        with real_open(path, *args, **kwargs) as container:
+            yield container
+
+    # grab() fails while advancing 2 -> 3: before the fix read() returned frame 2 and it was stored as frame 3
+    monkeypatch.setattr(cv2, "VideoCapture",
+                        lambda path: _GrabFailCapture(real_capture, path, target, fail_grab_at=2))
+    monkeypatch.setattr(av, "open", spying_open)
+    flaky = AiToolkitDataset(cfg, batch_size=1, sd=_FakeVideoSd())._get_single_item(0)
+    assert torch.equal(flaky.rejected_item.tensor, clean_rejected)
+    assert torch.equal(flaky.tensor, clean.tensor)
+    assert opened == [target], "only the arm whose grab() failed is retried, through PyAV"
+
+    # PyAV short of the target index as well: the pair fails naming both clips, nothing is substituted
+    @contextmanager
+    def truncated_open(path, *args, **kwargs):
+        with real_open(path, *args, **kwargs) as container:
+            yield _TruncatedContainer(container, 3) if os.path.normcase(os.path.abspath(path)) == target else container
+
+    monkeypatch.setattr(av, "open", truncated_open)
+    with pytest.raises(Exception, match=r"Failed to read frames \[3, 6, 8, 11\].*chosen=.*a\.mp4, rejected=.*a\.mp4"):
+        AiToolkitDataset(cfg, batch_size=1, sd=_FakeVideoSd())._get_single_item(0)
+
+
+def test_ntsc_frame_rates_are_rejected_next_to_their_integer_neighbours(tmp_path):
+    from toolkit.dataloader_mixins import same_frame_rate
+    assert not same_frame_rate(24000 / 1001, 24.0) and not same_frame_rate(30000 / 1001, 30.0)
+    assert not same_frame_rate(23.976, 24.0) and not same_frame_rate(29.97, 30.0)  # as cv2 stores the NTSC rates
+    assert same_frame_rate(24.0, 24.0000) and same_frame_rate(24000 / 1001, 23.976023976)
+    assert same_frame_rate(np.float32(24000 / 1001), 24000 / 1001)  # size-database float32 against a live float64
+
+    def pair(name, chosen_fps, rejected_fps):
+        chosen, rejected = tmp_path / name / "chosen", tmp_path / name / "rejected"
+        _write_clip_fps(chosen / "a.mp4", (10, 20, 255), fps=chosen_fps)
+        _write_clip_fps(rejected / "a.mp4", (255, 20, 10), fps=rejected_fps)
+        (chosen / "a.txt").write_text("caption")
+        return _video_config(chosen, rejected, cache_latents_to_disk=False)
+
+    for name, chosen_fps, mate_fps in (("ntsc24", 24.0, 24000 / 1001), ("ntsc30", 30.0, 30000 / 1001)):
+        with pytest.raises(ValueError,
+                           match=r"Video frame rates differ: chosen=(24|30) fps, rejected=(23\.976|29\.97) fps"):
+            AiToolkitDataset(pair(name, chosen_fps, mate_fps), batch_size=1, sd=None)
+    # both arms at the same NTSC rate are admitted and share one plan source
+    ds = AiToolkitDataset(pair("same", 24000 / 1001, 24000 / 1001), batch_size=1, sd=_FakeVideoSd())
+    item = ds._get_single_item(0)
+    assert item.dpo_frame_source[0] == 12 and item.dpo_frame_source[1] == pytest.approx(23.976, abs=1e-3)
+
+
+# ---------------------------------------------------------------------------
+# P1-5 (re-audit): the pair key is the full file_generation record
+# ---------------------------------------------------------------------------
+def test_atomic_replacement_preserving_size_and_mtime_changes_the_pair_key_without_reading_video_bytes(
+        tmp_path, monkeypatch):
+    from toolkit import cache_identity
+    from toolkit.data_loader import _pair_generation
+    manifest, _, cfg = _manifest_dataset(tmp_path)
+    before = AiToolkitDataset(cfg, batch_size=1, sd=None)
+    item = before._get_single_item(0)
+    mate = item.rejected_item.path
+    old = os.stat(mate)
+    with open(mate, "rb") as stream:
+        payload = stream.read()
+    # an atomic replacement with the same bytes and the original mtime: a new inode / creation time only
+    staged = mate + ".staged"
+    with open(staged, "wb") as stream:
+        stream.write(payload)
+    os.utime(staged, ns=(old.st_atime_ns, old.st_mtime_ns))
+    os.replace(staged, mate)
+    new = os.stat(mate)
+    assert (new.st_size, new.st_mtime_ns) == (old.st_size, old.st_mtime_ns)
+    assert new.st_ino != old.st_ino or new.st_ctime_ns != old.st_ctime_ns
+
+    import builtins
+    real_open = builtins.open
+
+    def guarded_open(file, mode="r", *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)) and str(file).lower().endswith(".mp4") and "b" in mode and "r" in mode:
+            raise AssertionError(f"video bytes read during the dataset scan: {file}")
+        return real_open(file, mode, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "open", guarded_open)
+        after = AiToolkitDataset(cfg, batch_size=1, sd=None)
+    other = next(after._get_single_item(i) for i in range(2)
+                 if os.path.normcase(after._get_single_item(i).path) == os.path.normcase(item.path))
+    assert other.get_latent_info_dict()["dpo_pair_signature"] != item.get_latent_info_dict()["dpo_pair_signature"]
+    assert other.get_latent_path() != item.get_latent_path()
+    assert other.rejected_item.get_latent_path() != item.rejected_item.get_latent_path()
+
+    # the stat-level contract, independent of what this filesystem does on replace
+    base = _pair_generation(mate)
+    assert base == _pair_generation(mate)
+    real_metadata = cache_identity._file_metadata
+    for field in ("ino", "ctime_ns", "dev", "size", "mtime_ns"):
+        def bumped(path, _field=field):
+            meta = real_metadata(path)
+            meta[_field] = meta[_field] + 1
+            return meta
+        with monkeypatch.context() as patch:
+            patch.setattr(cache_identity, "_file_metadata", bumped)
+            assert _pair_generation(mate) != base, field
+    assert _pair_generation(mate) == base
+
+
+# ---------------------------------------------------------------------------
+# P1-6 (re-audit): folder-resolved controls enter RAWR identity and the held cache revision
+# ---------------------------------------------------------------------------
+def test_folder_resolved_controls_enter_rawr_identity_and_the_held_cache_revision(tmp_path):
+    from test_h3_video_dpo import _make_clip_tree
+    from training_extras.rawr_stochastic import effective_pair_controls
+    chosen, rejected = _make_clip_tree(tmp_path / "train", ["a.mp4", "b.mp4"])
+    control_dir = tmp_path / "controls"
+    matched = _write_png(control_dir / "a.png")  # a.mp4's control, by stem
+    unrelated = _write_png(control_dir / "zzz.png", value=50)  # no item has this stem
+    cfg = _video_config(chosen, rejected, control_path=str(control_dir), cache_latents_to_disk=False)
+    sd = _FakeVideoSd()  # encodes controls in its text embeddings, so control_path is admitted
+
+    def identity():
+        return dataset_identity(AiToolkitDataset(cfg, batch_size=1, sd=sd))
+
+    ds = AiToolkitDataset(cfg, batch_size=1, sd=sd)
+    items = [ds._get_single_item(i) for i in range(2)]
+    carried = {os.path.basename(item.path): item.control_path for item in items}
+    assert carried == {"a.mp4": str(matched), "b.mp4": None}
+    held = SimpleNamespace(datasets=[{"folder_path": str(chosen), "rejected_path": str(rejected),
+                                      "control_path": str(control_dir), "num_frames": 5}],
+                           seed=1, max_batches=2, resolution=64)
+    base_identity, base_revision = identity(), tv._setup_revision(held)
+    assert identity() == base_identity and tv._setup_revision(held) == base_revision  # stable
+
+    def rewrite(path):
+        stat = path.stat()
+        _write_png(path, size=(128, 96), value=200)
+        os.utime(path, ns=(stat.st_atime_ns + 2_000_000_000, stat.st_mtime_ns + 2_000_000_000))
+
+    rewrite(matched)  # the control a.mp4 actually conditions on
+    changed_identity, changed_revision = identity(), tv._setup_revision(held)
+    assert changed_identity != base_identity
+    assert changed_revision != base_revision
+    rewrite(unrelated)  # a file in the folder no item matches: neither identity moves
+    assert identity() == changed_identity
+    assert tv._setup_revision(held) == changed_revision
+    # the manifest override wins over the folder match; an item without a match has no control
+    assert effective_pair_controls(cfg, str(chosen / "a.mp4"), None, sd) == [str(matched)]
+    assert effective_pair_controls(cfg, str(chosen / "a.mp4"), str(unrelated), sd) == [str(unrelated)]
+    assert effective_pair_controls(cfg, str(chosen / "b.mp4"), None, sd) == []
+
+
+# ---------------------------------------------------------------------------
+# P1 (re-audit): a manifest control_path on a model without text-embedding controls is refused
+# ---------------------------------------------------------------------------
+def test_manifest_control_is_refused_on_models_without_text_embedding_controls_in_both_cache_modes(tmp_path):
+    from test_dpo_dataset import FakeSd  # MOSS/Krea-like: encode_control_in_text_embeddings = False
+    for cached in (True, False):
+        manifest, control, cfg = _manifest_dataset(tmp_path / f"cached_{cached}", cache_text_embeddings=cached)
+        with pytest.raises(ValueError, match=r"Invalid DPO pair: DPO manifest control_path needs a model that encodes "
+                                             r"control images in its text embeddings.*held_1\.mp4"):
+            AiToolkitDataset(cfg, batch_size=1, sd=FakeSd())
+        if not cached:
+            # the same manifest is admitted with no model and by a model that folds controls into its text
+            # embedding (the uncached config: these stubs have no text encoder to run a cache pass with)
+            assert len(AiToolkitDataset(cfg, batch_size=1, sd=None).file_list) == 2
+            assert len(AiToolkitDataset(cfg, batch_size=1, sd=_FakeVideoSd()).file_list) == 2
+    # and at config time, before any dataset is built
+    manifest, _, _ = _manifest_dataset(tmp_path / "config")
+    moss = _h3_trainer([DatasetConfig(dpo_pairs_path=str(manifest), buckets=True, cache_text_embeddings=True)],
+                       arch="moss_image")
+    with pytest.raises(ValueError, match=r"DPO manifest control_path needs a model.*moss_image.*pairs\.jsonl"):
+        validate_dpo_config(moss)
+    validate_dpo_config(_h3_trainer([DatasetConfig(dpo_pairs_path=str(manifest), buckets=True,
+                                                   cache_text_embeddings=True, num_frames=5,
+                                                   cache_latents_to_disk=True)]))
+    rows = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
+    for row in rows:
+        row.pop("control_path", None)
+    plain_manifest = _write_manifest(tmp_path / "plain" / "pairs.jsonl", rows)
+    validate_dpo_config(_h3_trainer([DatasetConfig(dpo_pairs_path=str(plain_manifest), buckets=True,
+                                                   cache_text_embeddings=True)], arch="moss_image"))
+
+
+# ---------------------------------------------------------------------------
+# P1 (re-audit): image-only online feedback is refused on MiniMax-H3
+# ---------------------------------------------------------------------------
+def test_image_feedback_is_refused_on_h3_at_config_time_and_at_capture():
+    from toolkit.diffusion_dpo import image_feedback_supported
+    from toolkit.feedback_samples import assert_image_feedback_supported, capture_feedback_samples
+    feedback = {"every": 10, "start_after": 0}
+    # feedback rides on an ordinary loss over an ordinary (non-preference) dataset
+    clips = [DatasetConfig(folder_path="E:/clips", buckets=True, num_frames=124, cache_latents_to_disk=True)]
+    for selected in ("minimax_h3", "minimax_h3:e3"):
+        h3 = _h3_trainer(clips, selected=selected, loss_type="mse", dpo_feedback=feedback)
+        assert not image_feedback_supported(h3)
+        with pytest.raises(ValueError,
+                           match=r"dpo_feedback.*minimax_h3 renders video latents.*offline chosen/rejected pairs"):
+            validate_dpo_config(h3)
+        with pytest.raises(ValueError, match=r"renders video latents"):
+            assert_image_feedback_supported(h3)
+        h3.accelerator = SimpleNamespace(is_main_process=True)
+        h3.sd = None  # never reached
+        with pytest.raises(ValueError, match=r"renders video latents"):
+            capture_feedback_samples(h3, SimpleNamespace(prompts=["a"]), [SimpleNamespace(seed=1)])
+    # offline H3 pairs stay valid, and the image text-to-image models keep feedback
+    validate_dpo_config(_h3_trainer([_video_dataset()]))
+    plain = [DatasetConfig(folder_path="E:/plain", buckets=True)]
+    moss = _h3_trainer(plain, arch="moss_image", loss_type="mse", dpo_feedback=feedback)
+    krea = _h3_trainer(plain, arch="krea2", assistant=None, loss_type="mse", dpo_feedback=feedback)
+    for trainer in (moss, krea):
+        assert image_feedback_supported(trainer)
+        validate_dpo_config(trainer)
+        assert_image_feedback_supported(trainer)

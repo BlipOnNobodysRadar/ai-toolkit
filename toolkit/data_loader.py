@@ -30,7 +30,7 @@ from toolkit.buckets import get_bucket_for_image_size, BucketResolution
 from toolkit.config_modules import DatasetConfig, preprocess_dataset_raw_config, dataset_is_preference
 from toolkit.dataloader_mixins import CaptionMixin, BucketsMixin, LatentCachingMixin, Augments, CLIPCachingMixin, ControlCachingMixin, TextEmbeddingCachingMixin
 from toolkit.data_transfer_object.data_loader import FileItemDTO, DataLoaderBatchDTO, read_media_size
-from toolkit.dataloader_mixins import compute_auto_frame_count
+from toolkit.dataloader_mixins import compute_auto_frame_count, same_frame_rate
 from toolkit.lazy_file_list import LazyFileList, ItemSDView
 from toolkit.size_database import SizeDatabase, size_cache_key
 from toolkit.print import print_acc
@@ -87,14 +87,19 @@ def _pair_digest(path, digests):
     return digests[key]
 
 
+_GENERATION_FIELDS = ("path", "size", "mtime_ns", "ctime_ns", "ino", "dev")
+
+
 def _pair_generation(path):
-    """Stat identity of a video arm: canonical absolute path, size and mtime_ns. Videos are never read for
-    hashing (zero-source-byte-hashing); an in-place rewrite that keeps size and mtime is this identity's
-    documented limit, see toolkit.cache_identity.file_generation."""
+    """Stat identity of a video arm: the full ``file_generation()`` record (canonical absolute path, size,
+    mtime_ns, ctime_ns, inode and device). Videos are never read for hashing (zero-source-byte-hashing). An
+    atomic replacement that preserves size and mtime still lands on a new inode / creation time, so it changes
+    this key; an in-place rewrite that keeps every stat field is the documented limit, see
+    toolkit.cache_identity.file_generation."""
     generation = file_generation(path)
     if not generation or not generation.get("exists"):
         raise FileNotFoundError(path)
-    return f"gen:{generation['path']}|{generation['size']}|{generation['mtime_ns']}"
+    return "gen:" + "|".join(str(generation.get(field, 0)) for field in _GENERATION_FIELDS)
 
 
 def validate_dpo_roots(folder_path: str, rejected_path: str):
@@ -226,6 +231,38 @@ def read_dpo_pairs_manifest(manifest_path: str, extensions=None, default_caption
     if not rows:
         raise ValueError(f"DPO pair manifest has no pairs: {manifest_path}")
     return rows
+
+
+def manifest_declares_controls(manifest_path) -> bool:
+    """Does a JSONL pair manifest name a ``control_path`` on any row?
+
+    A light scan for config-time checks; unreadable or malformed rows are left
+    to ``read_dpo_pairs_manifest`` to report.
+    """
+    import json
+    try:
+        with open(manifest_path, 'r', encoding='utf-8') as stream:
+            for line in stream:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and row.get('control_path'):
+                    return True
+    except (OSError, TypeError):
+        return False
+    return False
+
+
+def manifest_control_unsupported_message(where, arch=None):
+    model = f"this model ({arch})" if arch else "this model"
+    return (f"DPO manifest control_path needs a model that encodes control images in its text embeddings "
+            f"(MiniMax-H3); {model} does not, so cached text embeddings would silently drop the control that "
+            f"uncached training refuses. Remove control_path from the manifest rows or train a model with "
+            f"text-embedding controls. Offending pair/manifest: {where}")
 
 
 def validate_dpo_config_options(dataset_config: 'DatasetConfig', allow_control: bool = False):
@@ -922,6 +959,12 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
                     raise ValueError(f"Invalid DPO pair: chosen={path}, rejected={mate}: {e}") from e
                 row = manifest_rows.get(path)
                 if row is not None:
+                    if (row['control_path'] and self.sd is not None
+                            and not getattr(self.sd, 'encode_control_in_text_embeddings', False)):
+                        # admission, before any cache pass: cached and uncached DPO must honour one contract
+                        raise ValueError("Invalid DPO pair: " + manifest_control_unsupported_message(
+                            f"chosen={path}, rejected={mate}, control_path={row['control_path']}",
+                            getattr(self.sd, 'arch', None)))
                     # pair_weight multiplies the dataset loss_multiplier when the item is built
                     extras.update(caption=row['prompt'], control_path=row['control_path'],
                                   pair_weight=row['loss_multiplier'])
@@ -1029,9 +1072,10 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
                 if int(total_frames[index]) != int(mate_frames):
                     raise ValueError(f"Invalid DPO pair: chosen={path}, rejected={mate}: Video frame counts differ: "
                                      f"chosen={int(total_frames[index])}, rejected={int(mate_frames)}")
-                if not math.isclose(float(fps[index]), float(mate_fps), rel_tol=1e-3, abs_tol=1e-3):
+                if not same_frame_rate(fps[index], mate_fps):
+                    # 1e-4: 24000/1001 vs 24 and 30000/1001 vs 30 (about 1e-3 apart) are different timebases
                     raise ValueError(f"Invalid DPO pair: chosen={path}, rejected={mate}: Video frame rates differ: "
-                                     f"chosen={float(fps[index]):g} fps, rejected={float(mate_fps):g} fps")
+                                     f"chosen={float(fps[index]):.6g} fps, rejected={float(mate_fps):.6g} fps")
 
         to_store = np.flatnonzero(was_read & ~is_audio)
         if len(to_store) > 0:

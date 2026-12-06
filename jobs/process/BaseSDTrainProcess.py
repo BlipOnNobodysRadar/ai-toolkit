@@ -830,6 +830,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
         optimizer.zero_grad(set_to_none=True)
         pending_grads.discard(optimizer)
         self._dpo_metric_totals = None
+        self._dpo_window_pair_count = None
         self.additional_logs = {}
         if getattr(self, 'training_extras', None) is not None:
             self.training_extras.edm.zero_grad()

@@ -22,6 +22,10 @@ export const isVideoDpoEligible = (archName: string | undefined): boolean =>
 export const isDpoEligible = (archName: string | undefined): boolean =>
   isImageDpoEligible(archName) || isVideoDpoEligible(archName);
 
+/** Periodic ranked-sample feedback archives still images and encodes each to one 4D latent. A video DPO
+ * architecture renders video latents even for a single frame, so it never qualifies (offline pairs only). */
+export const isImageFeedbackEligible = (archName: string | undefined): boolean => !isVideoDpoEligible(archName);
+
 /** Sequential chosen/rejected micro-passes: omitted = automatic (on for video latents). */
 export const isSequentialDpoPassesOn = (value: unknown): boolean => value !== false;
 
@@ -123,6 +127,11 @@ export const applyDpoFeedbackMode = (
   // offline DPO loss. The editor disables the switch in that state, and this
   // guard keeps programmatic callers from persisting an invalid combination.
   if (process.train.loss_type === 'dpo') {
+    return false;
+  }
+  // Feedback captures still images (one 4D latent per sample). A video architecture (MiniMax-H3) renders video
+  // latents even for a still, so the trainer refuses train.dpo_feedback there: offline pairs only.
+  if (!isImageFeedbackEligible(process.model.arch)) {
     return false;
   }
   const current = isDpoFeedbackEnabled(process.train.dpo_feedback)

@@ -7,10 +7,13 @@ const ts = require('./harness/tsrequire.cjs');
 const { setNestedValue } = require(ts.uiPath('src/utils/hooks.tsx'));
 const { defaultJobConfig } = require(ts.uiPath('src/app/jobs/new/jobConfig.ts'));
 const {
+  applyDpoFeedbackMode,
   applyDpoMode,
   clearDpoConfig,
   isDpoEligible,
+  isDpoFeedbackEnabled,
   isImageDpoEligible,
+  isImageFeedbackEligible,
   isSequentialDpoPassesOn,
   isVideoDpoEligible,
 } = require(ts.uiPath('src/app/jobs/new/utils.ts'));
@@ -162,4 +165,35 @@ test('moving an image feedback job to MiniMax-H3 drops the image-only feedback m
   assert.equal('dpo_feedback' in out.train, false);
   assert.equal('dpo_beta' in out.train, false, 'beta had only the feedback consumer');
   assert.equal(out.train.loss_type, 'mse');
+});
+
+// --- Astra re-audit: image-only online feedback is refused on H3 (video latents even for a still)
+test('the feedback toggle action is refused on MiniMax-H3 and persists nothing', () => {
+  for (const arch of ['minimax_h3', 'minimax_h3:e3', 'minimax_h3:anything']) {
+    assert.equal(isImageFeedbackEligible(arch), false, arch);
+    const job = freshJob();
+    const process = job.config.process[0];
+    process.model.arch = arch;
+    process.train.loss_type = 'mse';
+    process.train.disable_sampling = true;
+    delete process.train.dpo_feedback;
+    delete process.train.dpo_beta;
+    const h = stateHarness(job);
+    assert.equal(applyDpoFeedbackMode(h.state, h.setJobConfig), false, arch);
+    assert.deepEqual(h.calls, [], `${arch}: nothing is written for a refused action`);
+    const out = h.state.config.process[0];
+    assert.equal(isDpoFeedbackEnabled(out.train.dpo_feedback), false);
+    assert.equal('dpo_beta' in out.train, false);
+    assert.equal(out.train.disable_sampling, true, 'sampling is not forced on for a mode that cannot run');
+  }
+  // the image text-to-image archs keep the action
+  for (const arch of ['moss_image', 'moss_image:base', 'krea2']) {
+    assert.equal(isImageFeedbackEligible(arch), true, arch);
+    const job = freshJob();
+    job.config.process[0].model.arch = arch;
+    job.config.process[0].train.loss_type = 'mse';
+    const h = stateHarness(job);
+    assert.equal(applyDpoFeedbackMode(h.state, h.setJobConfig), true, arch);
+    assert.deepEqual(h.state.config.process[0].train.dpo_feedback, { every: 10, start_after: 0 });
+  }
 });
