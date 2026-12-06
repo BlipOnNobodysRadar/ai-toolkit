@@ -252,11 +252,16 @@ def test_refilled_inputs_are_released_block_by_block(monkeypatch):
     assert all(r() is None or r().untyped_storage().nbytes() == 0 for r in refs)
 
 
-def test_compile_is_refused_with_activation_offloading():
+def test_whole_model_compile_is_refused_with_activation_offloading():
     from toolkit.config_modules import ModelConfig
 
-    with pytest.raises(ValueError, match="eager-only"):
+    with pytest.raises(ValueError, match="whole-model compile"):
         ModelConfig(name_or_path="x", activation_offloading=True, compile=True)
+    # regional block compile is compatible (toolkit/regional_compile.py): the offloader runs in the eager loop
+    cfg = ModelConfig(name_or_path="x", activation_offloading=True, compile=True, block_compile=True)
+    assert cfg.activation_offloading and cfg.compile and cfg.block_compile
+    cfg = ModelConfig(name_or_path="x", activation_offloading=True, block_compile=True)
+    assert cfg.compile and cfg.block_compile
 
 
 def test_model_config_flag_defaults_off():

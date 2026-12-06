@@ -363,6 +363,10 @@ class Wan21(BaseModel):
         )
         flush()
 
+        # training block loop options (toolkit/models/v2/diffusion_models/wan.py)
+        transformer.activation_offloading = bool(getattr(self.model_config, "activation_offloading", False))
+        transformer.set_fused_pointwise(self.model_config.model_kwargs.get("fused_pointwise"))
+
         return transformer
 
     def load_model(self):

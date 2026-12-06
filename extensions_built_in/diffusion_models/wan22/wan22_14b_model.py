@@ -118,6 +118,33 @@ class DualWanTransformer3DModel(torch.nn.Module):
         self.transformer_1.enable_gradient_checkpointing()
         self.transformer_2.enable_gradient_checkpointing()
 
+    def disable_gradient_checkpointing(self):
+        self.transformer_1.disable_gradient_checkpointing()
+        self.transformer_2.disable_gradient_checkpointing()
+
+    # the trainer sets these on the unet when the attribute exists (BaseSDTrainProcess); forward to both DiTs
+    @property
+    def checkpoint_every_n(self):
+        return self.transformer_1.checkpoint_every_n
+
+    @checkpoint_every_n.setter
+    def checkpoint_every_n(self, value):
+        self.transformer_1.checkpoint_every_n = value
+        self.transformer_2.checkpoint_every_n = value
+
+    @property
+    def activation_offloading(self):
+        return self.transformer_1.activation_offloading
+
+    @activation_offloading.setter
+    def activation_offloading(self, value):
+        self.transformer_1.activation_offloading = bool(value)
+        self.transformer_2.activation_offloading = bool(value)
+
+    def set_fused_pointwise(self, enabled):
+        self.transformer_1.set_fused_pointwise(enabled)
+        return self.transformer_2.set_fused_pointwise(enabled)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -235,6 +262,12 @@ class Wan2214bModel(Wan21):
         # names are relative to each individual transformer (they quantize separately)
         return ["condition_embedder*", "proj_out*"]
 
+    def get_transformer_block_names(self):
+        # the trained module is the dual wrapper: regional block_compile walks these dotted paths
+        # (toolkit/regional_compile.py); the plain ['blocks'] inherited from Wan21 matched nothing on it, so
+        # block_compile silently compiled no Wan 2.2 14B block (RL-005 audit)
+        return ["transformer_1.blocks", "transformer_2.blocks"]
+
     def lora_save_suffixes(self):
         # the files save_lora writes for one LoRA save: resume discovery and pruning treat them as one save, complete
         # only when every one exists (docs/STATE_MACHINES.md, OPUS-RES-01)
@@ -318,6 +351,10 @@ class Wan2214bModel(Wan21):
             transformer_path_2, subfolder=subfolder_2, **per_kwargs
         )
         flush()
+
+        for t in (transformer_1, transformer_2):
+            t.activation_offloading = bool(getattr(self.model_config, "activation_offloading", False))
+            t.set_fused_pointwise(self.model_config.model_kwargs.get("fused_pointwise"))
 
         layer_offloading_transformer = self.model_config.layer_offloading and self.model_config.layer_offloading_transformer_percent > 0
         # make the combined model
