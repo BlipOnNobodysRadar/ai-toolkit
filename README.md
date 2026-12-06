@@ -1,6 +1,89 @@
-# Ostris AI Toolkit
+# AI Toolkit (Blip's Fork)
 
-AI Toolkit is an easy to use all in one training suite for diffusion models. I try to support all the latest models on consumer grade hardware. Image and video models. It can be run as a GUI or CLI. It is designed to be easy to use but still have every feature imaginable. Free and open source.
+A performance-, reliability-, and preference-training-focused fork of [ostris/ai-toolkit](https://github.com/ostris/ai-toolkit), regularly synced with upstream.
+
+It keeps full upstream model support, Web UI workflows, and YAML config compatibility while adding **default-ON consumer-GPU training speedups**, **offline & interactive GUI Diffusion-DPO**, a **102-optimizer / 17-loss `training_extras` suite** (ported from `LoRA_Easy_Training_Scripts`), **non-blocking async checkpoint saves**, **automatic ComfyUI `use_scalar` export**, and fixes for several nasty silent training and resume bugs.
+
+---
+
+## What's Different From Upstream
+
+### Measured Speedups (Single 24 GB RTX 4090, 350 W Power Cap)
+
+| Workload | Measured Speed | Gain | Highlights |
+| --- | --- | --- | --- |
+| **Krea 2 Raw `1024²`** (`offload=0.40, bs=2, ga=2`) | **`6.08 s/step`** (Win FA2) / **`6.34 s/step`** (Linux cuDNN) | **`1.50×`** / **`1.44×`** | ConvRot8 fused Hadamard + INT8 bwd, coalesced 4-slot prefetch, regional `block_compile`, zero `flash-attn` needed on Linux |
+| **MOSS-Image `1024²` DPO FP8** (`bs=2`) | **`10.01 s/step`** (`14.2 GiB` VRAM) | **`1.40×`** | Triton fused FP8 fwd+bwd, 42-block fullgraph compile; **`4.30×`** faster warm held-out DPO validation (`44.7 s → 10.4 s`) |
+| **MOSS-Image `1024²` ExM FP8** (`bs=4`, `fp32_packed`) | **`4.29 s/step`** (`17.8 GiB` VRAM) | **`1.27×`** | Fused Triton `SimplifiedAdEMAMixExM` + async CPU moment write-back; `dynamic_fp8` at `offload=0` saves `~4.4 GiB` VRAM & `~13 GiB` RAM |
+| **MiniMax-H3 Video Arm E3** (`blocks 6–49`) | **`2.56–2.68 s/step`** | **`1.25–1.30×`** | FA2 → cuDNN auto, fused QK norm/RoPE, regional `block_compile`, skips dead `adaln_proj` LoRA keys |
+| **Rank-512 Periodic Save (External USB SSD)** | **`286.9 s → 5.0 s`** GPU stall | **`57.4×`** | Atomic background async saver (`AITK_ASYNC_SAVE=1`) + auto-folded `*-comfy.safetensors` |
+
+> *Benchmark note:* The `1.25×–1.50×` training ratios above were measured on paired runs against an earlier already-accelerated fork baseline (which already included fused Triton ExM, regional `block_compile`, `fused_pointwise`, TF32, and cuDNN-first SDPA). Cumulative speedups over uncompiled upstream are larger.
+
+---
+
+### 1. Consumer-GPU Speedups (24 GB-Friendly, Default-ON)
+Most proven speedups are **enabled by default** with clean env-var opt-outs rather than buried behind flags:
+- **Frozen `dynamic_fp8` Training with Triton Fused FP8 Fwd + Bwd:** Cuts VRAM and host RAM on Ada/Hopper (`model.qtype: dynamic_fp8`) with custom Triton FP8 input-gradient kernels (`AITK_DYNAMIC_FP8_BWD_MODE=fp8`, default ON).
+- **ConvRot8 INT8 Backward + Fused Hadamard:** Vendor INT8 backward + fused forward rotation for quantized Krea 2 Raw and MiniMax-H3 training (default ON).
+- **Shared Regional `torch.compile` & Selective Checkpointing:** Compile repeating transformer blocks once (`model.block_compile: true` / `train.compile_blocks: true`) across MOSS-Image (42-block fullgraph), MiniMax-H3, and Krea 2 Raw, plus `train.checkpoint_every_n` to trade spare VRAM directly for speed.
+- **Coalesced Offloading + 4-Slot Prefetch:** Packed Ostris H2D transfers with automatic 4-slot lookahead prefetch on large weights (`>= 4 MiB`), fused LoRA residual `addmm` (including `bs >= 2`), deferred step metric syncs, and TF32 (`train.allow_tf32: true`) all default ON.
+- **Model-Specific Fast Paths & Native Linux cuDNN Parity:** Automatic FA2 → cuDNN attention selection (fast on Linux without needing `flash-attn`), fused QK norm/RoPE and pointwise epilogues (MOSS / H3 / Krea 2 Raw), ~22% faster MOSS batched CFG previews (`batched_cfg: true`), MiniMax-H3 Arm E3 preset (skips bypassed `adaln_proj` LoRA keys), and opt-in `model.activation_offloading`.
+
+### 2. Non-Blocking Checkpoints & ComfyUI-Ready `use_scalar` Export
+- **Crash-Safe Atomic Async Saver (`AITK_ASYNC_SAVE=1`, default ON):** Snapshots LoRA + optimizer state into RAM (bounded by available system/cgroup memory) and writes to disk atomically on a background worker so periodic saves barely pause the GPU (`286.9 s → 5.0 s` on a Rank-512 external-SSD save).
+- **Automatic ComfyUI Folding for `use_scalar` LoRAs (`AITK_AUTO_FOLD_SCALAR=1`, default ON):** LoRAs trained with `network_kwargs.use_scalar: true` keep raw `.scalar` keys in the training checkpoint for exact resume, whereas ComfyUI silently ignores `.scalar` keys (`lora key not loaded`) and renders LoRAs ~5x-10x over-strength. This fork automatically emits a ready-to-load `*-comfy.safetensors` sibling with every `.scalar` folded into `lora_B`/`lora_up` (including splitting MOSS's fused `.proj.qkv.scalar` across `q`/`k`/`v`). Also available standalone via `python -m toolkit.lora_scalar_export <in.safetensors>`.
+
+### 3. Diffusion-DPO & Interactive UI Sample Voting (MOSS-Image & Krea 2 Raw)
+Full documentation: **[`docs/MOSS_DPO.md`](docs/MOSS_DPO.md)** · Example config: **[`config/examples/train_dpo_moss_image.yaml`](config/examples/train_dpo_moss_image.yaml)**
+- **Interactive Ranked Sample Feedback (Web UI):** Enable **Periodic ranked sample feedback** on an ordinary MOSS-Image or Krea 2 Raw LoRA run, vote `A / B / Skip` on generated gallery pairs while training continues, and let delayed votes steer the live LoRA without restarting.
+- **Offline Paired-Folder DPO + One-Click Export:** Train directly from matched `chosen/` and `rejected/` folders (`train.loss_type: dpo`, `datasets[].rejected_path`), or click **Export DPO ZIP** in the UI gallery to turn interactive votes into a reusable offline dataset.
+- **Reference-Anchored DPO & Drift Telemetry:** Opt-in `train.dpo_anchor_weight` (reference-hinged positive chosen-drift penalty) and `train.dpo_sft_weight` stop bilateral error displacement / overshoot, backed by per-arm telemetry (`dpo/margin`, `dpo/accuracy`, `dpo/chosen_delta`, `dpo/rejected_delta`, `dpo/chosen_pos_drift`, `dpo/gain_gap`).
+- **Native Held-Out Validation (`train.validation_config`):** Evaluates separate held-out datasets at fixed sigmas (`validation.jsonl`) without disturbing training RNG, with **`4.30×`** warm reference caching for DPO validation.
+
+### 4. `training_extras`: 102 Optimizers, Advanced Losses, EDM2 & Timestep Curricula
+Full guide: **[`training_extras/README.md`](training_extras/README.md)** (opt-in; exposed directly in the Web UI job form)
+- **102 Custom Optimizers + Fused Triton `SimplifiedAdEMAMixExM`:** Ported from `LoRA_Easy_Training_Scripts` (`easy:SimplifiedAdEMAMixExM`, `easy:WarpAINO`, `easy:SCORN`, `easy:BilatMuon`, `easy:CAME`, `easy:Compass`, `easy:SOAP`, `easy:Adopt`, `easy:RACS`, etc.) plus custom fused Triton CUDA kernels and coalesced async CPU moment write-back for `SimplifiedAdEMAMixExM`.
+- **RAWR & CAWR Schedulers:** `easy:RAWR` (`RexAnnealingWarmRestarts`) and `easy:CAWR` (`CosineAnnealingWarmRestarts`) with full versioned resume continuity.
+- **17 Losses + 5 Auxiliary Objectives + Dynamic Weighting:** `log_cosh`, `pseudo_huber`, `soft_welsch`, `mse_pyramid_2d` (with 5D video path), plus LWD wavelet element weighting, token mining, focal frequency, anchor, high-frequency token, and patch topology losses with DWA / GradNorm dynamic reweighting.
+- **EDM2 Dynamic Loss Weighting:** Trains its own small MLP with an independent `easy:SCORN` optimizer, keeps raw vs weighted losses distinct in logs, exports `edm2-weighting.csv` per checkpoint, and includes a curve plotter (`python -m training_extras.plot_edm`).
+- **LoRA & Augmentation Controls:** **LoRA+** (`network.lora_plus_ratio`, `lora_plus_text_encoder_ratio`), `network.compute_dtype` (`bf16`/`fp16`), `network.respect_alpha`, multi-resolution pyramid noise (`multires_noise_iterations`, `multires_noise_discount`), input-perturbation noise (`ip_noise_gamma`), and per-load `datasets[].random_crop_percent`.
+- **Flow-Matching Timestep Upgrades:** `logit_normal` (`mean`, `std`, `uniform`, `cutoff`), `shift_once` (fixes double-shifted low sigmas in legacy `shift`), inclusive balanced-sampler upper bound fix, and opt-in **Fizgig-style clean-share epoch curriculum** (`train.logit_normal_clean_schedule`, see [`docs/clean_share_curriculum.md`](docs/clean_share_curriculum.md)).
+
+### 5. Critical Silent-Bug Fixes & Crash-Safe Exact Resume
+- **Offload + Gradient Accumulation + Gradient Checkpointing Corruption Fix:** Upstream `layer_offloading` could silently accumulate half-copied gradient buffers on micro-batches after the first (normal-looking loss, washed-out samples) and broke fused optimizers like Automagic 3/4. Fixed with proper gradient-sync and layout rules.
+- **Per-Sample Mask Normalization Fix:** Normalizes `latent_mask_multiplier` and `inverted_mask_prior` **per sample** instead of across the whole batch, preventing high-coverage masks (`0.6–1.0`) from stealing `3×–20×` gradient share from smaller masked subjects in mixed batches; also adds FP32 mask multiplication, opt-in `train.mask_resize_mode: area`, and fixes `loss_type: wavelet` silently dropping masks.
+- **Exact Resume Without Step Replay (`train.reseed_per_step: true`, default ON):** Stops seeded resumes from replaying their opening steps/batches and records explicit `completed_steps` metadata.
+- **RAWR Committed Checkpoint Pairs & Hard-Linked `optimizer.pt`:** Atomic alternating `.rawr-checkpoints/{a,b}` slots with SHA-256 verification preserve exact RAWR cycle state, pending accumulation gradients, and learnable SNR state; `optimizer.pt` is hard-linked to the active slot on NTFS/ext4 (saving ~7 GB and several minutes of duplicate writes per save). Details: **[`docs/RAWR_RESUME.md`](docs/RAWR_RESUME.md)**.
+- **Job-Start Config Typo Catcher:** Warns immediately on unknown YAML config keys so typos never fail silently (set `AITK_STRICT_CONFIG=1` to fail fast).
+
+### 6. Faster Downloads, Hardened Web UI & Manager Quality-of-Life
+- **16-Connection Resumable `aria2c` Hugging Face Downloader (Default ON):** Automatically accelerates and resumes huge model downloads, with Windows `MAX_PATH` fallback (disable with `AITK_HF_DOWNLOADER=hf`).
+- **Hardened Web UI & Process Safety ([`docs/STATE_MACHINES.md`](docs/STATE_MACHINES.md)):** Literal checkpoint pruning (filenames containing `[brackets]` can't accidentally cross-prune other jobs), exact save-root writer leases, loopback-only default with strictly opt-in W&B / HF Hub publishing, historical job recovery, and interactive dirty-tree handling in the AI Toolkit Manager.
+
+---
+
+### Quick Reference: Key Environment Toggles & Fork Docs
+
+| Env Var | Default | Purpose |
+| --- | --- | --- |
+| `AITK_ASYNC_SAVE` | `1` (ON) | Background atomic checkpoint writes (`0` for synchronous saves) |
+| `AITK_AUTO_FOLD_SCALAR` | `1` (ON) | Auto-emit ComfyUI-ready `*-comfy.safetensors` for `use_scalar` LoRAs |
+| `AITK_DYNAMIC_FP8_BWD_MODE` | `fp8` | Triton FP8 backward for `dynamic_fp8` (`auto`, `fp8`, or `bf16`) |
+| `AITK_CONVROT_INT8_BWD` | `1` (ON) | Vendor INT8 backward for ConvRot8 models (`0` to disable) |
+| `AITK_OFFLOAD_PREFETCH` | `auto` | 4-slot lookahead prefetch for offloaded `>= 4 MiB` weights (`auto`/`1`/`0`) |
+| `AITK_COALESCED_OSTRIS_H2D` | `1` (ON) | Coalesced packed H2D transfers for offloaded quantized weights |
+| `AITK_LORA_FUSED_ADDMM` | `1` (ON) | Fused LoRA residual `addmm` fast path (`0` to disable) |
+| `AITK_HF_DOWNLOADER` | `aria2` | Resumable 16-connection HF downloads (`hf` to fall back to `huggingface_hub`) |
+| `AITK_STRICT_CONFIG` | `0` (warn) | Set `1` to turn unknown YAML config key warnings into hard errors |
+
+**Deep-dive fork guides:** [`docs/MOSS_DPO.md`](docs/MOSS_DPO.md) · [`docs/RAWR_RESUME.md`](docs/RAWR_RESUME.md) · [`docs/clean_share_curriculum.md`](docs/clean_share_curriculum.md) · [`training_extras/README.md`](training_extras/README.md) · [`docs/STATE_MACHINES.md`](docs/STATE_MACHINES.md)
+
+---
+
+# Ostris AI Toolkit (Upstream Overview & Setup)
+
+AI Toolkit is an easy to use all in one training suite for diffusion models, originally created by [Ostris](https://github.com/ostris/ai-toolkit). It supports the latest image, video, and audio models on consumer grade hardware via Web UI or CLI. Free and open source.
 
 
 
@@ -154,6 +237,8 @@ source venv/bin/activate
 # install torch first
 pip3 install --no-cache-dir torch==2.13.0 torchvision==0.28.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu130
 pip3 install -r requirements.txt
+# Optional: extra optimizers & EDM2 plotting for training_extras (do not reinstall Torch)
+pip3 install -r requirements-training-extras.txt
 ```
 
 These steps also work on ARM64 Linux, including DGX Spark / DGX OS.
@@ -170,6 +255,8 @@ python -m venv venv
 .\venv\Scripts\activate
 pip install --no-cache-dir torch==2.13.0 torchvision==0.28.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu130
 pip install -r requirements.txt
+# Optional: extra optimizers & EDM2 plotting for training_extras (do not reinstall Torch)
+pip install -r requirements-training-extras.txt
 ```
 
 
@@ -231,13 +318,13 @@ from the last checkpoint.
 
 IMPORTANT. If you press crtl+c while it is saving, it will likely corrupt that checkpoint. So wait until it is done saving
 
-### Need help?
+### Need help? (Upstream vs Fork)
 
-Please do not open a bug report unless it is a bug in the code. You are welcome to [Join my Discord](https://discord.gg/VXmU2f5WEU)
-and ask for help there. However, please refrain from PMing me directly with general question or support. Ask in the discord
-and I will answer when I can.
+For fork-specific features (DPO, `training_extras`, async saves, `use_scalar` auto-fold, speedups), check the fork docs linked at the top of this README or open an issue on this fork.
 
-## Ostris Cloud
+For general upstream AI Toolkit questions, you can [Join Ostris's Discord](https://discord.gg/VXmU2f5WEU). Please refrain from PMing Ostris directly for general support.
+
+## Support Upstream: Ostris Cloud & Sponsors
 
 You can use many cloud providers to rent GPUs. If you want to help support this project in the largest way possible, please consider using [Ostris Cloud](https://cloud.ostris.com). Ostris Cloud is owned and operated by me, Ostris, and every dollar earned goes directly back into funding the development of this project.
 
