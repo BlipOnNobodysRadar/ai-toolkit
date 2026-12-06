@@ -26,7 +26,7 @@ from toolkit.cache_identity import (
     cache_key_digest,
 )
 from toolkit.buckets import get_bucket_for_image_size, BucketResolution
-from toolkit.config_modules import DatasetConfig, preprocess_dataset_raw_config
+from toolkit.config_modules import DatasetConfig, preprocess_dataset_raw_config, dataset_is_preference
 from toolkit.dataloader_mixins import CaptionMixin, BucketsMixin, LatentCachingMixin, Augments, CLIPCachingMixin, ControlCachingMixin, TextEmbeddingCachingMixin
 from toolkit.data_transfer_object.data_loader import FileItemDTO, DataLoaderBatchDTO, read_media_size
 from toolkit.dataloader_mixins import compute_auto_frame_count
@@ -110,20 +110,135 @@ def validate_dpo_roots(folder_path: str, rejected_path: str):
     return folder, rejected
 
 
-def validate_dpo_config_options(dataset_config: 'DatasetConfig'):
-    """Only shared bucket geometry and text conditioning apply to both arms."""
+_MANIFEST_CHOSEN_KEYS = ('chosen', 'chosen_video', 'chosen_image', 'chosen_path')
+_MANIFEST_REJECTED_KEYS = ('rejected', 'rejected_video', 'rejected_image', 'rejected_path')
+_PLACEHOLDER_PROMPT_SOURCES = ('placeholder',)
+
+
+def _manifest_path(row, keys, base_dir, line_no, manifest_path):
+    for key in keys:
+        value = row.get(key)
+        if value:
+            if not isinstance(value, str):
+                raise ValueError(f"{manifest_path} line {line_no}: {key} must be a path string")
+            path = value if os.path.isabs(value) else os.path.join(base_dir, value)
+            return os.path.normpath(os.path.abspath(path))
+    raise ValueError(f"{manifest_path} line {line_no}: needs one of {', '.join(keys)}")
+
+
+def read_dpo_pairs_manifest(manifest_path: str, extensions=None, default_caption=None):
+    """Read a JSONL preference-pair manifest (one JSON object per line).
+
+    Each row names a chosen and a rejected media file (``chosen``/``chosen_video``/
+    ``chosen_image`` and the ``rejected_*`` counterparts; relative paths resolve
+    against the manifest's folder), the shared ``prompt``, and optionally a
+    shared conditioning ``control_path`` image and a per-pair ``weight``
+    (loss multiplier, default 1). Other fields (``margin``, ``cpu_metrics``,
+    ``pair_id``...) ride along as metadata and never change the loss.
+    Placeholder prompts (``prompt_source: placeholder`` or an empty prompt)
+    fall back to ``default_caption`` and are refused when there is none, so a
+    bridge export is never trained on its ``<prompt for ...>`` stand-ins.
+    """
+    manifest_path = os.path.abspath(manifest_path)
+    if not os.path.isfile(manifest_path):
+        raise ValueError(f"DPO pair manifest does not exist: {manifest_path}")
+    base_dir = os.path.dirname(manifest_path)
+    allowed = tuple(ext.lower() for ext in (extensions or (image_extensions + video_extensions)))
+    rows = []
+    seen_chosen = {}
+    with open(manifest_path, 'r', encoding='utf-8') as stream:
+        for line_no, line in enumerate(stream, start=1):
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as e:
+                raise ValueError(f"{manifest_path} line {line_no}: invalid JSON: {e}") from e
+            if not isinstance(row, dict):
+                raise ValueError(f"{manifest_path} line {line_no}: each line must be a JSON object")
+            chosen = _manifest_path(row, _MANIFEST_CHOSEN_KEYS, base_dir, line_no, manifest_path)
+            rejected = _manifest_path(row, _MANIFEST_REJECTED_KEYS, base_dir, line_no, manifest_path)
+            for label, path in (('chosen', chosen), ('rejected', rejected)):
+                if not path.lower().endswith(allowed):
+                    raise ValueError(f"{manifest_path} line {line_no}: {label} file type is not supported here: {path}")
+                if not os.path.isfile(path):
+                    raise ValueError(f"{manifest_path} line {line_no}: {label} file does not exist: {path}")
+            if os.path.normcase(os.path.realpath(chosen)) == os.path.normcase(os.path.realpath(rejected)):
+                raise ValueError(f"{manifest_path} line {line_no}: chosen and rejected are the same file: {chosen}")
+            chosen_is_video = os.path.splitext(chosen)[1].lower() in video_extensions
+            rejected_is_video = os.path.splitext(rejected)[1].lower() in video_extensions
+            if chosen_is_video != rejected_is_video:
+                raise ValueError(f"{manifest_path} line {line_no}: chosen and rejected must both be videos or both be images")
+            key = os.path.normcase(chosen)
+            if key in seen_chosen:
+                raise ValueError(f"{manifest_path} line {line_no}: chosen file listed twice (also line {seen_chosen[key]}): {chosen}")
+            seen_chosen[key] = line_no
+            prompt = row.get('prompt')
+            if prompt is not None and not isinstance(prompt, str):
+                raise ValueError(f"{manifest_path} line {line_no}: prompt must be a string")
+            placeholder = row.get('prompt_source') in _PLACEHOLDER_PROMPT_SOURCES or not (prompt or '').strip()
+            if placeholder:
+                if default_caption is None or not str(default_caption).strip():
+                    raise ValueError(
+                        f"{manifest_path} line {line_no}: prompt is a placeholder or empty "
+                        f"({prompt!r}). Fill the manifest prompts (dpo_bridge --prompts) or set the "
+                        "dataset default_caption."
+                    )
+                prompt = str(default_caption)
+            control = row.get('control_path')
+            if control is not None:
+                if not isinstance(control, str) or not control.strip():
+                    raise ValueError(f"{manifest_path} line {line_no}: control_path must be a path string or omitted")
+                control = control if os.path.isabs(control) else os.path.join(base_dir, control)
+                control = os.path.normpath(os.path.abspath(control))
+                if not os.path.isfile(control) or not control.lower().endswith(tuple(image_extensions)):
+                    raise ValueError(f"{manifest_path} line {line_no}: control_path must be an existing image: {control}")
+            weight = row.get('weight', 1.0)
+            if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight < 0:
+                raise ValueError(f"{manifest_path} line {line_no}: weight must be a finite nonnegative number")
+            rows.append({
+                'chosen': chosen, 'rejected': rejected, 'prompt': prompt, 'control_path': control,
+                'loss_multiplier': float(weight), 'pair_id': row.get('pair_id'), 'margin': row.get('margin'),
+                'line': line_no,
+            })
+    if not rows:
+        raise ValueError(f"DPO pair manifest has no pairs: {manifest_path}")
+    return rows
+
+
+def validate_dpo_config_options(dataset_config: 'DatasetConfig', allow_control: bool = False):
+    """Only shared bucket geometry and text conditioning apply to both arms.
+
+    ``allow_control`` admits ``control_path`` for models whose control images
+    condition the text embedding (MiniMax-H3): the chosen item's control image
+    is shared conditioning for both arms, not a per-arm pixel input.
+    """
     if not dataset_config.buckets:
         raise ValueError('DPO requires buckets so both images share one crop')
     single_arm_options = ('augments', 'augmentations', 'control_path', 'controls', 'inpaint_path',
                           'mask_path', 'unconditional_path', 'clip_image_path', 'alpha_mask',
                           'control_from_same_folder', 'clip_image_from_same_folder', 'prior_reg')
+    if allow_control:
+        single_arm_options = tuple(key for key in single_arm_options if key != 'control_path')
+    where = dataset_config.folder_path or dataset_config.dataset_path or dataset_config.dpo_pairs_path
     unsupported = [key for key in single_arm_options if getattr(dataset_config, key, None)]
     if unsupported:
         raise ValueError(
             "DPO rejected arms currently support paired images only; unsupported "
-            f"dataset option(s): {', '.join(unsupported)}. Offending dataset: "
-            f"{dataset_config.folder_path or dataset_config.dataset_path}"
+            f"dataset option(s): {', '.join(unsupported)}. Offending dataset: {where}"
         )
+    if dataset_config.num_frames > 1 or dataset_config.auto_frame_count:
+        if dataset_config.do_audio:
+            raise ValueError(
+                f"DPO video pairs train the video stream only; set do_audio: false. Offending dataset: {where}")
+        deterministic_frames = dataset_config.shrink_video_to_frames or (
+            dataset_config.auto_frame_count and getattr(dataset_config, 'trim_auto_frame_count_tail', False))
+        if not deterministic_frames:
+            raise ValueError(
+                "DPO video pairs need deterministic frame selection so both arms sample the same frame "
+                "indices: keep shrink_video_to_frames: true (default) or use auto_frame_count with "
+                f"trim_auto_frame_count_tail. Offending dataset: {where}")
 
 
 def _list_image_files(root: str, extensions):
@@ -514,19 +629,21 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
         self.is_audio_model = hasattr(sd, 'is_audio_model') and sd.is_audio_model if sd is not None else False
         # text-generating multimodal models take audio, image and video files in one dataset
         self.is_multimodal_llm = getattr(sd, 'is_multimodal_llm', False) if sd is not None else False
-        self.is_dpo = any(getattr(c, 'rejected_path', None) for c in self.source_configs)
+        self.is_dpo = any(dataset_is_preference(c) for c in self.source_configs)
         if self.is_dpo:
-            if not all(getattr(c, 'rejected_path', None) for c in self.source_configs):
+            if not all(dataset_is_preference(c) for c in self.source_configs):
                 raise ValueError(
                     "Cannot pool DPO and non-DPO datasets: every source in a pooled loader must have "
-                    "a rejected_path, otherwise a batch would mix preference pairs with ordinary items"
+                    "a rejected_path or dpo_pairs_path, otherwise a batch would mix preference pairs with ordinary items"
                 )
-            if self.is_video or self.is_audio_model or self.is_multimodal_llm:
+            if self.is_audio_model or self.is_multimodal_llm:
                 raise ValueError(
-                    "DPO preference pairs are supported only for still-image datasets (not video/audio/multimodal)"
+                    "DPO preference pairs are supported for image and video datasets (not audio/multimodal)"
                 )
+            # control images that condition the text embedding (MiniMax-H3) are shared conditioning
+            allow_control = bool(getattr(sd, 'encode_control_in_text_embeddings', False)) if sd is not None else False
             for config in self.source_configs:
-                validate_dpo_config_options(config)
+                validate_dpo_config_options(config, allow_control=allow_control)
         super().__init__()
         folder_path = dataset_config.folder_path
         self.dataset_path = dataset_config.dataset_path
@@ -626,10 +743,25 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
             # images are bucketed separately as single-frame items
             extensions = video_extensions + image_extensions
 
-        is_dpo = bool(getattr(dataset_config, 'rejected_path', None))
+        is_dpo = dataset_is_preference(dataset_config)
         rejected_root = None
         rejected_by_chosen_path = {}
-        if is_dpo:
+        manifest_rows = {}
+        if is_dpo and dataset_config.dpo_pairs_path:
+            # JSONL pair manifest: explicit chosen/rejected files (images or
+            # videos), the shared prompt, optional shared control image and
+            # per-pair weight. Prompts are served through the caption dict so
+            # RAWR identity and caption handling see them like a JSON dataset.
+            dataset_path = os.path.abspath(dataset_config.dpo_pairs_path)
+            rows = read_dpo_pairs_manifest(dataset_path, extensions, default_caption=dataset_config.default_caption)
+            file_list = [row['chosen'] for row in rows]
+            rejected_by_chosen_path = {row['chosen']: row['rejected'] for row in rows}
+            manifest_rows = {row['chosen']: row for row in rows}
+            caption_dict = {row['chosen']: {'caption': row['prompt']} for row in rows}
+            if self.caption_dict is None:
+                self.caption_dict = {}
+            self.caption_dict.update(caption_dict)
+        elif is_dpo:
             if not os.path.isdir(dataset_path):
                 raise ValueError(
                     f"DPO datasets must use a folder_path (not a JSON caption file): {dataset_path}"
@@ -753,10 +885,22 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
                 mate = rejected_by_chosen_path[path]
                 try:
                     chosen_digest, rejected_digest = (_pair_digest(p, digests) for p in (path, mate))
-                except OSError as e:
+                    extras = {}
+                    if is_video[index]:
+                        # the mate needs its own frame count / fps for frame selection
+                        # (its spatial size is checked against the chosen clip when read)
+                        extras['mate_size'] = tuple(read_media_size(mate, False, True, dataset_config.fast_image_size))
+                except (OSError, cv2.error, Exception) as e:
                     raise ValueError(f"Invalid DPO pair: chosen={path}, rejected={mate}: {e}") from e
+                row = manifest_rows.get(path)
+                if row is not None:
+                    extras.update(caption=row['prompt'], control_path=row['control_path'],
+                                  loss_multiplier=row['loss_multiplier'])
+                    mate_root = os.path.dirname(mate)
+                else:
+                    mate_root = rejected_root
                 signature = "|".join((_dpo_relative_key(path, dataset_folder), chosen_digest, rejected_digest))
-                pairs[path] = (mate, rejected_root, chosen_digest, rejected_digest, signature)
+                pairs[path] = (mate, mate_root, chosen_digest, rejected_digest, signature, extras)
                 keys[index] = "dpo:" + signature
 
         rows = size_database.lookup(keys)
@@ -816,7 +960,14 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
         if len(to_read) > 0:
             for index in tqdm(to_read, desc="Reading new or changed files"):
                 try:
-                    if is_dpo:
+                    if is_dpo and is_video[index]:
+                        w, h, video_total_frames, video_fps = read_media_size(
+                            file_list[index], False, True, dataset_config.fast_image_size,
+                        )
+                        mate_w, mate_h = pairs[file_list[index]][5]['mate_size'][:2]
+                        if (w, h) != (mate_w, mate_h):
+                            raise ValueError(f"Video dimensions differ: chosen={(w, h)}, rejected={(mate_w, mate_h)}")
+                    elif is_dpo:
                         (w, h), mate_size = (_oriented_size(path) for path in (file_list[index], rejected_by_chosen_path[file_list[index]]))
                         if (w, h) != mate_size:
                             raise ValueError(f"EXIF-oriented dimensions differ: chosen={(w, h)}, rejected={mate_size}")

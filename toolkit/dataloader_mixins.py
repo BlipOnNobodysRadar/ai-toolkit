@@ -2458,7 +2458,9 @@ class LatentCachingMixin:
                 raise e
             # do first frame
             is_video = file_item.is_video
-            if is_video and file_item.dataset_config.do_i2v:
+            # DPO: the keyframe comes from the chosen clip only, so the rejected
+            # arm does not spend a VAE pass on a first frame nothing reads
+            if is_video and file_item.dataset_config.do_i2v and getattr(file_item, 'latent_cache_role', 'chosen') != 'rejected':
                 frames = file_item.tensor.unsqueeze(0).to(device, dtype=dtype)
                 if len(frames.shape) == 4:
                     first_frames = frames

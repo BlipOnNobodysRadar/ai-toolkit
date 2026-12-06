@@ -109,6 +109,8 @@ def dataset_identity(dataset):
         # Preserve identities recorded by versions predating preference datasets.
         if not config.get('rejected_path'):
             config.pop('rejected_path', None)
+        if not config.get('dpo_pairs_path'):
+            config.pop('dpo_pairs_path', None)
     encoded = json.dumps({'files': files, 'configs': configs, 'captions': dataset.caption_dict},
                          sort_keys=True, default=lambda obj: vars(obj)).encode()
     return hashlib.sha256(encoded).hexdigest()

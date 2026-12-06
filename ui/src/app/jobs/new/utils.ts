@@ -14,6 +14,17 @@ export const isMossImageDpoEligible = (archName: string | undefined): boolean =>
 export const isImageDpoEligible = (archName: string | undefined): boolean =>
   isMossImageDpoEligible(archName) || archName === 'krea2';
 
+/** MiniMax-H3 fl2va (text-to-video and first-frame i2v) and its UI presets
+ * (`minimax_h3:e3`...). The ref2va / vsa / omni / image variants are not DPO targets. */
+export const isVideoDpoEligible = (archName: string | undefined): boolean =>
+  archName === 'minimax_h3' || (typeof archName === 'string' && archName.startsWith('minimax_h3:'));
+
+export const isDpoEligible = (archName: string | undefined): boolean =>
+  isImageDpoEligible(archName) || isVideoDpoEligible(archName);
+
+/** Sequential chosen/rejected micro-passes: omitted = automatic (on for video latents). */
+export const isSequentialDpoPassesOn = (value: unknown): boolean => value !== false;
+
 export const isValidDpoBeta = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0;
 
@@ -141,6 +152,11 @@ const clearDpoObjective = (setJobConfig: (value: any, key: string) => void) => {
   }
 };
 
+/** Offline-only pass layout switch; it has no consumer outside loss_type: dpo. */
+const clearDpoPassLayout = (setJobConfig: (value: any, key: string) => void) => {
+  setJobConfig(undefined, 'config.process[0].train.dpo_sequential_video_passes');
+};
+
 /** Turn off only interleaved feedback. Offline DPO keeps its beta; a standard
  * loss job no longer has any consumer for dpo_beta, so remove the stale field. */
 export const clearDpoFeedbackConfig = (
@@ -183,8 +199,14 @@ export const clearDpoConfig = (
   if (!isDpoFeedbackEnabled(process.train.dpo_feedback)) {
     clearDpoObjective(setJobConfig);
   }
-  jobConfig.config.process[0].datasets.forEach((_, i) => {
+  if (process.train.dpo_sequential_video_passes !== undefined) {
+    clearDpoPassLayout(setJobConfig);
+  }
+  jobConfig.config.process[0].datasets.forEach((dataset, i) => {
     setJobConfig(undefined, `config.process[0].datasets[${i}].rejected_path`);
+    if (dataset.dpo_pairs_path !== undefined) {
+      setJobConfig(undefined, `config.process[0].datasets[${i}].dpo_pairs_path`);
+    }
   });
 };
 

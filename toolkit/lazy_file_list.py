@@ -222,12 +222,24 @@ class LazyFileList:
             setattr(item, k, v)
         if pair:
             from toolkit.dataloader_mixins import BucketsMixin
-            mate_path, root, _, digest, signature = pair
+            mate_path, root, _, digest, signature = pair[:5]
+            # optional 6th element: per-pair extras (video mate size, manifest
+            # prompt, shared control image, per-pair loss multiplier)
+            extras = pair[5] if len(pair) > 5 and pair[5] else {}
+            mate_size = extras.get('mate_size') or (item.width, item.height, None, None)
             kwargs = dict(self.sources[self.src[rid]], dataset_root=root)
             mate = FileItemDTO(sd=self.sd_view, path=mate_path, is_audio_model=False,
-                               item_size=(item.width, item.height, None, None), latent_cache_role="rejected",
+                               item_size=tuple(mate_size), latent_cache_role="rejected",
                                dpo_source_digest=digest, dpo_pair_signature=signature, **kwargs)
             item.rejected_path, item.rejected_item = mate_path, mate
+            if extras.get('caption') is not None:
+                # manifest prompt: fixed before any caption/text-embedding path is resolved
+                item.raw_caption = extras['caption']
+            if extras.get('control_path'):
+                item.control_path = extras['control_path']
+                item.has_control_image = True
+            if extras.get('loss_multiplier') is not None:
+                item.loss_multiplier = float(extras['loss_multiplier'])
             BucketsMixin.sync_dpo_geometry(None, item)
             for name in ("is_latent_cached", "latent_load_device", "is_caching_to_disk", "is_caching_to_memory"):
                 if name in self.shared:
