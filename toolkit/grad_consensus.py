@@ -6,7 +6,8 @@ Over the K microbatches of one accumulation window, per trainable parameter and 
     S = sum_k g_k           autograd's accumulated gradient (p.grad, or the optimizer's hidden accumulator)
     A = sum_k |g_k|         one extra tensor per parameter, filled by a tensor pre-hook that sees every g_k
                             before it is accumulated (so stochastic-accumulation optimizers are covered too)
-    c = |S| / (A + eps)     in [0, 1]: 1 when every microbatch agrees in sign, 0 when they cancel exactly
+    c = |S| / max(A + eps, tiny)   in [0, 1]: exactly 1 when every microbatch agrees in sign (|S| and A then
+                                   round identically), exactly 0 when they cancel or the coordinate never moved
     m = floor + (1 - floor) * c ** power
     p.grad *= m             right before GradScaler.unscale_, gradient clipping and optimizer.step()
 
@@ -22,7 +23,7 @@ from typing import Dict, List, Optional
 import torch
 
 MODES = ("soft_and",)
-EPS = 1e-12
+EPS = 0.0  # the denominator is max(A + eps, tiny): no bias on agreeing coordinates, no division by zero
 
 
 def normalize_mode(mode) -> Optional[str]:
@@ -137,7 +138,8 @@ class GradConsensus:
             if buffer.device != grad.device:
                 buffer = buffer.to(grad.device)
             with torch.no_grad():
-                c = (grad.abs() / (buffer.to(grad.dtype) + self.eps)).clamp_(0.0, 1.0)
+                denominator = (buffer.to(grad.dtype) + self.eps).clamp_min_(torch.finfo(grad.dtype).tiny)
+                c = (grad.abs() / denominator).clamp_(0.0, 1.0)
                 m = c if self.power == 1.0 else c.pow(self.power)
                 if self.floor:
                     m = self.floor + (1.0 - self.floor) * m
@@ -193,7 +195,7 @@ class GradConsensus:
 
 def check_optimizer_support(train_config, optimizer, steps_in_backward) -> None:
     """Startup refusals for ``soft_and``: fused backward-stepping optimizers and parameter swapping."""
-    if normalize_mode(train_config.grad_consensus_mode) is None:
+    if normalize_mode(getattr(train_config, "grad_consensus_mode", None)) is None:
         return
     if steps_in_backward:
         raise ValueError(f"grad_consensus_mode soft_and needs the whole window's gradient before the update, but "
