@@ -152,10 +152,11 @@ class _Stash:
     """One offloaded block input: what the refill needs, dropped as soon as the refill is done."""
 
     __slots__ = (
-        "storage", "host", "pinned", "nbytes", "dtype", "device", "size", "stride", "stream", "event", "issued", "done",
+        "storage", "host", "pinned", "nbytes", "dtype", "device", "size", "stride", "stream",
+        "d2h_event", "event", "issued", "done",
     )
 
-    def __init__(self, storage, host, pinned, nbytes, dtype, device, size, stride, stream):
+    def __init__(self, storage, host, pinned, nbytes, dtype, device, size, stride, stream, d2h_event=None):
         self.storage = storage
         self.host = host
         self.pinned = pinned
@@ -166,6 +167,7 @@ class _Stash:
         self.stride = stride
         # the copy stream chosen at forward time; the H2D refill uses the same one so it is ordered after the D2H
         self.stream = stream
+        self.d2h_event = d2h_event
         self.event = None
         self.issued = False
         self.done = False
@@ -268,18 +270,24 @@ class ActivationOffloader:
             return
         host, pinned = self._host_buffer(x)
         side = self._side_stream(x.device) if pinned else None
+        d2h_event = None
         if side is not None:
             side.wait_stream(torch.cuda.current_stream(x.device))
             with torch.cuda.stream(side):
                 host.copy_(x.detach(), non_blocking=True)
+                d2h_event = side.record_event()
             # the loop drops x next; keep the allocator from recycling its bytes under the copy
             x.record_stream(side)
         else:
             host.copy_(x.detach(), non_blocking=pinned)
+            if x.is_cuda or pinned:
+                d2h_event = torch.cuda.current_stream(x.device).record_event()
         nbytes = storage.nbytes()
         storage.resize_(0)
 
-        stash = _Stash(storage, host, pinned, nbytes, saved.dtype, saved.device, saved.size(), saved.stride(), side)
+        stash = _Stash(
+            storage, host, pinned, nbytes, saved.dtype, saved.device, saved.size(), saved.stride(), side, d2h_event
+        )
         index = len(self._stashes)
         self._stashes.append(stash)
 
@@ -320,11 +328,15 @@ class ActivationOffloader:
                 if stash.stream is not None:
                     # before any copy is queued: an aborted backward then cannot recycle the bytes under the DMA
                     alias.record_stream(stash.stream)
+                if stash.d2h_event is not None:
+                    # ensure H2D cannot begin before forward D2H completes even if triggered on another stream
+                    (stash.stream or torch.cuda.current_stream(stash.device)).wait_event(stash.d2h_event)
                 event = _h2d_copy(alias, stash.host, stash.stream, stash.pinned)
             except BaseException:
                 # record_stream (above) keeps the allocator off these bytes until the side stream is past them
                 storage.resize_(0)
                 raise
+        stash.d2h_event = None
         stash.event = event
         stash.issued = True
         # the caching host allocator records the copy's event before reusing the pinned block

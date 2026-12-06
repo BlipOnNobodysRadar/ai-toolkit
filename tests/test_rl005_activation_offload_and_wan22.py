@@ -1917,16 +1917,19 @@ def test_auxiliary_stream_unpack_waits_for_h2d_event_after_output_refill(monkeyp
     y = x * 2.0
     offloader.stash(boundary, y)
 
-    # First refill happens on stream A via the production compute-stream _h2d_copy (AITK_ACT_OFFLOAD_STREAM=0).
-    offloader._on_output_grad(0)
+    # Forward D2H records a completion event on stream A; an auxiliary stream triggering refill waits on D2H before H2D.
     assert len(recorded) == 1
-    h2d_event = recorded[0]
-    assert waits == [("stream_a", h2d_event)]
+    d2h_event = recorded[0]
+    active[0] = stream_b
+    offloader._on_output_grad(0)
+    assert len(recorded) == 2
+    h2d_event = recorded[1]
+    assert waits == [("stream_b", d2h_event), ("stream_b", h2d_event)]
     assert offloader._stashes[0].done is True
     assert offloader._stashes[0].storage is None and offloader._stashes[0].host is None
 
-    # A later unpack on auxiliary stream B must still wait on the recorded H2D completion event.
-    active[0] = stream_b
+    # A later unpack on stream A must still wait on the recorded H2D completion event.
+    active[0] = stream_a
     unpacked = boundary._unpack(packed)
     assert torch.equal(unpacked, expected)
-    assert waits == [("stream_a", h2d_event), ("stream_b", h2d_event)]
+    assert waits == [("stream_b", d2h_event), ("stream_b", h2d_event), ("stream_a", h2d_event)]
