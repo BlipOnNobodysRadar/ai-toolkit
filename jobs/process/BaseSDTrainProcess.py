@@ -86,6 +86,7 @@ from toolkit.basic import flush
 from toolkit import async_saver, checkpoint_identity
 from toolkit.lora_scalar_export import fold_saved_file, previous_source, remove_owned_sibling
 from toolkit.optimizers import pending_grads
+from toolkit import grad_consensus as grad_consensus_mod, lora_ortho
 
 
 def mark_update_commit(trainer, reason):
@@ -396,6 +397,9 @@ class BaseSDTrainProcess(BaseTrainProcess):
         self.steps_this_boundary = 0
         self.num_consecutive_oom = 0
         self.additional_logs = {}
+        # RL-010 soft AND-mask and RL-003 LoRA geometry penalty; both stay None unless configured
+        self.grad_consensus = None
+        self.lora_ortho = None
         # cached latents, prompt embeds, and fixed noise for validation
         self._validation_cache = None
 
@@ -829,6 +833,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
         fresh one, so no update averages a partial window."""
         optimizer.zero_grad(set_to_none=True)
         pending_grads.discard(optimizer)
+        if getattr(self, 'grad_consensus', None) is not None:
+            self.grad_consensus.reset()  # the |g_k| sums of the discarded window go with it
         self._dpo_metric_totals = None
         self.additional_logs = {}
         if getattr(self, 'training_extras', None) is not None:
@@ -1145,6 +1151,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 f"accumulate gradients over several backward passes (gradient_accumulation_steps={gas}, "
                 f"gradient_accumulation={self.train_config.gradient_accumulation}). Use 1 for both, or an unfused "
                 f"optimizer (e.g. automagic3 with optimizer_params fused: false).")
+        # RL-010 soft AND-mask needs the whole window's gradient before any update
+        grad_consensus_mod.check_optimizer_support(self.train_config, optimizer, pending_grads.steps_in_backward(optimizer))
 
     def drop_optimizer_state(self, params):
         # params that start over: the optimizer rebuilds their state on the next step
@@ -3387,6 +3395,9 @@ class BaseSDTrainProcess(BaseTrainProcess):
                                   optimizer_params=optimizer_params)
         self.optimizer = optimizer
         self._check_accumulation_support(optimizer)
+        # RL-010 soft AND-mask hooks and RL-003 LoRA geometry penalty (both None unless configured; CPU-only setup)
+        self.grad_consensus = grad_consensus_mod.attach_from_config(self.train_config, optimizer)
+        self.lora_ortho = lora_ortho.from_config(self.train_config, getattr(self, 'network', None))
         # the ordered (name, shape, dtype) of what this optimizer trains: saved with, and checked against, optimizer.pt;
         # refused here, before any resume or training, if a parameter has no module name to record
         checkpoint_identity.require_named(BaseSDTrainProcess._parameter_manifest(self, optimizer))
@@ -3736,6 +3747,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
             self.grad_accumulation_step = rawr_checkpoint.restore_training_state(
                 self.optimizer, rawr_resume, self.train_config, self.step_num)
             rawr_checkpoint.restore_auxiliary_state(self, rawr_resume)  # SNR + data identity outside the recorded path
+            rawr_checkpoint.restore_consensus_state(self, rawr_resume)  # RL-010 soft AND-mask |g_k| sums of the window
             rawr_resume = None  # release the saved CPU gradient copies
 
         if not self._rawr_scheduler_restored:

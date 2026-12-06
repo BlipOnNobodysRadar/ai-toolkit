@@ -199,7 +199,14 @@ def train_dpo_accumulation(trainer, batch, accum_scale):
                 if not torch.isfinite(loss.detach()).item():
                     raise FloatingPointError('Non-finite DPO loss')
             with trainer.timer('backward'):
-                trainer.accelerator.backward(loss if accum_scale == 1.0 else loss * accum_scale)
+                objective = loss
+                geometry = getattr(trainer, 'lora_ortho', None)
+                if geometry is not None:
+                    # RL-003 LoRA geometry penalty, as on the standard path (SDTrainer.backward_weighted_loss)
+                    penalty, logs = geometry.penalty(loss.device)
+                    trainer.additional_logs.update(logs)
+                    objective = objective + penalty
+                trainer.accelerator.backward(objective if accum_scale == 1.0 else objective * accum_scale)
     finally:
         network.is_active = previous_active
         network.multiplier = previous_multiplier

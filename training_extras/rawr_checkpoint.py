@@ -187,6 +187,10 @@ def training_state(trainer, checkpoint_step):
         'gradients': gradients,
         'gradient_locations': locations,
     }
+    consensus = getattr(trainer, 'grad_consensus', None)
+    if consensus is not None:
+        # RL-010 soft AND-mask: the window's |g_k| sums and vote counts, laid out like the gradients above
+        result['grad_consensus'] = consensus.state_dict(trainer.optimizer)
     stochastic = getattr(trainer, '_rawr_stochastic', None)
     if stochastic is not None:
         result['stochastic'] = stochastic.state_dict()
@@ -219,6 +223,30 @@ def restore_auxiliary_state(trainer, captured):
     if saved is not None and saved != loader_identities(trainer):
         warnings.warn('Training images, captions or dataset configuration changed since this checkpoint; '
                       'the continuation cannot match an uninterrupted run', RuntimeWarning)
+
+
+def restore_consensus_state(trainer, captured):
+    """Put the RL-010 soft AND-mask accumulators (toolkit/grad_consensus.py) back beside the restored pending
+    gradients. Call after restore_training_state. A pair saved mid-window without them cannot resume with consensus
+    on: the window's |g_k| sums are gone, so the mask would be undefined for that update."""
+    consensus = getattr(trainer, 'grad_consensus', None)
+    if consensus is None:
+        return
+    payload = captured['payload'] if captured is not None else None
+    state = payload.get('training_state') if isinstance(payload, dict) else None
+    if not isinstance(state, dict):
+        consensus.reset()
+        return
+    saved = state.get('grad_consensus')
+    if saved is None:
+        counter = state.get('next_accumulation_step', 1)
+        pending = any(g is not None for group in (state.get('gradients') or []) for g in group)
+        if pending or (type(counter) is int and counter > 1):
+            raise ValueError('RAWR checkpoint holds a partial accumulation window without grad consensus accumulators; '
+                             'resume with grad_consensus_mode off or from an optimizer boundary')
+        consensus.reset()
+        return
+    consensus.load_state_dict(saved, trainer.optimizer)
 
 
 def restore_training_state(optimizer, captured, config, trainer_step):

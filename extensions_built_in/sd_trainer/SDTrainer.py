@@ -2446,7 +2446,14 @@ class SDTrainer(BaseSDTrainProcess):
                 # Preserve the historical zero contribution for an invalid raw loss.
                 print_acc("Non-finite training loss; using zero for this microbatch")
                 weighted = torch.zeros_like(weighted).requires_grad_(True)
-            self.accelerator.backward(weighted * accum_scale if accum_scale != 1.0 else weighted)
+            objective = weighted
+            geometry = getattr(self, 'lora_ortho', None)
+            if geometry is not None:
+                # RL-003: a weight-only penalty on every microbatch; accum_scale makes it enter each step once
+                penalty, logs = geometry.penalty(weighted.device)
+                self.additional_logs.update(logs)
+                objective = objective + penalty
+            self.accelerator.backward(objective * accum_scale if accum_scale != 1.0 else objective)
         return weighted
 
     def hook_train_loop(self, batch: Union[DataLoaderBatchDTO, List[DataLoaderBatchDTO]]):
@@ -2493,6 +2500,13 @@ class SDTrainer(BaseSDTrainProcess):
             dpo_window = getattr(self, '_dpo_metric_totals', None) is not None
             label = 'DPO gradient' if dpo_window else 'training gradient'
             pending_grads.materialize(self.optimizer)
+            consensus = getattr(self, 'grad_consensus', None)
+            if consensus is not None:
+                # RL-010 soft AND-mask on the window's accumulated gradient. Multiplicative, so before unscale_ equals
+                # after it, and an overflowed (inf/nan) window stays non-finite for the scaler to skip below.
+                mean_agreement = consensus.apply()
+                if mean_agreement is not None:
+                    self.additional_logs['grad/consensus_mean'] = mean_agreement
             scaler = getattr(self.optimizer, 'scaler', None)
             amp = scaler is not None and scaler.is_enabled()
             clip = self.train_config.optimizer != 'adafactor' and self.train_config.max_grad_norm > 0
