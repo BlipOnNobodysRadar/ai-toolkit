@@ -1,0 +1,96 @@
+# MiniMax-H3 paired video Reference-Anchored DPO (see docs/H3_VIDEO_DPO.md).
+# Pairs come from a JSONL manifest (prompt, chosen_video, rejected_video, optional control_path, weight),
+# e.g. the video-temporal-qa dpo_bridge export with prompts filled in; or use folder_path + rejected_path
+# with the same relative clip names in both trees. Both arms are decoded with the same frame selection,
+# latents and captions are cached, and the chosen clip's first frame conditions both arms (do_i2v).
+job: extension
+config:
+  name: h3_video_dpo_example
+  process:
+  - type: diffusion_trainer
+    training_folder: /path/to/output
+    training_seed: 42
+    device: cuda:0
+    network:
+      type: lora
+      linear: 64
+      linear_alpha: 64
+      respect_alpha: true
+      lora_plus_ratio: 4
+      compute_dtype: bf16
+      network_kwargs:
+        use_scalar: false
+        ignore_if_contains:
+        - adaln_proj
+        - token_refiner
+        # Time-Reverse Arm 4 targets every block (blocks.0. .. blocks.49.); the E3 recipe uses blocks.6. .. blocks.49.
+        only_if_contains:
+        - blocks.
+    save:
+      dtype: float16
+      save_every: 50
+      max_step_saves_to_keep: 4
+    datasets:
+    - dpo_pairs_path: /path/to/dpo_pairs.jsonl   # or folder_path + rejected_path
+      caption_ext: txt
+      caption_dropout_rate: 0.0
+      cache_latents_to_disk: true     # required: the VAE never shares the GPU with the two DiT arms
+      cache_text_embeddings: true     # required: the Qwen3-VL text encoder is unloaded during DPO steps
+      resolution:
+      - 384
+      num_frames: 124                 # 17n+5 frames; both arms are sampled with the same frame indices
+      fps: 24
+      shrink_video_to_frames: true    # deterministic frame selection (random windows are refused)
+      do_audio: false                 # the video stream is the preference target
+      do_i2v: true                    # chosen clip's first frame is the keyframe for both arms
+      num_workers: 0
+    train:
+      batch_size: 1
+      steps: 300
+      gradient_accumulation: 1
+      train_unet: true
+      train_text_encoder: false
+      gradient_checkpointing: true
+      noise_scheduler: flowmatch
+      timestep_type: logit_normal     # Turbo v4 active band
+      logit_normal_mean: 1.4
+      logit_normal_std: 0.95
+      logit_normal_uniform: 0.05
+      loss_type: dpo
+      dpo_beta: 100.0
+      dpo_anchor_weight: 8.0          # ReLU hinge on the chosen-arm drift above the frozen reference
+      dpo_sft_weight: 0.0
+      dpo_sequential_video_passes: true   # default for video latents; one policy graph alive at a time
+      optimizer: adamw
+      lr: 5.0e-05
+      max_grad_norm: 1.0
+      dtype: bf16
+      cache_text_embeddings: true
+      disable_sampling: true
+      optimizer_params:
+        weight_decay: 0.01
+        fused: true
+    model:
+      name_or_path: Comfy-Org/MiniMax-H3
+      arch: minimax_h3
+      quantize: true
+      qtype: convrot8
+      quantize_te: true
+      qtype_te: nvfp4
+      low_vram: true
+      layer_offloading: true
+      layer_offloading_transformer_percent: 0.7
+      layer_offloading_text_encoder_percent: 0.9
+      compile: true
+      block_compile: true
+      compile_dynamic: true
+      compile_fullgraph: true
+      # frozen on both arms and on the reference, so it cancels in the error deltas
+      assistant_lora_path: /path/to/minimax_h3_training_adapter_v3.safetensors
+      model_kwargs:
+        fused_pointwise: true
+        partition: fl2va_pruned
+        sample_audio: false
+meta:
+  name: '[name]'
+  version: '1.0'
