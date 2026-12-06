@@ -50,7 +50,7 @@ def build(alpha_mult=2.0, use_scalar=False, use_bias=False, multiplier=1.0, base
     if use_scalar:
         kwargs.update(use_scalar=True, scalar_init_value=0.1)
     cfg = NetworkConfig(type="locon", linear=R, linear_alpha=alpha_mult * R, conv=CR, conv_alpha=alpha_mult * CR,
-                        respect_alpha=True, network_kwargs=dict(kwargs))  # both of Ryan's configs respect alpha
+                        respect_alpha=True, network_kwargs=dict(kwargs))  # target configs respect alpha
     net = LoRASpecialNetwork(None, model, multiplier=1.0, lora_dim=R, alpha=alpha_mult * R,
                              conv_lora_dim=CR, conv_alpha=alpha_mult * CR, train_text_encoder=False, train_unet=True,
                              target_lin_modules=["Block", "ConvBlock"], target_conv_modules=["ConvBlock"],

@@ -38,8 +38,9 @@ def main():
     spec.loader.exec_module(runner)
     runner.AITK_STK = tree
     runner.OUT_ROOT = out
-    runner.LATEST_BEST = shared / "ai_training" / "000LatestBest"
-    runner.BEANS_DIR = phase2.parents[1] / "20261130-beans-lora"
+    runner.LATEST_BEST = Path(os.environ.get("AITK_BENCH_CONFIGS", str(shared / "ai_training" / "configs")))
+    if os.environ.get("AITK_BENCH_DATASET"):
+        runner.BEANS_DIR = Path(os.environ["AITK_BENCH_DATASET"])
     family, profile_step, options = CASES[args.case]
     cfg = out / "case.yaml"
     if args.prepared_config:
@@ -48,14 +49,14 @@ def main():
     else:
         runner.make_cfg(family, cfg, out / "train", options)
         doc = yaml.safe_load(cfg.read_text(encoding="utf-8"))
-    # The historical input YAMLs use E: for Shared. Resolve their machine paths
-    # along with the profile inputs if the external volume has moved.
+    # Remap historical portable-volume paths if the target data volume moved.
+    remap_prefix = os.environ.get("AITK_BENCH_REMAP_DRIVE", "")
     def shared_paths(value):
         if isinstance(value, dict):
             return {k: shared_paths(v) for k, v in value.items()}
         if isinstance(value, list):
             return [shared_paths(v) for v in value]
-        if isinstance(value, str) and value[:3].lower() in ("e:/", "e:\\"):
+        if remap_prefix and isinstance(value, str) and value[:3].lower() in (f"{remap_prefix.lower()}:/", f"{remap_prefix.lower()}:\\"):
             return str(shared / value[3:].replace("\\", "/"))
         return value
 

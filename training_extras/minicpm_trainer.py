@@ -9,13 +9,12 @@ Losses via training_extras.caption_loss; optimizers/schedulers via training_extr
 import argparse, json, math, os, sys, time, hashlib, random, re
 from .toolkit_validation import fixed_rng
 
-os.environ.setdefault("HF_HOME", r"E:/ai_cache/video-captioning/huggingface")
-os.environ.setdefault("HF_MODULES_CACHE", r"E:/ai_cache/video-captioning/huggingface/modules")
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
-FFMPEG_BIN = r"C:/Users/someb/AI/tools/ffmpeg-cinematics12/ffmpeg-2026-09-10-git-fd7c73d01e-essentials_build/bin"
-os.environ["PATH"] = FFMPEG_BIN + os.pathsep + os.environ.get("PATH", "")
+FFMPEG_BIN = os.environ.get("MINICPM_FFMPEG_BIN", "")
+if FFMPEG_BIN:
+    os.environ["PATH"] = FFMPEG_BIN + os.pathsep + os.environ.get("PATH", "")
 
 import torch
 import transformers
@@ -25,8 +24,8 @@ from minicpmo.utils import get_video_frame_audio_segments
 from training_extras.caption_loss import CaptionLoss
 
 SYSTEM_TEXT = "You are a helpful assistant capable of perceiving video and audio."
-MODEL_ROOT = r"C:/Users/someb/AI/video-captioning/minicpm-o45/model"
-PROMPT_PATH = r"C:/Users/someb/AI/video-captioning/scripts/audio-first-prompt.txt"
+MODEL_ROOT = os.environ.get("MINICPM_MODEL_ROOT", "./models/minicpm-o45")
+PROMPT_PATH = os.environ.get("MINICPM_PROMPT_PATH", "./audio-first-prompt.txt")
 ADAPTER_FILES = ("adapter_model.safetensors", "adapter_config.json", "training-record.json")
 TARGET_REGEX = r"llm\.model\.layers\.\d+\.self_attn\.(q_proj|v_proj)"
 OPT_KEYS = {"optimizer", "scheduler", "caption_loss", "lora_plus_ratio"}

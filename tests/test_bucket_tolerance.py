@@ -12,7 +12,7 @@ from toolkit.dataloader_mixins import BucketsMixin
 # crop-variant style sizes: all below 768x768 pixels, so none are downscaled to a shared bucket
 SIZES = [(512, 704), (528, 720), (544, 736), (560, 752), (576, 704), (592, 688),
          (600, 712), (616, 728), (520, 700), (540, 690), (700, 520), (710, 540)]
-REAL_SIZES = r'E:/Modding/SlayTheSpire2-CG/datasets/pilot-v2-crop/train/.aitk_size.json'
+REAL_SIZES = os.environ.get('AITK_TEST_REAL_SIZES', '')
 
 
 class _Sd:

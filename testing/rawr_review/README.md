@@ -1,7 +1,7 @@
 # Independent review regressions
 
 `review_tests/test_review_contracts.py` is an unchanged copy of the independent
-Astra review at c84fbfd (source task-7 on Blindows). Its SHA256 is
+resume contract suite. Its SHA256 is
 `d665c53094f7fa2c2aee5dfb76ffebf2316ed3c0d745470677d12dade401e87f`.
 All four assertions failed before these repairs. The tests do not relax the
 requirement for parameter-exact supported resume, including learnable SNR.

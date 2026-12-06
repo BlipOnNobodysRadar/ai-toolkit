@@ -1,9 +1,10 @@
 param([switch]$DryRun, [switch]$VerifyOnly, [switch]$Trace)
 $ErrorActionPreference = 'Stop'
-$python = 'C:/Users/someb/AI/apps/ai-toolkit/.venv/Scripts/python.exe'
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$python = if ($env:AITK_PYTHON) { $env:AITK_PYTHON } else { Join-Path $repoRoot '.venv/Scripts/python.exe' }
 $runner = Join-Path $PSScriptRoot 'bench_foreach_exm_gpu.py'
 $env:PYTHONDONTWRITEBYTECODE = '1'
-$env:AITK_WAVE3_BENCH = 'C:/Users/someb/AI/AntigravityCentral/runs/20261201-opt-sprint/bench'
+if (-not $env:AITK_WAVE3_BENCH) { $env:AITK_WAVE3_BENCH = Join-Path $repoRoot 'testing/bench_out' }
 $benchArgs = @('--arms', 'moss-exm-opt', '--steps', '15', '--warmup', '5', '--exm-triton-ab')
 if ($Trace) { $benchArgs += '--trace' }
 if ($DryRun) {

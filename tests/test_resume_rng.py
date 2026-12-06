@@ -21,8 +21,7 @@ import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[1]
-TINY = Path(os.environ.get("AITK_TINY_SD", r"C:\Users\someb\Documents\Codex\2026-09-09\create-an-image-of\outputs"
-                                          r"\windows-ai\training\rawr-resume-review-20261019"))
+TINY = Path(os.environ.get("AITK_TINY_SD", "__missing_tiny_sd__"))
 pytestmark = pytest.mark.skipif(not (TINY / "tiny-sd" / "model_index.json").exists(), reason="tiny SD fixture not found")
 COLORS = [(220, 40, 40), (40, 200, 60), (40, 80, 220), (230, 200, 40), (160, 60, 200), (40, 200, 200), (250, 120, 30),
           (90, 90, 90)]

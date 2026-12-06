@@ -4,7 +4,7 @@ Hugging Face Hub still owns repository metadata, cache layout, authentication,
 and final file placement. This module only replaces the byte-transfer layer so
 large model downloads get aria2's segmented transfers and visible progress.
 
-On by default (Ryan's call, 13 Nov 2026): run.py installs the patch at startup
+On by default: run.py installs the patch at startup
 unless AITK_HF_DOWNLOADER says otherwise. Before that date the patch lived in a
 repo-root sitecustomize.py, which Python never imports for ``python run.py``,
 so jobs were in fact using Hugging Face's native downloader (Xet).

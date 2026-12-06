@@ -14,11 +14,7 @@ pytorch-optimizer==3.10.1
 **Do not reinstall Torch** to satisfy it. Torch is already provided by the Toolkit environment;
 reinstalling it can break the CUDA/Torch pairing the host was built against.
 
-Presets and options live under:
-
-* `C:/Users/someb/AI/configs/training-extras/h3-comparisons` (16 presets)
-* `C:/Users/someb/AI/configs/training-extras/krea2-comparisons` (16 presets)
-* MiniCPM options: `C:/Users/someb/AI/configs/training-extras/minicpm-comparisons`.
+Example preset templates can be generated with `training_extras/profiles.py`.
 
 ## 2. Main Toolkit config fields
 
@@ -186,13 +182,10 @@ to largeDiT or LLM training. Those values belong to the original SDXL recipe onl
 
 ## 9. Presets and source data
 
-* `C:/Users/someb/AI/configs/training-extras/h3-comparisons` — 16 presets
-* `C:/Users/someb/AI/configs/training-extras/krea2-comparisons` — 16 presets
-* MiniCPM: `C:/Users/someb/AI/configs/training-extras/minicpm-comparisons` (9 options)
-* Original Melinoe TOML: `C:/Users/someb/AI/configs/training-extras/melinoe-usual-original.toml`
+Preset comparison profiles for H3, Krea 2, and MiniCPM can be generated locally with `training_extras/profiles.py`.
 
-**Krea2 data is still synthetic integration fixtures.** It must be replaced with real data before
-any quality training. Treat those results as integration checks only.
+**Synthetic integration fixtures** must be replaced with real data before
+any quality training. Treat fixture runs as integration checks only.
 
 ## 10. Current scope and explicit non-goals
 
@@ -222,9 +215,9 @@ if you redistribute a combined build, review the combined obligations yourself.
 
 ## Installed entry points
 
-Toolkit: `C:/Users/someb/AI/apps/ai-toolkit`. Addon dependencies are in `requirements-training-extras.txt`; the existing Torch build is preserved. For a new host install addons into its existing environment with `python -m pip install -r requirements-training-extras.txt`.
+Toolkit addon dependencies are in `requirements-training-extras.txt`; the existing Torch build is preserved. Install addons into an existing environment with `python -m pip install -r requirements-training-extras.txt`.
 
-MiniCPM wrapper: `C:/Users/someb/AI/video-captioning/training/train_lora_extras.py`, run with `C:/Users/someb/AI/envs/minicpm-o45/Scripts/python.exe`. This environment remains separate from Toolkit's newer Torch. Supply `--options` with a comparison JSON, `--data` and `--val-data` as JSONL rows containing `video`, `caption`, and preferably `source_group`. `--steps` counts optimizer updates; `--grad-accum` counts microbatches per update. The original `train_lora.py` is preserved. No ASR/TTS head training is implemented. Set the desired run horizon before training; resuming does not stretch the saved scheduler horizon.
+MiniCPM trainer: `python -m training_extras.minicpm_trainer` (set `MINICPM_MODEL_ROOT`, `MINICPM_PROMPT_PATH`, and optionally `MINICPM_FFMPEG_BIN`). Supply `--options` with a comparison JSON, `--data` and `--val-data` as JSONL rows containing `video`, `caption`, and preferably `source_group`. `--steps` counts optimizer updates; `--grad-accum` counts microbatches per update. No ASR/TTS head training is implemented. Set the desired run horizon before training; resuming does not stretch the saved scheduler horizon.
 
 The 16 diffusion presets isolate baseline, WarpAINO, compiled WarpAINO, REX d=.45, alpha at rank/4, LoRA+, EDM2, log-cosh, scheduled Huber, wavelet, token mining, mapped usual recipe, anchor, high frequency, focal frequency, and topology. The original TOML is an SDXL reference; `usual_mapped` preserves the destination model LR/rank and maps only the applicable optimizer/scheduler/weighting controls. IP noise, multiresolution noise, and SDXL parameter targeting are not blindly transplanted into the DiTs or language model.
 
@@ -234,6 +227,6 @@ Current Toolkit adapter implementation is used; the screenshot's experimental Ly
 
 ## Provenance and acceptance
 
-Pinned commits, transformations, and vendor hashes are in `source-manifest.json`; optimizer constructor signatures and update coverage are in `optimizer-catalog.json`. See `C:/Users/someb/AI/training-extras/acceptance.json` for fresh runtime evidence and usage accounting. Presets are hypotheses, not quality recommendations. Nothing in the comparison directories automatically starts a long training grid.
+Pinned commits, transformations, and vendor hashes are in `source-manifest.json`; optimizer constructor signatures and update coverage are in `optimizer-catalog.json`. Presets are hypotheses, not quality recommendations. Nothing automatically starts a long training grid.
 
 Toolkit `steps` counts training-loop iterations under its existing semantics: with `gradient_accumulation_steps: 2`, two loop iterations produce one optimizer update. MiniCPM `--steps` counts optimizer updates. Keep accumulation fixed within each comparison and record both counts. RAWR checkpoints serialize unfinished gradients and the next fixed-count accumulation position. Version 3 also restores RNG and loader position for the supported serial CPU image path, and plain LoRA saves use a committed model/optimizer pair. Unsupported modes and legacy checkpoint limitations are explicit; see `docs/RAWR_RESUME.md`.

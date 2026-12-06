@@ -95,9 +95,6 @@ Recommended duplicate-free integration when the existing SimpleJob widgets are r
   (or use `ForkTimestepTypeSelect`) and pass `includeTimestepType={false}`.
 - Insert `ForkTrainingOptions` anywhere in the simple form; it renders its own `Card` unless `embedded` is set.
 
-The run-notes file with exact current line numbers and field mapping is
-`C:/Users/someb/Documents/Codex/2026-11-18/ad/work/runs/overnight-integration/parity/wiring.md`.
-
 ## Evidence
 
 ```powershell
