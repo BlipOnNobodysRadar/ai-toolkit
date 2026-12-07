@@ -1,0 +1,132 @@
+job: extension
+config:
+  name: rl016_arm1_easy_to_hard
+  process:
+  - type: sd_trainer
+    training_folder: C:/Program Files/Git/runs/rl016
+    device: cuda:0
+    training_seed: 101
+    network:
+      type: lora
+      linear: 32
+      linear_alpha: 16
+      dropout: null
+    model:
+      name_or_path: C:/Program Files/Git/models/sdxl/base.safetensors
+      arch: sdxl
+      is_xl: true
+      is_v_pred: false
+    datasets:
+    - name: rl10_animecel
+      folder_path: C:/Program Files/Git/data/multistyle-v1/train_by_style/rl10_animecel
+      num_repeats: 1
+      caption_ext: txt
+      caption_dropout_rate: 0.05
+      shuffle_tokens: false
+      cache_latents_to_disk: true
+      resolution:
+      - 1024
+    - name: rl10_inkcomic
+      folder_path: C:/Program Files/Git/data/multistyle-v1/train_by_style/rl10_inkcomic
+      num_repeats: 1
+      caption_ext: txt
+      caption_dropout_rate: 0.05
+      shuffle_tokens: false
+      cache_latents_to_disk: true
+      resolution:
+      - 1024
+    - name: rl10_isocut
+      folder_path: C:/Program Files/Git/data/multistyle-v1/train_by_style/rl10_isocut
+      num_repeats: 1
+      caption_ext: txt
+      caption_dropout_rate: 0.05
+      shuffle_tokens: false
+      cache_latents_to_disk: true
+      resolution:
+      - 1024
+    - name: rl10_miniature
+      folder_path: C:/Program Files/Git/data/multistyle-v1/train_by_style/rl10_miniature
+      num_repeats: 1
+      caption_ext: txt
+      caption_dropout_rate: 0.05
+      shuffle_tokens: false
+      cache_latents_to_disk: true
+      resolution:
+      - 1024
+    - name: rl10_oilpaint
+      folder_path: C:/Program Files/Git/data/multistyle-v1/train_by_style/rl10_oilpaint
+      num_repeats: 1
+      caption_ext: txt
+      caption_dropout_rate: 0.05
+      shuffle_tokens: false
+      cache_latents_to_disk: true
+      resolution:
+      - 1024
+    - name: rl10_watercolor
+      folder_path: C:/Program Files/Git/data/multistyle-v1/train_by_style/rl10_watercolor
+      num_repeats: 1
+      caption_ext: txt
+      caption_dropout_rate: 0.05
+      shuffle_tokens: false
+      cache_latents_to_disk: true
+      resolution:
+      - 1024
+    train:
+      batch_size: 4
+      gradient_accumulation: 1
+      steps: 1200
+      lr: 0.0001
+      min_snr_gamma: 5.0
+      noise_offset: 0.03
+      lr_scheduler: cosine
+      train_unet: true
+      train_text_encoder: false
+      cache_text_embeddings: true
+      gradient_checkpointing: true
+      noise_scheduler: ddim
+      optimizer: adamw8bit
+      dtype: bf16
+      reseed_per_step: true
+      skip_first_sample: true
+      disable_sampling: true
+      curriculum:
+        enabled: true
+        renormalize_weights: true
+        log_every: 25
+        seed: 101
+        mode: step_weights
+        transition: step
+        stages:
+        - label: clean_anchor
+          until_fraction: 0.25
+          weights:
+            rl10_animecel: 1.0
+            rl10_inkcomic: 1.0
+        - label: full_mix
+          until_fraction: 1.0
+          weights:
+            rl10_animecel: 1.0
+            rl10_inkcomic: 1.0
+            rl10_isocut: 1.0
+            rl10_miniature: 1.0
+            rl10_oilpaint: 1.0
+            rl10_watercolor: 1.0
+    save:
+      dtype: float16
+      save_every: 300
+      max_step_saves_to_keep: 5
+    sample:
+      sampler: ddim
+      sample_every: 1200
+      width: 1024
+      height: 1024
+      prompts:
+      - rl10_animecel, a lone lighthouse on a rocky shore at dusk
+      neg: low quality, blurry, watermark
+      seed: 101
+      walk_seed: false
+      guidance_scale: 6
+      sample_steps: 28
+meta:
+  name: '[name]'
+  version: '1.0'

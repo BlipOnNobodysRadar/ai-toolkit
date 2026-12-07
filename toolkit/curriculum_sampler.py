@@ -738,6 +738,27 @@ class _CurriculumSamplerBase(Sampler):
     def fast_forward_to_step(self, step: int):
         self._draws.fast_forward_to_step(step)
 
+    def simulate(self, num_batches: int) -> List[Tuple[int, List[int]]]:
+        """Draw ``num_batches`` batches outside a DataLoader and return ``(loop step, dataset index per slot)`` for
+        each; the draws count as consumed. For dry runs and tests (the state advances exactly as iteration would)."""
+        out = []
+        for _ in range(int(num_batches)):
+            step, _indices, datasets = self._draws.draw_batch()
+            out.append((step, datasets))
+        self._draws.mark_consumed(self._draws.ordinal)
+        return out
+
+
+def default_sampler_seed(training_seed: Optional[int], stream: int = 4) -> Optional[int]:
+    """The sampler seed a run without ``curriculum.seed`` derives from ``training_seed``: the trainer's per-stream
+    derivation (``BaseSDTrainProcess._rng_seed(stream, 0)``) with stream 4, so dry runs can reproduce a run's draws."""
+    if training_seed is None:
+        return None
+    seed = int(training_seed)
+    for part in (stream, 0):
+        seed = (seed * 1000003 + int(part) + 1) % (2 ** 61 - 1)
+    return seed
+
 
 class CurriculumSampler(_CurriculumSamplerBase):
     """Sampler for bucketed multi-dataset loaders (``DataLoader(batch_size=None, sampler=...)``).
