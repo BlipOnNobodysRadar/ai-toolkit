@@ -383,6 +383,7 @@ class LycorisSpecialNetwork(ToolkitNetworkMixin, LycorisNetwork):
         cfg = self.network_config
         if cfg is not None and (cfg.lora_plus_ratio != 1 or cfg.lora_plus_text_encoder_ratio != 1):
             from training_extras.optim import lora_plus_groups
-            groups = lora_plus_groups(groups, self, unet_lr or text_encoder_lr,
+            fallback_te_lr = text_encoder_lr[0] if isinstance(text_encoder_lr, (list, tuple)) else text_encoder_lr
+            groups = lora_plus_groups(groups, self, unet_lr if unet_lr is not None else fallback_te_lr,
                                       cfg.lora_plus_ratio, cfg.lora_plus_text_encoder_ratio)
         return groups

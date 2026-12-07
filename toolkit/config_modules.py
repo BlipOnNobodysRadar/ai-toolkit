@@ -409,8 +409,16 @@ class TrainConfig:
         self.content_or_style_reg: ContentOrStyleType = kwargs.get('content_or_style', 'balanced')
         self.steps: int = kwargs.get('steps', 1000)
         self.lr = kwargs.get('lr', 1e-6)
-        self.unet_lr = kwargs.get('unet_lr', self.lr)
-        self.text_encoder_lr = kwargs.get('text_encoder_lr', self.lr)
+        unet_lr = kwargs.get('unet_lr', None)
+        self.unet_lr = self.lr if unet_lr is None else unet_lr
+        text_encoder_lr = kwargs.get('text_encoder_lr', None)
+        self.text_encoder_lr = self.lr if text_encoder_lr is None else text_encoder_lr
+        if isinstance(self.text_encoder_lr, (list, tuple)):
+            if len(self.text_encoder_lr) == 0:
+                raise ValueError('text_encoder_lr list cannot be empty')
+            self.text_encoder_lr = [float(v) for v in self.text_encoder_lr]
+            if any(not math.isfinite(v) or v < 0 for v in self.text_encoder_lr):
+                raise ValueError('text_encoder_lr values must be finite and nonnegative')
         self.refiner_lr = kwargs.get('refiner_lr', self.lr)
         self.embedding_lr = kwargs.get('embedding_lr', self.lr)
         self.adapter_lr = kwargs.get('adapter_lr', self.lr)
@@ -1726,6 +1734,16 @@ def validate_configs(
 
     # see if any datasets are caching text embeddings
     is_caching_text_embeddings = any(dataset.cache_text_embeddings for dataset in dataset_configs)
+    if train_config.train_text_encoder and (train_config.cache_text_embeddings or is_caching_text_embeddings):
+        raise ValueError(
+            "Cannot train text encoder while cache_text_embeddings is enabled. "
+            "Set cache_text_embeddings to False to train the text encoder."
+        )
+    if train_config.train_text_encoder and train_config.unload_text_encoder:
+        raise ValueError(
+            "Cannot train text encoder while unload_text_encoder is enabled. "
+            "Set unload_text_encoder to False to train the text encoder."
+        )
     if is_caching_text_embeddings:
         # make sure they are all cached
         for dataset in dataset_configs:

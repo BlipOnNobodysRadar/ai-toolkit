@@ -1038,10 +1038,28 @@ class LoRANetwork(torch.nn.Module):
             return params
 
         if self.text_encoder_loras:
-            param_data = {"params": enumerate_params(self.text_encoder_loras)}
-            if text_encoder_lr is not None:
-                param_data["lr"] = text_encoder_lr
-            all_params.append(param_data)
+            if isinstance(text_encoder_lr, (list, tuple)):
+                if len(text_encoder_lr) == 0:
+                    raise ValueError("text_encoder_lr list cannot be empty")
+                grouped_te = {}
+                for lora in self.text_encoder_loras:
+                    match = re.match(r"^lora_te(\d+)_", lora.lora_name)
+                    te_idx = int(match.group(1)) - 1 if match else 0
+                    grouped_te.setdefault(te_idx, []).append(lora)
+                for te_idx in sorted(grouped_te):
+                    lr_val = float(text_encoder_lr[min(te_idx, len(text_encoder_lr) - 1)])
+                    if lr_val == 0:
+                        continue
+                    all_params.append({
+                        "params": enumerate_params(grouped_te[te_idx]),
+                        "lr": lr_val,
+                    })
+            else:
+                param_data = {"params": enumerate_params(self.text_encoder_loras)}
+                if text_encoder_lr is not None:
+                    param_data["lr"] = text_encoder_lr
+                if ("lr" not in param_data) or (param_data["lr"] != 0):
+                    all_params.append(param_data)
 
         if self.unet_loras:
             if self.block_lr:
