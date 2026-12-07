@@ -128,18 +128,43 @@ class Arm:
                 counts.append(11 + 2 * i)  # synthetic: cycle lengths do not affect the mix
         return counts
 
+    @staticmethod
+    def _bucketed_batch_count(cfg: DatasetConfig, images: int, default_bs: int) -> int:
+        bs = int(cfg.batch_size or default_bs)
+        reps = max(1, int(cfg.num_repeats))
+        folder = getattr(cfg, 'folder_path', None)
+        if folder and os.path.isdir(folder):
+            try:
+                from PIL import Image
+                from toolkit.buckets import get_bucket_for_image_size
+                res = cfg.resolution[0] if isinstance(cfg.resolution, list) else int(cfg.resolution)
+                div = int(getattr(cfg, 'bucket_tolerance', 8) or 8)
+                buckets: Dict[Tuple[int, int], int] = {}
+                for name in os.listdir(folder):
+                    if not name.lower().endswith(IMAGE_EXTENSIONS):
+                        continue
+                    with Image.open(os.path.join(folder, name)) as im:
+                        w, h = im.size
+                    b = get_bucket_for_image_size(w, h, resolution=res, divisibility=div)
+                    key = (int(b['width']), int(b['height']))
+                    buckets[key] = buckets.get(key, 0) + reps
+                if buckets:
+                    return sum(int(math.ceil(cnt / float(bs))) for cnt in buckets.values())
+            except Exception:
+                pass
+        return max(1, int(math.ceil(images * reps / float(bs)))) if images > 0 else 0
+
     def flat_mix(self) -> Optional[List[float]]:
         """Expected dataset shares of the plain shuffled loader.
 
-        Bucketed datasets sample per padded batch (ceil(images * num_repeats / batch_size) entries per dataset);
+        Bucketed datasets sample per padded per-bucket batch (sum over buckets of ceil(bucket_items / batch_size));
         unbucketed datasets sample per item (images * num_repeats)."""
         if any(c is None for c in self.image_counts):
             return None
         batch_size = int(self.train.batch_size)
         if any(getattr(cfg, 'buckets', False) for cfg in self.main):
             weights = [
-                max(1, int(math.ceil(images * max(1, cfg.num_repeats) / float(cfg.batch_size or batch_size))))
-                if images > 0 else 0
+                Arm._bucketed_batch_count(cfg, images, batch_size)
                 for cfg, images in zip(self.main, self.image_counts)
             ]
         else:
@@ -271,11 +296,11 @@ def verify_arm(arm: Arm, args) -> dict:
         replay = 0
         for step, datasets in draws:
             if lo <= step < hi:
-                active = set(schedule.active_sets[schedule.stage_index_at(plan.schedule_step(step))])
+                prior = schedule.prior_datasets_at(plan.schedule_step(step))
                 for d in datasets:
                     hits[d] += 1
                     n += 1
-                    if d not in active:
+                    if d in prior:
                         replay += 1
         report['windows'].append({'start': lo, 'end': hi, 'n': n,
                                   'empirical': [h / n for h in hits] if n else None,

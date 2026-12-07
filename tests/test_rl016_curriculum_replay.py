@@ -876,3 +876,54 @@ def test_astra_validation_edge_cases_and_replay_and_overflow_and_cursor_invarian
         image_counts=[1, 4],
     )
     assert vmod.Arm.flat_mix(arm_stub) == pytest.approx([0.5, 0.5])
+
+
+def test_astra_reaudit_non_rawr_mid_window_and_named_legacy_hash_and_per_dataset_counts_and_buckets(three_folders):
+    from training_extras.rawr_stochastic import dataset_identity
+    base = _trainer_class()
+    # 1. Non-RAWR mid-window resume (step 2, gas 4, grad_accumulation_step=1) refused; RAWR (3) & boundary (4, 1) ok
+    stub_mid_bad = SimpleNamespace(_curriculum_sampler=object(), step_num=2, grad_accumulation_step=1,
+                                   train_config=SimpleNamespace(gradient_accumulation_steps=4))
+    with pytest.raises(ValueError, match='mid-accumulation-window'):
+        base._check_curriculum_resume_window(stub_mid_bad)
+    stub_mid_rawr = SimpleNamespace(_curriculum_sampler=object(), step_num=2, grad_accumulation_step=3,
+                                    train_config=SimpleNamespace(gradient_accumulation_steps=4))
+    base._check_curriculum_resume_window(stub_mid_rawr)
+    stub_boundary = SimpleNamespace(_curriculum_sampler=object(), step_num=4, grad_accumulation_step=1,
+                                    train_config=SimpleNamespace(gradient_accumulation_steps=4))
+    base._check_curriculum_resume_window(stub_boundary)
+    # 2. Legacy named DatasetConfig(name='A') produces IDENTICAL RAWR identity as pre-RL-016 (no name attribute)
+    cfg_named = DatasetConfig(folder_path=str(three_folders[0]), name='A', resolution=64)
+    ds = get_dataloader_from_datasets([cfg_named], 2, None).dataset.datasets[0]
+    h_named = dataset_identity(ds)
+    del ds.source_configs[0].name
+    assert h_named == dataset_identity(ds)
+    # 3. Impossible per-dataset counts [0, 1] on a [1, 0] schedule rejected even though sum(counts) == 1
+    cfgs2 = [SimpleNamespace(name='A', folder_path='a'), SimpleNamespace(name='B', folder_path='b')]
+    sched = cs.CurriculumConfig({'enabled': True, 'stages': [{'weights': [1.0, 0.0]}]}, 10).resolve(cfgs2)
+    samp = cs.CurriculumSampler(sched, [10, 10], cs.StepPlan(), seed=7)
+    next(iter(samp))
+    samp.mark_consumed(1)
+    bad = samp.state_dict()
+    assert bad['counts'] == [1, 0]
+    bad['counts'] = [0, 1]
+    with pytest.raises(ValueError, match='inconsistent curriculum checkpoint counts'):
+        samp.load_state_dict(bad)
+    # 4. Per-bucket flat_mix matches 1 batch (clean: 6 landscape) vs 2 batches (diverse: 4 landscape + 4 portrait) at bs=8
+    import importlib.util
+    import os
+    spec = importlib.util.spec_from_file_location(
+        'verify_rl016_schedules',
+        os.path.join(os.path.dirname(__file__), '..', 'scripts', 'verify_rl016_schedules.py'),
+    )
+    vmod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vmod)
+    arm_buckets = SimpleNamespace(
+        train=SimpleNamespace(batch_size=8),
+        main=[
+            DatasetConfig(folder_path=str(three_folders[0]), resolution=64, buckets=True, bucket_tolerance=8),
+            DatasetConfig(folder_path=str(three_folders[1]), resolution=64, buckets=True, bucket_tolerance=8),
+        ],
+        image_counts=[6, 8],
+    )
+    assert vmod.Arm.flat_mix(arm_buckets) == pytest.approx([1.0 / 3.0, 2.0 / 3.0])

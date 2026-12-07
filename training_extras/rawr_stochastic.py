@@ -106,11 +106,11 @@ def dataset_identity(dataset):
         files.append(entry)
     configs = [vars(c).copy() for c in dataset.source_configs]
     for config in configs:
-        # Preserve identities recorded by versions predating preference or named curriculum datasets.
+        # Preserve identities recorded by versions predating preference or named curriculum datasets
+        # (DatasetConfig.name is purely a display/curriculum label and never changes loaded media or order).
         if not config.get('rejected_path'):
             config.pop('rejected_path', None)
-        if config.get('name') is None:
-            config.pop('name', None)
+        config.pop('name', None)
     encoded = json.dumps({'files': files, 'configs': configs, 'captions': dataset.caption_dict},
                          sort_keys=True, default=lambda obj: vars(obj)).encode()
     return hashlib.sha256(encoded).hexdigest()

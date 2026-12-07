@@ -424,14 +424,19 @@ class CurriculumSchedule:
         a, b = self.anchors[i], self.anchors[i + 1]
         return [(1.0 - f) * x + f * y for x, y in zip(a, b)]
 
-    def replay_share_at(self, step: int) -> float:
-        """Probability mass on prior-stage datasets outside the current stage's active set (never future stages)."""
+    def prior_datasets_at(self, step: int) -> set:
+        """Datasets that appeared in an earlier stage's active set and are not active in the current stage."""
         i = self.stage_index_at(step)
         active = set(self.active_sets[i])
         prior = set()
         for prev in range(i):
             prior.update(self.active_sets[prev])
         prior -= active
+        return prior
+
+    def replay_share_at(self, step: int) -> float:
+        """Probability mass on prior-stage datasets outside the current stage's active set (never future stages)."""
+        prior = self.prior_datasets_at(step)
         if not prior:
             return 0.0
         return sum(w for d, w in enumerate(self.weights_at(step)) if d in prior)
@@ -580,8 +585,8 @@ class _CurriculumDraws:
             self.step += 1
             self.drawn_in_step = 0
 
-    def _pick_dataset(self, weights: List[float], slot: int) -> int:
-        u = _unit_float(self.seed, 0x5E1EC7, self.ordinal, slot)
+    def _pick_dataset_at(self, weights: List[float], ordinal: int, slot: int) -> int:
+        u = _unit_float(self.seed, 0x5E1EC7, ordinal, slot)
         total = sum(weights)
         r = u * total
         acc = 0.0
@@ -594,6 +599,27 @@ class _CurriculumDraws:
             if r < acc:
                 return d
         return last_positive  # float rounding at the very top of the range
+
+    def _pick_dataset(self, weights: List[float], slot: int) -> int:
+        return self._pick_dataset_at(weights, self.ordinal, slot)
+
+    def _expected_counts_at(self, target_ordinal: int) -> List[int]:
+        """Exact deterministic per-dataset draw counts after ``target_ordinal`` batches."""
+        counts = [0] * len(self.unit_counts)
+        step = 0
+        drawn_in_step = 0
+        for ord_i in range(target_ordinal):
+            while True:
+                need = self.plan.main_batches(step)
+                if need > 0 and drawn_in_step < need:
+                    break
+                step += 1
+                drawn_in_step = 0
+            weights = self.schedule.weights_at(self.plan.schedule_step(step))
+            for slot in range(self.units_per_batch):
+                counts[self._pick_dataset_at(weights, ord_i, slot)] += 1
+            drawn_in_step += 1
+        return counts
 
     def _permutation(self, d: int, cycle: int) -> List[int]:
         cached = self._perm_cache.get(d)
@@ -695,6 +721,10 @@ class _CurriculumDraws:
         if self.plan.batches_before(step) + drawn_in_step != ordinal:
             raise ValueError(
                 f'inconsistent curriculum checkpoint step/ordinal: batches_before({step}) + {drawn_in_step} != {ordinal}')
+        expected_counts = self._expected_counts_at(ordinal)
+        if counts != expected_counts:
+            raise ValueError(
+                f'inconsistent curriculum checkpoint counts: got {counts}, expected {expected_counts} for ordinal {ordinal}')
         self._restore((ordinal, step, drawn_in_step, pos, epoch, tuple(counts)))
         self._planned = {}
         self._perm_cache = {}

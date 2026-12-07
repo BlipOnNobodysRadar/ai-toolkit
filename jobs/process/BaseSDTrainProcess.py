@@ -2938,6 +2938,24 @@ class BaseSDTrainProcess(BaseTrainProcess):
         if getattr(self, '_curriculum_sampler', None) is not None:
             self._main_batches_fetched += 1
 
+    def _check_curriculum_resume_window(self):
+        """Refuse non-RAWR mid-window resume when train.curriculum is active with gradient_accumulation_steps > 1.
+
+        Without a restored partial window, grad_accumulation_step restarts at 1 instead of (step_num % window) + 1,
+        shifting future optimizer updates off StepPlan's window boundaries and mixing two stages inside one update."""
+        if getattr(self, '_curriculum_sampler', None) is None:
+            return
+        gas = self.train_config.gradient_accumulation_steps
+        if self.step_num > 0 and gas > 1:
+            expected = (self.step_num % gas) + 1
+            if self.grad_accumulation_step != expected:
+                raise ValueError(
+                    f'Cannot resume train.curriculum mid-accumulation-window (step {self.step_num}, '
+                    f'gradient_accumulation_steps={gas}, grad_accumulation_step={self.grad_accumulation_step} '
+                    f'!= expected {expected}): continuing would mix curriculum stages inside one optimizer update. '
+                    f'Resume from an optimizer boundary (multiple of {gas}) or use RAWR partial-window checkpointing.'
+                )
+
     def _curriculum_after_fetch(self, step):
         """Check the fetched batches were drawn for this loop step, release them from the sampler's lookahead log,
         announce stage changes and stage the curriculum scalars for the logger."""
@@ -3864,6 +3882,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 self.optimizer, rawr_resume, self.train_config, self.step_num)
             rawr_checkpoint.restore_auxiliary_state(self, rawr_resume)  # SNR + data identity outside the recorded path
             rawr_resume = None  # release the saved CPU gradient copies
+
+        self._check_curriculum_resume_window()
 
         if not self._rawr_scheduler_restored:
             self.lr_scheduler.step(self.step_num)
