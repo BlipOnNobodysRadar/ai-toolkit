@@ -293,6 +293,9 @@ class GradConsensus:
                 if (pending is not None) != (count > 0):
                     raise ValueError("Grad consensus votes and the restored pending gradient disagree for a parameter "
                                      "(a pending gradient without votes, or votes without a gradient)")
+                if count > 0 and p.dtype != accumulation_dtype(p.dtype) and sbuf is None:
+                    raise ValueError("Grad consensus checkpoint for half-precision parameter is missing "
+                                     "signed_grad_sum and cannot reconstruct an exact wide agreement mask")
         for group, saved, s_saved, counts in zip(groups, sums, signed_sums, votes):
             for p, buffer, sbuf, count in zip(group["params"], saved, s_saved, counts):
                 if id(p) not in self.abs_sum:
@@ -300,13 +303,8 @@ class GradConsensus:
                 acc_dtype = accumulation_dtype(p.dtype)
                 self.abs_sum[id(p)] = None if buffer is None else \
                     buffer.to(device=p.device, dtype=acc_dtype).clone()
-                if sbuf is not None:
-                    self.signed_sum[id(p)] = sbuf.to(device=p.device, dtype=acc_dtype).clone()
-                elif count > 0 and p.dtype != acc_dtype:
-                    pending, _ = pending_grads.capture(p)
-                    self.signed_sum[id(p)] = pending.detach().to(device=p.device, dtype=acc_dtype).clone()
-                else:
-                    self.signed_sum[id(p)] = None
+                self.signed_sum[id(p)] = None if sbuf is None else \
+                    sbuf.to(device=p.device, dtype=acc_dtype).clone()
                 self.votes[id(p)] = count
 
 

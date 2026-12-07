@@ -1035,7 +1035,8 @@ def test_rawr_partial_window_saved_at_one_amp_scale_resumes_at_another_and_still
     iterate(b, resume_at, raw_b)  # -1 at restored scale 8: S = 4 - 4 = 0, A = 8, c = 0
     assert len(b.seen_updates) == 1 and torch.equal(b.seen_updates[0][1], torch.zeros_like(pb))
     assert torch.equal(pb, p_before) and b.additional_logs["grad/consensus_mean"].item() == 0.0
-    # GradScaler-less (grad_scale-only) checkpoint still rescales cleanly when resumed at scale 16
+    # A partial AMP checkpoint missing full grad_scaler state (even if grad_scale is present) is refused under AMP
+    # so a fresh scaler at a different scale cannot overflow the next backward or corrupt a BF16 signed sum.
     scale_only = dict(state)
     del scale_only["grad_scaler"]
     b2, pb2, raw_b2 = amp_consensus_trainer(tmp_path / "b2", init_scale=16.0)
@@ -1044,16 +1045,15 @@ def test_rawr_partial_window_saved_at_one_amp_scale_resumes_at_another_and_still
     del saved2[rc.KEY]["training_state"]["grad_scaler"]
     b2.optimizer.load_state_dict(saved2)
     cap2 = rc.capture(saved2)
-    b2.grad_accumulation_step = rc.restore_training_state(b2.optimizer, cap2, b2.train_config, resume_at)
-    rc.restore_consensus_state(b2, cap2)
-    assert rc.pending_grad_rescale(b2.optimizer, scale_only) == 2.0
-    assert torch.equal(pb2.grad, torch.full_like(pb2, 8.0))
-    assert torch.equal(b2.grad_consensus.abs_sum[id(pb2)], torch.full_like(pb2, 8.0))
-    # a legacy partial pair missing grad_scale/grad_scaler is REFUSED when AMP is enabled (unverifiable scale)
+    with pytest.raises(ValueError, match="missing saved AMP GradScaler"):
+        rc.restore_training_state(b2.optimizer, cap2, b2.train_config, resume_at)
+    with pytest.raises(ValueError, match="missing saved AMP GradScaler"):
+        rc.pending_grad_rescale(b2.optimizer, scale_only)
+    # a legacy partial pair missing grad_scale/grad_scaler is also REFUSED when AMP is enabled
     legacy = dict(state)
     del legacy["grad_scale"]
     del legacy["grad_scaler"]
-    with pytest.raises(ValueError, match="predates saved AMP"):
+    with pytest.raises(ValueError, match="missing saved AMP GradScaler"):
         rc.pending_grad_rescale(b.optimizer, legacy)
     # when AMP is disabled, a legacy pair warns and uses 1.0
     plain_opt = torch.optim.SGD([torch.nn.Parameter(torch.zeros(2))], lr=0.1)
