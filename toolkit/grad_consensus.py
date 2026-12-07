@@ -115,6 +115,7 @@ class GradConsensus:
         if not self.params:
             raise ValueError("grad consensus needs at least one trainable parameter")
         self.abs_sum: Dict[int, Optional[torch.Tensor]] = {id(p): None for p in self.params}
+        self.signed_sum: Dict[int, Optional[torch.Tensor]] = {id(p): None for p in self.params}
         self.votes: Dict[int, int] = {id(p): 0 for p in self.params}
         self.last_mean: Optional[torch.Tensor] = None
         self.last_votes: int = 0
@@ -141,7 +142,9 @@ class GradConsensus:
     def _observe(self, key: int, grad: torch.Tensor):
         if self._capture_depth == 0:
             return None  # not inside the objective's backward: no vote, no |g|
-        magnitude = grad.detach().abs().to(accumulation_dtype(grad.dtype))  # a fresh tensor: safe to keep
+        acc_dtype = accumulation_dtype(grad.dtype)
+        wide = grad.detach().to(acc_dtype)
+        magnitude = wide.abs()  # a fresh tensor: safe to keep
         buffer = self.abs_sum[key]
         if buffer is None:
             self.abs_sum[key] = magnitude
@@ -149,6 +152,16 @@ class GradConsensus:
             if buffer.device != magnitude.device:
                 magnitude = magnitude.to(buffer.device)
             buffer.add_(magnitude)
+        # Half-precision p.grad (bf16/fp16) rounds small agreeing votes (e.g. 256 + 1 -> 256 in bf16) while A grows
+        # in fp32, which would falsely attenuate all-positive agreement. Track S in the same wide dtype for those params.
+        if grad.dtype != acc_dtype:
+            sbuf = self.signed_sum[key]
+            if sbuf is None:
+                self.signed_sum[key] = wide.clone()
+            else:
+                if sbuf.device != wide.device:
+                    wide = wide.to(sbuf.device)
+                sbuf.add_(wide)
         self.votes[key] += 1
         return None  # leave the gradient itself untouched
 
@@ -157,11 +170,14 @@ class GradConsensus:
         for key, buffer in self.abs_sum.items():
             if buffer is not None:
                 buffer.zero_()
+            sbuf = self.signed_sum.get(key)
+            if sbuf is not None:
+                sbuf.zero_()
             self.votes[key] = 0
 
     def rescale(self, ratio: float) -> None:
-        """Multiply the window's |g_k| sums by ``ratio``: a RAWR resume at a different AMP scale rescales the pending
-        gradients the same way, so c = |S| / A is unchanged."""
+        """Multiply the window's |g_k| (and wide signed) sums by ``ratio``: a RAWR resume at a different AMP scale
+        rescales the pending gradients the same way, so c = |S| / A is unchanged."""
         if not (math.isfinite(ratio) and ratio > 0):
             raise ValueError("grad consensus rescale ratio must be finite and positive")
         if ratio == 1.0:
@@ -169,6 +185,9 @@ class GradConsensus:
         for buffer in self.abs_sum.values():
             if buffer is not None:
                 buffer.mul_(ratio)
+        for sbuf in self.signed_sum.values():
+            if sbuf is not None:
+                sbuf.mul_(ratio)
 
     def remove(self) -> None:
         for handle in self._handles:
@@ -197,8 +216,13 @@ class GradConsensus:
                 buffer = buffer.to(grad.device)
             with torch.no_grad():
                 wide = grad.to(buffer.dtype)  # float32 (float64 for float64 parameters): no half-precision floor
+                sbuf = self.signed_sum.get(id(p))
+                if sbuf is not None:
+                    signed = sbuf.to(grad.device, dtype=buffer.dtype) if sbuf.device != grad.device else sbuf
+                else:
+                    signed = wide
                 moved = buffer > 0
-                c = (wide.abs() / torch.where(moved, buffer, torch.ones_like(buffer))).clamp_(0.0, 1.0)
+                c = (signed.abs() / torch.where(moved, buffer, torch.ones_like(buffer))).clamp_(0.0, 1.0)
                 c.masked_fill_(~moved, 0.0)  # never moved: S is 0 too, the mask is the floor
                 m = c if self.power == 1.0 else c.pow(self.power)
                 if self.floor:
@@ -219,12 +243,15 @@ class GradConsensus:
 
     def state_dict(self, optimizer) -> dict:
         """Accumulators laid out like RAWR's pending gradients: per optimizer group, per parameter (CPU)."""
-        sums, votes = [], []
+        sums, signed_sums, votes = [], [], []
         for group in optimizer.param_groups:
             sums.append([None if self.abs_sum.get(id(p)) is None or self.votes.get(id(p), 0) == 0
                          else self.abs_sum[id(p)].detach().cpu().clone() for p in group["params"]])
+            signed_sums.append([None if self.signed_sum.get(id(p)) is None or self.votes.get(id(p), 0) == 0
+                                else self.signed_sum[id(p)].detach().cpu().clone() for p in group["params"]])
             votes.append([self.votes.get(id(p), 0) for p in group["params"]])
-        return {"abs_grad_sum": sums, "votes": votes, "power": self.power, "floor": self.floor}
+        return {"abs_grad_sum": sums, "signed_grad_sum": signed_sums, "votes": votes,
+                "power": self.power, "floor": self.floor}
 
     def load_state_dict(self, state: dict, optimizer) -> None:
         """Restore accumulators for the given optimizer's parameters; validates before changing anything. Call after
@@ -232,35 +259,54 @@ class GradConsensus:
         votes (a saved gradient with zero votes, or votes without a gradient, is a malformed partial window)."""
         from toolkit.optimizers import pending_grads
         sums, votes = state.get("abs_grad_sum"), state.get("votes")
+        signed_sums = state.get("signed_grad_sum")
         groups = optimizer.param_groups
         if not isinstance(sums, list) or not isinstance(votes, list) or len(sums) != len(groups) or len(votes) != len(groups):
             raise ValueError("Invalid grad consensus checkpoint groups")
-        for group, saved, counts in zip(groups, sums, votes):
-            if not isinstance(saved, list) or not isinstance(counts, list) or len(saved) != len(group["params"]) \
+        if signed_sums is None:
+            signed_sums = [[None] * len(g["params"]) for g in groups]
+        elif not isinstance(signed_sums, list) or len(signed_sums) != len(groups):
+            raise ValueError("Invalid grad consensus signed accumulator groups")
+        for group, saved, s_saved, counts in zip(groups, sums, signed_sums, votes):
+            if not isinstance(saved, list) or not isinstance(s_saved, list) or not isinstance(counts, list) \
+                    or len(saved) != len(group["params"]) or len(s_saved) != len(group["params"]) \
                     or len(counts) != len(group["params"]):
                 raise ValueError("Invalid grad consensus checkpoint parameter count")
-            for p, buffer, count in zip(group["params"], saved, counts):
+            for p, buffer, sbuf, count in zip(group["params"], saved, s_saved, counts):
                 if type(count) is not int or count < 0:
                     raise ValueError("Invalid grad consensus vote count")
                 if buffer is not None and (not torch.is_tensor(buffer) or buffer.shape != p.shape
                                            or not buffer.is_floating_point()):
                     raise ValueError("Invalid grad consensus accumulator shape")
+                if sbuf is not None and (not torch.is_tensor(sbuf) or sbuf.shape != p.shape
+                                         or not sbuf.is_floating_point()):
+                    raise ValueError("Invalid grad consensus signed accumulator shape")
                 if (buffer is None) != (count == 0):
                     raise ValueError("Grad consensus accumulator and vote count disagree")
+                if sbuf is not None and count == 0:
+                    raise ValueError("Grad consensus signed accumulator and vote count disagree")
                 if id(p) not in self.abs_sum:
-                    if buffer is not None:
+                    if buffer is not None or sbuf is not None:
                         raise ValueError("Grad consensus checkpoint holds a parameter this consensus does not track")
                     continue
                 pending, _ = pending_grads.capture(p)
                 if (pending is not None) != (count > 0):
                     raise ValueError("Grad consensus votes and the restored pending gradient disagree for a parameter "
                                      "(a pending gradient without votes, or votes without a gradient)")
-        for group, saved, counts in zip(groups, sums, votes):
-            for p, buffer, count in zip(group["params"], saved, counts):
+        for group, saved, s_saved, counts in zip(groups, sums, signed_sums, votes):
+            for p, buffer, sbuf, count in zip(group["params"], saved, s_saved, counts):
                 if id(p) not in self.abs_sum:
                     continue
+                acc_dtype = accumulation_dtype(p.dtype)
                 self.abs_sum[id(p)] = None if buffer is None else \
-                    buffer.to(device=p.device, dtype=accumulation_dtype(p.dtype)).clone()
+                    buffer.to(device=p.device, dtype=acc_dtype).clone()
+                if sbuf is not None:
+                    self.signed_sum[id(p)] = sbuf.to(device=p.device, dtype=acc_dtype).clone()
+                elif count > 0 and p.dtype != acc_dtype:
+                    pending, _ = pending_grads.capture(p)
+                    self.signed_sum[id(p)] = pending.detach().to(device=p.device, dtype=acc_dtype).clone()
+                else:
+                    self.signed_sum[id(p)] = None
                 self.votes[id(p)] = count
 
 
@@ -269,9 +315,10 @@ def capture_scope(consensus: Optional[GradConsensus]):
     return contextlib.nullcontext() if consensus is None else consensus.capture()
 
 
-def check_optimizer_support(train_config, optimizer, steps_in_backward, num_processes: int = 1) -> None:
+def check_optimizer_support(train_config, optimizer, steps_in_backward, num_processes: int = 1,
+                            do_guided_loss: bool = False) -> None:
     """Startup refusals for ``soft_and``: fused backward-stepping optimizers, parameter swapping, several processes,
-    and the window shapes ``validate_config`` rejects (re-checked here with the complete config)."""
+    guided/internal-backward losses, and the window shapes ``validate_config`` rejects."""
     if normalize_mode(getattr(train_config, "grad_consensus_mode", None)) is None:
         return
     validate_config(train_config)
@@ -282,6 +329,9 @@ def check_optimizer_support(train_config, optimizer, steps_in_backward, num_proc
     if getattr(train_config, "do_paramiter_swapping", False):
         raise ValueError("grad_consensus_mode soft_and cannot follow do_paramiter_swapping, which reselects the "
                          "trained parameters every step")
+    if do_guided_loss:
+        raise ValueError("grad_consensus_mode soft_and does not support guided loss paths, which run their own "
+                         "internal backward calls outside the standard microbatch objective.")
     if num_processes is not None and num_processes > 1:
         raise ValueError(f"grad_consensus_mode soft_and is single-process: with {num_processes} processes the reduced "
                          f"gradient S would be divided by each rank's local A, so the replicas would take different "

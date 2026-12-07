@@ -1155,7 +1155,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
         # single-backward microbatches; RL-003 adds its penalty gradient after the window's data backward
         processes = getattr(getattr(self, 'accelerator', None), 'num_processes', 1) or 1
         grad_consensus_mod.check_optimizer_support(self.train_config, optimizer, pending_grads.steps_in_backward(optimizer),
-                                                   num_processes=processes)
+                                                   num_processes=processes,
+                                                   do_guided_loss=bool(getattr(self, 'do_guided_loss', False)))
         lora_ortho.check_optimizer_support(self.train_config, pending_grads.steps_in_backward(optimizer))
 
     def drop_optimizer_state(self, params):

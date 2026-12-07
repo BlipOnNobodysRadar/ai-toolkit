@@ -1240,6 +1240,11 @@ class SDTrainer(BaseSDTrainProcess):
             unconditional_embeds: Optional[PromptEmbeds] = None,
             **kwargs
     ):
+        if getattr(self, 'grad_consensus', None) is not None:
+            raise ValueError(
+                "grad_consensus_mode soft_and does not support guided or unconditional-latent loss paths, "
+                "which run their own internal backward calls outside the standard microbatch objective."
+            )
         loss = get_guidance_loss(
             noisy_latents=noisy_latents,
             conditional_embeds=conditional_embeds,
@@ -2327,6 +2332,11 @@ class SDTrainer(BaseSDTrainProcess):
                             timesteps = stepped_timesteps
                 # do a prior pred if we have an unconditional image, we will swap out the giadance later
                 if batch.unconditional_latents is not None or self.do_guided_loss:
+                    if getattr(self, 'grad_consensus', None) is not None:
+                        raise ValueError(
+                            "grad_consensus_mode soft_and does not support guided or unconditional-latent loss paths, "
+                            "which run their own internal backward calls outside the standard microbatch objective."
+                        )
                     # do guided loss
                     loss = self.get_guided_loss(
                         noisy_latents=noisy_latents,

@@ -108,18 +108,54 @@ def sdxl_ldm_unet(module: str) -> str:
     return module
 
 
+_SDXL_UNET_HEADS = (
+    "input_blocks.", "middle_block.", "output_blocks.", "time_embed.", "label_emb.", "out.",
+    "down_blocks.", "mid_block.", "up_blocks.", "conv_in", "conv_out", "conv_norm_out",
+    "time_embedding.", "add_embedding.",
+)
+
+
+def _is_unet_module(module: str) -> bool:
+    return module.startswith(_SDXL_UNET_HEADS) or module in _FLAT_UNET_ROOTS or sdxl_ldm_unet(module) != module
+
+
 def canonical_module_name(name: str) -> str:
-    """One spelling for a module across Kohya (``lora_unet_a_b``), Diffusers/PEFT (``unet.a.b``), live PEFT-format
-    networks (``unet$$a$$b``) and ai-toolkit ``lora_name`` conventions: ``component:flat_module``. UNet modules are
-    spelled in the SDXL checkpoint layout (``sdxl_ldm_unet``). Unknown prefixes keep the flattened name."""
+    """One spelling for a module across Kohya (``lora_unet_a_b``), Diffusers/PEFT (``unet.a.b``), ComfyUI
+    (``diffusion_model.input_blocks...`` / ``model.diffusion_model...``), live PEFT-format networks (``unet$$a$$b``)
+    and ai-toolkit ``lora_name`` conventions: ``component:flat_module``. UNet modules are spelled in the SDXL
+    checkpoint layout (``sdxl_ldm_unet``). Unknown prefixes keep the flattened name."""
     name = name.replace("$$", ".").removeprefix("base_model.model.").replace(".processor.", ".")
     for leader, component in _PREFIXES:
         if name.startswith(leader):
             module = name[len(leader):]
+            if leader == "diffusion_model." and _is_unet_module(module):
+                component = "unet"
             if component == "unet":
                 module = sdxl_ldm_unet(module)
             return f"{component}:{module.replace('.', '_')}"
     return name.replace(".", "_")
+
+
+def _effective_down(module: torch.nn.Module) -> torch.Tensor:
+    """Effective 2D (r, d_in) down factor of a live LoRA module, folding LyCORIS CP ``lora_mid`` when present."""
+    down = module.lora_down.weight.flatten(1)
+    mid = getattr(module, "lora_mid", None)
+    if mid is not None and getattr(mid, "weight", None) is not None:
+        mw = mid.weight
+        if mw.ndim == 4 and tuple(mw.shape[:2]) == (down.shape[0], down.shape[0]):
+            return torch.einsum("abhw,bi->aihw", mw.float(), down.float()).flatten(1)
+    return down
+
+
+def _module_down_params(module: torch.nn.Module) -> List[torch.Tensor]:
+    """Differentiable parameter(s) contributing to ``_effective_down(module)``."""
+    params = [module.lora_down.weight]
+    mid = getattr(module, "lora_mid", None)
+    if mid is not None and getattr(mid, "weight", None) is not None:
+        mw = mid.weight
+        if mw.ndim == 4 and tuple(mw.shape[:2]) == (module.lora_down.weight.shape[0], module.lora_down.weight.shape[0]):
+            params.append(mw)
+    return params
 
 
 def lora_down_modules(network) -> List[torch.nn.Module]:
@@ -261,18 +297,28 @@ def bank_basis(entries: Sequence[dict], energy: float = 0.99, basis: str = "delt
     if len({r.shape[1] for r in rows}) != 1:
         raise ValueError("bank modules for one target module have different input dimensions")
     stacked = torch.cat(rows).double()
+    noise_floor = 0.0
     if basis == "delta":
-        blocks = []
+        # Thin QR per bank entry: s_k R_B A_k has identical singular values and right-singular vectors as s_k B_k A_k
+        # without squaring the condition number in B^T B, and gives an exact float64 cancellation floor.
+        eps64 = float(torch.finfo(torch.float64).eps)
+        projected = []
+        factor_scale = 0.0
         for entry in entries:
-            a, b = entry["down"], entry["up"]
+            a, b = entry["down"].double(), entry["up"]
             if b is None:
                 raise ValueError("ortho_bank_basis delta needs the up factor of every bank module")
+            bd = b.double()
             scale = entry_scale(entry)
-            blocks.append((b.double().T @ b.double()) * (scale * scale))
-        c = torch.block_diag(*blocks)
-        evals, evecs = torch.linalg.eigh(c)
-        root = (evecs * evals.clamp_min(0).sqrt()) @ evecs.T
-        stacked = root @ stacked
+            if scale == 0.0 or not torch.count_nonzero(bd) or not torch.count_nonzero(a):
+                continue
+            factor_scale += abs(scale) * float(torch.linalg.norm(bd).item()) * float(torch.linalg.norm(a).item())
+            _, rb = torch.linalg.qr(bd, mode="reduced")
+            projected.append((rb @ a) * scale)
+        if not projected:
+            return torch.zeros(0, stacked.shape[1], dtype=torch.float32)
+        stacked = torch.cat(projected, dim=0)
+        noise_floor = 64.0 * eps64 * factor_scale
     else:
         norms = stacked.norm(dim=-1, keepdim=True)
         stacked = torch.where(norms > 0, stacked / norms.clamp_min(torch.finfo(stacked.dtype).tiny),
@@ -280,10 +326,12 @@ def bank_basis(entries: Sequence[dict], energy: float = 0.99, basis: str = "delt
     if not torch.count_nonzero(stacked):
         return torch.zeros(0, stacked.shape[1], dtype=torch.float32)
     _, s, vh = torch.linalg.svd(stacked, full_matrices=False)
+    if s.numel() == 0 or float(s[0].item()) <= noise_floor:
+        return torch.zeros(0, stacked.shape[1], dtype=torch.float32)
     squares = s.square()
     cumulative = squares.cumsum(0) / squares.sum()
     by_energy = int(torch.searchsorted(cumulative, torch.tensor(energy, dtype=cumulative.dtype)).item()) + 1
-    by_tol = int((s > tol * s[0]).sum().item())
+    by_tol = int((s > max(tol * float(s[0].item()), noise_floor)).sum().item())
     k = max(1, min(by_energy, by_tol, s.numel()))
     return vh[:k].float().contiguous()
 
@@ -321,7 +369,7 @@ class OrthoRegularizer:
 
     def penalty(self, device=None) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         """(weighted scalar on ``device``, logs) for the current LoRA weights."""
-        downs = [module.lora_down.weight for module in self.modules]
+        downs = [_effective_down(module) for module in self.modules]
         if device is None:
             device = downs[0].device
         logs = {}
@@ -338,21 +386,30 @@ class OrthoRegularizer:
         return total, logs
 
     def apply_gradient(self, device=None, scale: float = 1.0) -> Dict[str, torch.Tensor]:
-        """Add ``scale * d(penalty)/d(lora_down)`` to every module's pending gradient; returns the logs.
+        """Add ``scale * d(penalty)/d(param)`` to every active module's pending gradient; returns the logs.
 
         Call once per optimizer step after the window's data backward has finished and the offloaded gradient
-        transfers are joined (``SDTrainer.hook_train_loop``). The gradient comes from ``torch.autograd.grad`` and is
-        added to ``p.grad`` directly, so it never shares an autograd leaf accumulation with an in-flight gradient copy,
-        casts no RL-010 vote (the consensus hooks fire outside their capture scope) and enters each step exactly once
-        whatever the window shape. ``scale`` is the active AMP GradScaler scale (1 without AMP), so the penalty
-        gradient matches the scaled data gradient that ``unscale_`` divides afterwards."""
+        transfers are joined (``SDTrainer.hook_train_loop``). Only parameters with ``requires_grad=True`` are
+        differentiated (safe under Adafactor ``do_paramiter_swapping`` and partially frozen adapters)."""
         if not (math.isfinite(scale) and scale > 0):
             raise ValueError("ortho gradient scale must be finite and positive")
-        downs = [module.lora_down.weight for module in self.modules]
+        active_params: List[torch.Tensor] = []
+        seen = set()
+        for module in self.modules:
+            for p in _module_down_params(module):
+                if p.requires_grad and id(p) not in seen:
+                    seen.add(id(p))
+                    active_params.append(p)
+        if not active_params:
+            with torch.no_grad():
+                _, logs = self.penalty(device)
+            return logs
         total, logs = self.penalty(device)
-        grads = torch.autograd.grad(total, downs, allow_unused=True)
+        if not total.requires_grad:
+            return logs
+        grads = torch.autograd.grad(total, active_params, allow_unused=True)
         with torch.no_grad():
-            for weight, grad in zip(downs, grads):
+            for weight, grad in zip(active_params, grads):
                 if grad is None:
                     continue
                 if scale != 1.0:
@@ -367,14 +424,14 @@ class OrthoRegularizer:
     def self_orthogonality(self) -> float:
         """Unweighted L_self for the current weights (monitoring/tests)."""
         with torch.no_grad():
-            return self_ortho_loss([m.lora_down.weight for m in self.modules], "cpu").item()
+            return self_ortho_loss([_effective_down(m) for m in self.modules], "cpu").item()
 
     def bank_overlap(self) -> Optional[float]:
         """Unweighted L_bank for the current weights, or None without a bank."""
         if not self.bank_bases:
             return None
         with torch.no_grad():
-            downs = [m.lora_down.weight for m in self.modules]
+            downs = [_effective_down(m) for m in self.modules]
             return bank_ortho_loss([(downs[i], self._basis_on(i, downs[i].device)) for i in sorted(self.bank_bases)],
                                    "cpu").item()
 
@@ -442,7 +499,8 @@ def from_config(train_config, network) -> Optional[OrthoRegularizer]:
             if not entries:
                 continue
             basis = bank_basis(entries, train_config.ortho_bank_energy, train_config.ortho_bank_basis)
-            d_in = module.lora_down.weight.flatten(1).shape[1]
+            with torch.no_grad():
+                d_in = _effective_down(module).shape[1]
             if basis.shape[1] != d_in:
                 raise ValueError(f"ortho bank module {module.lora_name} has input dim {basis.shape[1]}, the network "
                                  f"has {d_in}; the bank was trained for a different model or layout")

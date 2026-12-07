@@ -6,6 +6,7 @@ offload first-backward race, bank key matching, bank subspace scale neutrality, 
 Reuses the real-SDTrainer harness of tests/test_accumulation_window.py (real hook_train_loop, real accumulation
 window, real RAWR serialisers). CPU only: run with CUDA_VISIBLE_DEVICES=-1.
 """
+import copy
 import json
 import math
 import os
@@ -1021,21 +1022,43 @@ def test_rawr_partial_window_saved_at_one_amp_scale_resumes_at_another_and_still
     b.optimizer.zero_grad()
     b.grad_consensus.reset()
     with warnings.catch_warnings():
-        warnings.simplefilter("error")  # the scale is recorded: no "assumed" warning
+        warnings.simplefilter("error")  # the scaler state is recorded: no "assumed" warning
         b.grad_accumulation_step = rc.restore_training_state(b.optimizer, captured, b.train_config, resume_at)
         rc.restore_consensus_state(b, captured)
-    assert rc.pending_grad_rescale(b.optimizer, state) == 2.0
-    assert torch.equal(pb.grad, torch.full_like(pb, 8.0))  # +1 at the resumed scale 16 (x 0.5)
-    assert torch.equal(b.grad_consensus.abs_sum[id(pb)], torch.full_like(pb, 8.0))
+    # Full GradScaler state was restored (scale 8.0, not fresh 16.0), so pending grads stay at 4.0 and the next
+    # microbatch runs at the exact saved scale 8.0 (preventing post-resume FP16 overflow).
+    assert b.optimizer.scaler.get_scale() == 8.0
+    assert rc.pending_grad_rescale(b.optimizer, state) == 1.0
+    assert torch.equal(pb.grad, torch.full_like(pb, 4.0))
+    assert torch.equal(b.grad_consensus.abs_sum[id(pb)], torch.full_like(pb, 4.0))
     p_before = pb.detach().clone()
-    iterate(b, resume_at, raw_b)  # -1 at scale 16: S = 8 - 8 = 0, A = 16, c = 0
+    iterate(b, resume_at, raw_b)  # -1 at restored scale 8: S = 4 - 4 = 0, A = 8, c = 0
     assert len(b.seen_updates) == 1 and torch.equal(b.seen_updates[0][1], torch.zeros_like(pb))
     assert torch.equal(pb, p_before) and b.additional_logs["grad/consensus_mean"].item() == 0.0
-    # a pair without the recorded scale resumes with a warning and no rescaling
+    # GradScaler-less (grad_scale-only) checkpoint still rescales cleanly when resumed at scale 16
+    scale_only = dict(state)
+    del scale_only["grad_scaler"]
+    b2, pb2, raw_b2 = amp_consensus_trainer(tmp_path / "b2", init_scale=16.0)
+    pb2.data.copy_(pa.data)
+    saved2 = copy.deepcopy(saved)
+    del saved2[rc.KEY]["training_state"]["grad_scaler"]
+    b2.optimizer.load_state_dict(saved2)
+    cap2 = rc.capture(saved2)
+    b2.grad_accumulation_step = rc.restore_training_state(b2.optimizer, cap2, b2.train_config, resume_at)
+    rc.restore_consensus_state(b2, cap2)
+    assert rc.pending_grad_rescale(b2.optimizer, scale_only) == 2.0
+    assert torch.equal(pb2.grad, torch.full_like(pb2, 8.0))
+    assert torch.equal(b2.grad_consensus.abs_sum[id(pb2)], torch.full_like(pb2, 8.0))
+    # a legacy partial pair missing grad_scale/grad_scaler is REFUSED when AMP is enabled (unverifiable scale)
     legacy = dict(state)
     del legacy["grad_scale"]
+    del legacy["grad_scaler"]
+    with pytest.raises(ValueError, match="predates saved AMP"):
+        rc.pending_grad_rescale(b.optimizer, legacy)
+    # when AMP is disabled, a legacy pair warns and uses 1.0
+    plain_opt = torch.optim.SGD([torch.nn.Parameter(torch.zeros(2))], lr=0.1)
     with pytest.warns(RuntimeWarning, match="predates the saved AMP gradient scale"):
-        assert rc.pending_grad_rescale(b.optimizer, legacy) == 1.0
+        assert rc.pending_grad_rescale(plain_opt, legacy) == 1.0
     with pytest.raises(ValueError, match="gradient scale"):
         rc.pending_grad_rescale(b.optimizer, {**state, "grad_scale": 0.0})
     assert rc.pending_grad_rescale(b.optimizer, {**state, "gradients": [[None]]}) == 1.0  # nothing pending
@@ -1112,3 +1135,85 @@ def test_consensus_state_dict_round_trip_validates_shapes_and_groups():
     assert torch.equal(other.abs_sum[id(p)], torch.tensor([6.0, 3.0]))
     with pytest.raises(ValueError):
         other.rescale(0.0)
+
+
+def test_astra_reaudit_bf16_all_positive_votes_are_not_attenuated():
+    p = torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16))
+    opt = torch.optim.SGD([p], lr=1.0)
+    cons = gc.GradConsensus(opt, power=1.0, floor=0.0)
+    # 256 + 1 rounds to 256 in bf16 p.grad, while fp32 A = 257 -> wide signed sum keeps c = 1.0
+    microbatches(cons, p, [torch.tensor([256.0, 1.0], dtype=torch.bfloat16),
+                           torch.tensor([1.0, 256.0], dtype=torch.bfloat16)])
+    mean_c = cons.apply()
+    assert mean_c.item() == pytest.approx(1.0, abs=1e-6)
+    assert torch.equal(p.grad, torch.tensor([256.0, 256.0], dtype=torch.bfloat16))
+    # 512 votes of +1 saturate bf16 p.grad at 256; wide signed sum keeps c = 1.0 (not 0.5 -> 128)
+    p.grad = None
+    microbatches(cons, p, [torch.ones(2, dtype=torch.bfloat16)] * 512)
+    mean_c = cons.apply()
+    assert mean_c.item() == pytest.approx(1.0, abs=1e-6)
+    assert torch.equal(p.grad, torch.tensor([256.0, 256.0], dtype=torch.bfloat16))
+
+
+def test_astra_reaudit_guided_loss_refused_with_grad_consensus():
+    from extensions_built_in.sd_trainer.SDTrainer import SDTrainer
+    cfg = cm.TrainConfig(grad_consensus_mode="soft_and", gradient_accumulation_steps=2)
+    opt = torch.optim.SGD([torch.nn.Parameter(torch.zeros(2))], lr=0.1)
+    with pytest.raises(ValueError, match="guided loss"):
+        gc.check_optimizer_support(cfg, opt, steps_in_backward=False, num_processes=1, do_guided_loss=True)
+    fake = SimpleNamespace(grad_consensus=object())
+    with pytest.raises(ValueError, match="guided"):
+        SDTrainer.get_guided_loss(fake, None, None, False, [], None, {}, None, None)
+
+
+def test_astra_reaudit_ortho_apply_gradient_handles_parameter_swapping_and_frozen_modules():
+    m1 = linear_lora("lora_unet_down_blocks_0_attentions_0_transformer_blocks_0_attn1_to_q", 4, 8, seed=1)
+    m2 = linear_lora("lora_unet_down_blocks_0_attentions_0_transformer_blocks_0_attn1_to_k", 4, 8, seed=2)
+    reg = lo.OrthoRegularizer([m1, m2], self_weight=0.1, bank_weight=0.0)
+    # Simulate Adafactor parameter swapping freezing m2
+    m2.lora_down.weight.requires_grad_(False)
+    logs = reg.apply_gradient()
+    assert "loss/ortho_self" in logs
+    assert m1.lora_down.weight.grad is not None and m2.lora_down.weight.grad is None
+    # All frozen: returns logs cleanly without raising
+    m1.lora_down.weight.requires_grad_(False)
+    m1.lora_down.weight.grad = None
+    logs2 = reg.apply_gradient()
+    assert "loss/ortho_self" in logs2 and m1.lora_down.weight.grad is None
+
+
+def test_astra_reaudit_comfy_diffusion_model_sdxl_and_live_cp_target_and_exact_zero_ba(tmp_path):
+    # 1. Native ComfyUI SDXL diffusion_model.* routes to unet:, while DiT diffusion_model.* stays transformer:
+    assert lo.canonical_module_name("diffusion_model.input_blocks.4.1.proj_in") == \
+        lo.canonical_module_name("unet.down_blocks.1.attentions.0.proj_in")
+    assert lo.canonical_module_name("diffusion_model.middle_block.1.proj_in") == \
+        lo.canonical_module_name("lora_unet_mid_block_attentions_0_proj_in")
+    assert lo.canonical_module_name("diffusion_model.layers.0.proj.q") == "transformer:layers_0_proj_q"
+    # 2. Live LyCORIS CP Conv2d target (with lora_mid 3x3) matches identical CP bank (54 == 54) and gets gradients
+    cp_mod = SimpleNamespace(
+        lora_name="lora_unet_down_blocks_0_resnets_0_conv1",
+        lora_down=torch.nn.Conv2d(6, 4, kernel_size=1, bias=False),
+        lora_mid=torch.nn.Conv2d(4, 4, kernel_size=3, bias=False),
+        lora_up=torch.nn.Conv2d(4, 8, kernel_size=1, bias=False),
+    )
+    bank_path = tmp_path / "cp_bank.safetensors"
+    save_file({
+        "lora_unet_down_blocks_0_resnets_0_conv1.lora_down.weight": cp_mod.lora_down.weight.detach().clone(),
+        "lora_unet_down_blocks_0_resnets_0_conv1.lora_mid.weight": cp_mod.lora_mid.weight.detach().clone(),
+        "lora_unet_down_blocks_0_resnets_0_conv1.lora_up.weight": cp_mod.lora_up.weight.detach().clone(),
+        "lora_unet_down_blocks_0_resnets_0_conv1.alpha": torch.tensor(4.0),
+    }, str(bank_path))
+    net = FakeNetwork([cp_mod])
+    cfg = cm.TrainConfig(ortho_self_weight=0.0, ortho_bank_weight=0.1, ortho_bank_paths=[str(bank_path)])
+    reg = lo.from_config(cfg, net)
+    assert reg is not None and reg.bank_bases[0].shape[1] == 6 * 3 * 3
+    reg.apply_gradient()
+    assert cp_mod.lora_down.weight.grad is not None and cp_mod.lora_mid.weight.grad is not None
+    # 3. Exactly zero BA (3 identical A rows and B=[1, 1, -2]) returns 0-row basis instead of roundoff rank-1
+    a_row = torch.randn(1, 16, dtype=torch.float32)
+    zero_entry = {
+        "down": a_row.repeat(3, 1),
+        "up": torch.tensor([[1.0, 1.0, -2.0], [2.0, 2.0, -4.0]], dtype=torch.float32),
+        "alpha": 3.0, "scalar": None,
+    }
+    assert lo.bank_basis([zero_entry], basis="delta").shape == (0, 16)
