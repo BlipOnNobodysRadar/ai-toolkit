@@ -94,7 +94,9 @@ The sampler cursor is saved in the checkpoint's `training_info.curriculum`, as o
 (DataLoader workers may hold indices drawn ahead; those are not counted). A resume restores it and continues with the
 same batches an uninterrupted run would draw. A checkpoint without a cursor (older save) replays the draws up to the
 resume step instead. The cursor carries a contract (schedule, dataset batch counts, step plan, seed); a resume with a
-different schedule, dataset set or seed is refused rather than silently re-mixed.
+different schedule, dataset set, accumulation setting or seed is refused rather than silently re-mixed. With a reg
+dataset the save and sample intervals are part of the plan too (they decide which steps take reg batches), so changing
+them on resume is refused as well; without one they are not.
 
 ### Logging
 

@@ -447,6 +447,12 @@ class StepPlan:
     def __post_init__(self):
         if self.batches_per_step < 1 or self.window < 1:
             raise ValueError('StepPlan needs batches_per_step >= 1 and window >= 1')
+        if not self.reg_interleave:
+            # save/sample intervals only decide which steps take reg batches; without a reg loader they play no part
+            # in the mapping, so drop them from the plan (and from the checkpoint contract a resume is checked against)
+            object.__setattr__(self, 'save_every', None)
+            object.__setattr__(self, 'sample_every', None)
+            object.__setattr__(self, 'sample_start_step', 0)
 
     def is_save_step(self, step: int) -> bool:
         return bool(self.save_every) and step % self.save_every == 0

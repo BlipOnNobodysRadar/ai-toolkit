@@ -89,7 +89,7 @@
         "batches_per_step": 1,
         "window": 1,
         "reg_interleave": false,
-        "save_every": 300,
+        "save_every": null,
         "sample_every": null,
         "sample_start_step": 0
       },
@@ -3063,7 +3063,7 @@
         "batches_per_step": 1,
         "window": 1,
         "reg_interleave": false,
-        "save_every": 300,
+        "save_every": null,
         "sample_every": null,
         "sample_start_step": 0
       },
@@ -6064,7 +6064,7 @@
         "batches_per_step": 1,
         "window": 1,
         "reg_interleave": false,
-        "save_every": 300,
+        "save_every": null,
         "sample_every": null,
         "sample_start_step": 0
       },
@@ -9033,7 +9033,7 @@
         "batches_per_step": 1,
         "window": 1,
         "reg_interleave": false,
-        "save_every": 300,
+        "save_every": null,
         "sample_every": null,
         "sample_start_step": 0
       },
@@ -12002,7 +12002,7 @@
         "batches_per_step": 1,
         "window": 1,
         "reg_interleave": false,
-        "save_every": 300,
+        "save_every": null,
         "sample_every": null,
         "sample_start_step": 0
       },
@@ -14971,7 +14971,7 @@
         "batches_per_step": 1,
         "window": 1,
         "reg_interleave": false,
-        "save_every": 300,
+        "save_every": null,
         "sample_every": null,
         "sample_start_step": 0
       },

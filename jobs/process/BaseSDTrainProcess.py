@@ -776,7 +776,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 try:
                     with self.timer('get_batch'):
                         batch = next(dataloader_iterator)
-                    self._main_batches_fetched += 1
+                    self._note_main_batch_fetched()
                 except StopIteration:
                     with self.timer('reset_batch'):
                         # hit the end of an epoch, reset
@@ -797,7 +797,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                             self._main_loader_has_batches()
                     with self.timer('get_batch'):
                         batch = next(dataloader_iterator)
-                    self._main_batches_fetched += 1
+                    self._note_main_batch_fetched()
                 self._epoch_cursor += 1
                 if (self.train_config.gradient_accumulation_steps == -1
                         and self._epoch_cursor >= self._main_epoch_len):
@@ -2912,6 +2912,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
             print_acc(f"Curriculum: no training_seed or curriculum.seed; using sampler seed {seed}")
         return CurriculumRuntime(schedule=self._curriculum_schedule, plan=plan, seed=int(seed), log_every=cfg.log_every)
 
+    def _note_main_batch_fetched(self):
+        """Count a main-loader fetch for the curriculum sampler; a no-op without one (trainers built without __init__,
+        as tests do, never reach the counter)."""
+        if getattr(self, '_curriculum_sampler', None) is not None:
+            self._main_batches_fetched += 1
+
     def _curriculum_after_fetch(self, step):
         """Check the fetched batches were drawn for this loop step, release them from the sampler's lookahead log,
         announce stage changes and stage the curriculum scalars for the logger."""
@@ -3777,7 +3783,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 # per-dataset cycles and in-epoch offset; without one the draws are replayed up to this step. Either
                 # way the loader continues from inside the sampler, so there is nothing to skip here.
                 self._curriculum_sampler = curriculum_sampler
-                self._curriculum_fetch_base = self._main_batches_fetched
+                self._main_batches_fetched = 0  # counts from here (the sampler's consumed count starts at 0 too)
+                self._curriculum_fetch_base = 0
                 self._curriculum_last_stage = None
                 if self.step_num > 0:
                     if self._curriculum_saved is not None:
@@ -3918,7 +3925,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                             raise ValueError('primary loader length changed during clean-share curriculum')
                         for batch in batch_list:
                             curriculum_cursor.stamp(batch)
-                    if self._curriculum_sampler is not None:
+                    if getattr(self, '_curriculum_sampler', None) is not None:
                         self._curriculum_after_fetch(step)
 
                 # setup accumulation

@@ -188,7 +188,7 @@ def verify_arm(arm: Arm, args) -> dict:
     counts = arm.unit_counts()
     seed = arm.seed()
     report.update({'mode': schedule.mode, 'transition': schedule.transition, 'seed': seed, 'unit_counts': counts,
-                   'plan': cs.StepPlan.__dataclass_fields__ and {k: getattr(plan, k) for k in plan.__dataclass_fields__},
+                   'plan': {k: getattr(plan, k) for k in plan.__dataclass_fields__},
                    'stage_labels': schedule.stage_labels, 'stage_ends': schedule.ends})
     sampler = cs.CurriculumSampler(schedule, counts, plan, seed)
     total = plan.batches_before(steps)

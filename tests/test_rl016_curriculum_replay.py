@@ -264,6 +264,8 @@ def test_step_plan_models_reg_interleave_and_accumulation_windows():
     # even steps go to the reg loader unless they save or sample (step 0 is a save step: 0 % 10 == 0)
     assert [reg.main_batches(s) for s in range(13)] == [1, 1, 0, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1]
     assert reg.batches_before(13) == 10
+    # without a reg loader the intervals play no part in the mapping and are dropped from the checkpoint contract
+    assert cs.StepPlan(save_every=10, sample_every=6, sample_start_step=5) == cs.StepPlan()
     with pytest.raises(ValueError):
         cs.StepPlan(batches_per_step=0)
 
