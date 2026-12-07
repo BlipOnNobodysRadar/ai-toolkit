@@ -129,10 +129,21 @@ class Arm:
         return counts
 
     def flat_mix(self) -> Optional[List[float]]:
-        """Expected dataset shares of the plain shuffled loader: proportional to images x num_repeats."""
+        """Expected dataset shares of the plain shuffled loader.
+
+        Bucketed datasets sample per padded batch (ceil(images * num_repeats / batch_size) entries per dataset);
+        unbucketed datasets sample per item (images * num_repeats)."""
         if any(c is None for c in self.image_counts):
             return None
-        weights = [images * max(1, cfg.num_repeats) for cfg, images in zip(self.main, self.image_counts)]
+        batch_size = int(self.train.batch_size)
+        if any(getattr(cfg, 'buckets', False) for cfg in self.main):
+            weights = [
+                max(1, int(math.ceil(images * max(1, cfg.num_repeats) / float(cfg.batch_size or batch_size))))
+                if images > 0 else 0
+                for cfg, images in zip(self.main, self.image_counts)
+            ]
+        else:
+            weights = [images * max(1, cfg.num_repeats) for cfg, images in zip(self.main, self.image_counts)]
         total = float(sum(weights))
         return [w / total for w in weights] if total > 0 else None
 

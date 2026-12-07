@@ -863,6 +863,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
         if self.train_config.gradient_accumulation_steps == -1:
             print_acc("OOM discarded the gradients accumulated so far this epoch; the next update covers only the "
                       "batches after it")
+        if getattr(self, '_curriculum_sampler', None) is not None and self.train_config.gradient_accumulation_steps > 1:
+            raise RuntimeError(
+                'OOM discarded a partial gradient-accumulation window while train.curriculum is active; continuing '
+                'would shift accumulation boundaries relative to prefetched curriculum stages and mix stages within '
+                'one optimizer update. Resume from the last saved checkpoint or reduce batch_size.'
+            )
         # the end-of-iteration increment makes this 1: a window with no pending microbatches
         self.grad_accumulation_step = 0
 
@@ -2884,21 +2890,29 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
     def _curriculum_runtime(self):
         """What the main loader needs to sample by the configured curriculum, or None when it is not enabled."""
-        cfg = self.train_config.curriculum
+        cfg = getattr(self.train_config, 'curriculum', None)
         if cfg is None:
             return None
         from toolkit.curriculum_sampler import CurriculumRuntime, StepPlan
         if self._curriculum_schedule is None:
             self._curriculum_schedule = cfg.resolve(self.datasets or [])
-        if self.train_config.dpo_feedback is not None:
+        if getattr(self.train_config, 'dpo_feedback', None) is not None:
             raise ValueError('train.curriculum cannot be combined with dpo_feedback: preference windows consume no '
                              'ordinary batches, so the sampler could not place its stages on loop steps')
+        if getattr(self.train_config, 'single_item_batching', False):
+            raise ValueError('train.curriculum cannot be combined with single_item_batching')
         if getattr(self.accelerator, 'num_processes', 1) != 1:
             raise ValueError('train.curriculum currently supports single-process training only')
+        gas = self.train_config.gradient_accumulation_steps
+        if isinstance(gas, bool) or not isinstance(gas, int) or gas < 1:
+            raise ValueError(f'train.curriculum requires a positive integer gradient_accumulation_steps, got {gas!r}')
+        ga = self.train_config.gradient_accumulation
+        if isinstance(ga, bool) or not isinstance(ga, int) or ga < 1:
+            raise ValueError(f'train.curriculum requires a positive integer gradient_accumulation, got {ga!r}')
         sample_every = None if self.train_config.disable_sampling else (self.sample_config.sample_every or None)
         plan = StepPlan(
-            batches_per_step=int(self.train_config.gradient_accumulation),
-            window=int(self.train_config.gradient_accumulation_steps),
+            batches_per_step=ga,
+            window=gas,
             reg_interleave=self.datasets_reg is not None and len(self.datasets_reg) > 0,
             save_every=self.save_config.save_every or None,
             sample_every=sample_every,
@@ -2907,6 +2921,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
         seed = cfg.seed
         if seed is None:
             seed = self._rng_seed(4, 0)  # its own stream next to the step (0), main-epoch (1) and reg (2) streams
+        if seed is None:
+            saved = getattr(self, '_curriculum_saved', None)
+            saved_seed = saved.get('contract', {}).get('seed') if isinstance(saved, dict) and isinstance(saved.get('contract'), dict) else None
+            if isinstance(saved_seed, int) and not isinstance(saved_seed, bool):
+                seed = saved_seed
+                print_acc(f"Curriculum: reusing saved checkpoint sampler seed {seed}")
         if seed is None:
             seed = random.randrange(2 ** 31)
             print_acc(f"Curriculum: no training_seed or curriculum.seed; using sampler seed {seed}")
@@ -3783,8 +3803,6 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 # per-dataset cycles and in-epoch offset; without one the draws are replayed up to this step. Either
                 # way the loader continues from inside the sampler, so there is nothing to skip here.
                 self._curriculum_sampler = curriculum_sampler
-                self._main_batches_fetched = 0  # counts from here (the sampler's consumed count starts at 0 too)
-                self._curriculum_fetch_base = 0
                 self._curriculum_last_stage = None
                 if self.step_num > 0:
                     if self._curriculum_saved is not None:
@@ -3793,6 +3811,10 @@ class BaseSDTrainProcess(BaseTrainProcess):
                         print_acc("Resume: the checkpoint has no curriculum cursor; replaying the sampler's draws up to "
                                   f"step {self.step_num}")
                         curriculum_sampler.fast_forward_to_step(self.step_num)
+                # Sync the absolute fetch counter AFTER restore / fast-forward so the first post-resume step reports
+                # consumed_now = consumed_before + fetched_this_step instead of restarting at 0.
+                self._main_batches_fetched = curriculum_sampler.consumed
+                self._curriculum_fetch_base = 0
                 self._data_epoch, position = curriculum_sampler.position
                 skip = 0
                 if position > 0:

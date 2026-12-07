@@ -87,8 +87,8 @@ def test_train_config_default_off_constructs_nothing():
         TrainConfig(curriculum='staged')
     assert DatasetConfig(folder_path='x').name is None
     assert DatasetConfig(folder_path='x', name='clean').name == 'clean'
-    with pytest.raises(ValueError, match='name must be a string'):
-        DatasetConfig(folder_path='x', name=3)
+    # Strict OFF compatibility: non-string name is accepted when curriculum is off (rejected only on resolve())
+    assert DatasetConfig(folder_path='x', name=3).name == 3
 
 
 def test_train_config_enabled_block_parses_and_refuses_incompatible_settings():
@@ -699,3 +699,180 @@ def test_training_info_has_no_curriculum_entry_when_off():
     base = _trainer_class()
     stub = SimpleNamespace(step_num=3, epoch_num=1)
     assert 'curriculum' not in base.get_training_info(stub)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Astra 6.2 audit regressions
+# ---------------------------------------------------------------------------------------------------------------------
+
+def test_astra_resume_syncs_fetched_count_for_cursor_and_fast_forward(three_folders):
+    configs = _configs(three_folders, batch_size=2)
+    train_config = TrainConfig(steps=40, disable_sampling=True, curriculum={
+        'enabled': True, 'seed': 13, 'stages': [
+            {'until_step': 10, 'weights': {'clean': 1.0}},
+            {'weights': {'clean': 0.5, 'diverse': 0.5}}]})
+    base, stub = _stub_trainer(train_config, configs)
+    runtime = base._curriculum_runtime(stub)
+    loader = get_dataloader_from_datasets(configs, 2, None, curriculum=runtime)
+    stub._curriculum_sampler = cs.get_curriculum_sampler(loader)
+    it = iter(loader)
+    for step in range(7):
+        stub.step_num = step
+        try:
+            next(it)
+        except StopIteration:
+            it = iter(loader)
+            next(it)
+        base._note_main_batch_fetched(stub)
+        base._curriculum_after_fetch(stub, step)
+    saved = base.get_training_info(stub)['curriculum']
+    assert saved['ordinal'] == 7
+    # Simulate resume with saved cursor AND cursorless fast_forward_to_step(7): next step (7) must NOT raise
+    for saved_cursor in (saved, None):
+        r_base, r_stub = _stub_trainer(train_config, configs)
+        r_stub.step_num = 7
+        r_stub._curriculum_saved = saved_cursor
+        r_runtime = r_base._curriculum_runtime(r_stub)
+        r_loader = get_dataloader_from_datasets(_configs(three_folders, batch_size=2), 2, None, curriculum=r_runtime)
+        sampler = cs.get_curriculum_sampler(r_loader)
+        r_stub._curriculum_sampler = sampler
+        if saved_cursor is not None:
+            sampler.load_state_dict(saved_cursor)
+        else:
+            sampler.fast_forward_to_step(7)
+        r_stub._main_batches_fetched = sampler.consumed
+        r_stub._curriculum_fetch_base = 0
+        r_it = iter(r_loader)
+        next(r_it)
+        r_base._note_main_batch_fetched(r_stub)
+        r_base._curriculum_after_fetch(r_stub, 7)
+        assert sampler.consumed == 8
+
+
+def test_astra_default_off_preserves_legacy_rawr_dataset_identity_and_non_string_name(three_folders):
+    from training_extras.rawr_stochastic import dataset_identity
+    clean_dir = three_folders[0]
+    # Non-string DatasetConfig.name is accepted when curriculum is OFF, rejected when curriculum resolves it
+    cfg_num = DatasetConfig(folder_path=str(clean_dir), name=3, resolution=64)
+    assert cfg_num.name == 3
+    cc = cs.CurriculumConfig({'enabled': True, 'stages': [{'weights': [1.0]}]}, 10)
+    with pytest.raises(ValueError, match='must be a string'):
+        cc.resolve([cfg_num])
+    # Dataset identity strips default name=None so legacy RAWR / clean-share hashes are bit-identical
+    cfg_plain = DatasetConfig(folder_path=str(clean_dir), resolution=64)
+    loader = get_dataloader_from_datasets([cfg_plain], 2, None)
+    ds = loader.dataset.datasets[0]
+    h_with_none = dataset_identity(ds)
+    # Remove attribute completely (simulating pre-RL-016 DatasetConfig) and confirm identical hash
+    del ds.source_configs[0].name
+    h_legacy = dataset_identity(ds)
+    assert h_with_none == h_legacy
+
+
+def test_astra_oom_partial_window_discard_refused_for_multi_step_curriculum():
+    base = _trainer_class()
+    p = torch.nn.Parameter(torch.zeros(2))
+    opt = torch.optim.SGD([p], lr=0.1)
+    stub = SimpleNamespace(
+        optimizer=opt,
+        train_config=SimpleNamespace(gradient_accumulation_steps=4),
+        _curriculum_sampler=object(),
+        grad_accumulation_step=2,
+        additional_logs={},
+        _dpo_metric_totals=None,
+    )
+    with pytest.raises(RuntimeError, match='partial gradient-accumulation window'):
+        base._discard_accumulation_window(stub, opt)
+
+
+def test_astra_seedless_resume_reuses_saved_seed_and_deterministic_buckets_across_python_seeds(three_folders):
+    configs = _configs(three_folders, batch_size=2)
+    # Neither training_seed nor curriculum.seed configured
+    tc = TrainConfig(steps=40, disable_sampling=True, curriculum={
+        'enabled': True, 'stages': [{'weights': {'clean': 0.5, 'diverse': 0.5}}]})
+    base1, stub1 = _stub_trainer(tc, configs)
+    stub1.training_seed = None
+    stub1._rng_seed = lambda *a, **kw: None
+    rt1 = base1._curriculum_runtime(stub1)
+    random.seed(1)
+    l1 = get_dataloader_from_datasets(_configs(three_folders, batch_size=2), 2, None, curriculum=rt1)
+    s1 = cs.get_curriculum_sampler(l1)
+    saved = s1.state_dict()
+    # Second construction with different global random seed reuses saved seed and builds IDENTICAL buckets
+    base2, stub2 = _stub_trainer(tc, configs)
+    stub2.training_seed = None
+    stub2._rng_seed = lambda *a, **kw: None
+    stub2._curriculum_saved = saved
+    rt2 = base2._curriculum_runtime(stub2)
+    assert rt2.seed == rt1.seed
+    random.seed(2)
+    l2 = get_dataloader_from_datasets(_configs(three_folders, batch_size=2), 2, None, curriculum=rt2)
+    s2 = cs.get_curriculum_sampler(l2)
+    s2.load_state_dict(saved)
+    paths1 = [tuple(it.path for it in b.file_items) for _, b in zip(range(6), iter(l1))]
+    paths2 = [tuple(it.path for it in b.file_items) for _, b in zip(range(6), iter(l2))]
+    assert paths1 == paths2
+
+
+def test_astra_validation_edge_cases_and_replay_and_overflow_and_cursor_invariants(three_folders):
+    # 1. Quoted string booleans rejected
+    with pytest.raises(ValueError, match='boolean'):
+        TrainConfig(steps=20, curriculum={'enabled': 'false', 'stages': [{'weights': [1.0]}]})
+    with pytest.raises(ValueError, match='boolean'):
+        cs.CurriculumConfig({'enabled': True, 'renormalize_weights': 'false', 'stages': [{'weights': [1.0]}]}, 20)
+    # 2. Float gradient_accumulation_steps and single_item_batching rejected
+    with pytest.raises(ValueError, match='integer gradient_accumulation_steps'):
+        TrainConfig(steps=20, gradient_accumulation_steps=2.5, curriculum={'enabled': True, 'stages': [{'weights': [1.0]}]})
+    with pytest.raises(ValueError, match='single_item_batching'):
+        TrainConfig(steps=20, single_item_batching=True, curriculum={'enabled': True, 'stages': [{'weights': [1.0]}]})
+    # 3. Legacy SimpleNamespace without .curriculum returns None cleanly
+    base = _trainer_class()
+    assert base._curriculum_runtime(SimpleNamespace(train_config=SimpleNamespace())) is None
+    # 4. 1e308 overflow weights rejected instead of NaN
+    cfgs = [SimpleNamespace(name='A', folder_path='a'), SimpleNamespace(name='B', folder_path='b')]
+    cc_ovf = cs.CurriculumConfig({'enabled': True, 'stages': [{'weights': {0: 1e308, 'A': 1e308, 1: 1e308}}]}, 10)
+    with pytest.raises(ValueError, match='overflowed'):
+        cc_ovf.resolve(cfgs)
+    # 5. Linear A->B stage 0 replay_share is 0.0 (never counts future stage B mass)
+    cc_lin = cs.CurriculumConfig({
+        'enabled': True, 'mode': 'staged_replay', 'transition': 'linear',
+        'stages': [{'until_step': 4, 'active_datasets': ['A']},
+                   {'until_step': 8, 'active_datasets': ['B'], 'replay_ratio': 0.25}],
+    }, 8)
+    sched_lin = cc_lin.resolve(cfgs)
+    assert sched_lin.replay_share_at(2) == pytest.approx(0.0)
+    assert sched_lin.replay_share_at(4) == pytest.approx(0.25)
+    # 6. Tampered cursor counts rejected
+    sched1 = cs.CurriculumConfig({'enabled': True, 'stages': [{'weights': [1.0]}]}, 10).resolve([cfgs[0]])
+    samp = cs.CurriculumSampler(sched1, [10], cs.StepPlan(), seed=7)
+    next(iter(samp))
+    samp.mark_consumed(1)
+    bad = samp.state_dict()
+    bad['counts'] = [0]
+    with pytest.raises(ValueError, match='inconsistent curriculum checkpoint counts'):
+        samp.load_state_dict(bad)
+    # 7. Unbucketed multi-resolution datasets refused when curriculum is active
+    c64 = DatasetConfig(folder_path=str(three_folders[0]), name='a', resolution=64, buckets=False)
+    c128 = DatasetConfig(folder_path=str(three_folders[1]), name='b', resolution=128, buckets=False)
+    rt = cs.CurriculumRuntime(
+        schedule=cs.CurriculumConfig({'enabled': True, 'stages': [{'weights': {'a': 0.5, 'b': 0.5}}]}, 10).resolve([c64, c128]),
+        plan=cs.StepPlan(), seed=13,
+    )
+    with pytest.raises(ValueError, match='share the same resolution'):
+        get_dataloader_from_datasets([c64, c128], 2, None, curriculum=rt)
+    # 8. Bucketed flat_mix predicts padded 50/50 for 1 vs 4 images at batch_size=4
+    import importlib.util
+    import os
+    spec = importlib.util.spec_from_file_location(
+        'verify_rl016_schedules',
+        os.path.join(os.path.dirname(__file__), '..', 'scripts', 'verify_rl016_schedules.py'),
+    )
+    vmod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vmod)
+    arm_stub = SimpleNamespace(
+        train=SimpleNamespace(batch_size=4),
+        main=[SimpleNamespace(buckets=True, num_repeats=1, batch_size=None),
+              SimpleNamespace(buckets=True, num_repeats=1, batch_size=None)],
+        image_counts=[1, 4],
+    )
+    assert vmod.Arm.flat_mix(arm_stub) == pytest.approx([0.5, 0.5])

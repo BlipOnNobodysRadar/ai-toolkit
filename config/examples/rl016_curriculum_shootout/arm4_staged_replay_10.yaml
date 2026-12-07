@@ -3,7 +3,7 @@ config:
   name: rl016_arm4_staged_replay_10
   process:
   - type: sd_trainer
-    training_folder: C:/Program Files/Git/runs/rl016
+    training_folder: ./runs/rl016
     device: cuda:0
     training_seed: 101
     network:
@@ -12,13 +12,13 @@ config:
       linear_alpha: 16
       dropout: null
     model:
-      name_or_path: C:/Program Files/Git/models/sdxl/base.safetensors
+      name_or_path: ./models/sdxl/base.safetensors
       arch: sdxl
       is_xl: true
       is_v_pred: false
     datasets:
     - name: rl10_animecel
-      folder_path: C:/Program Files/Git/data/multistyle-v1/train_by_style/rl10_animecel
+      folder_path: ./data/multistyle-v1/train_by_style/rl10_animecel
       num_repeats: 1
       caption_ext: txt
       caption_dropout_rate: 0.05
@@ -27,7 +27,7 @@ config:
       resolution:
       - 1024
     - name: rl10_inkcomic
-      folder_path: C:/Program Files/Git/data/multistyle-v1/train_by_style/rl10_inkcomic
+      folder_path: ./data/multistyle-v1/train_by_style/rl10_inkcomic
       num_repeats: 1
       caption_ext: txt
       caption_dropout_rate: 0.05
@@ -36,7 +36,7 @@ config:
       resolution:
       - 1024
     - name: rl10_isocut
-      folder_path: C:/Program Files/Git/data/multistyle-v1/train_by_style/rl10_isocut
+      folder_path: ./data/multistyle-v1/train_by_style/rl10_isocut
       num_repeats: 1
       caption_ext: txt
       caption_dropout_rate: 0.05
@@ -45,7 +45,7 @@ config:
       resolution:
       - 1024
     - name: rl10_miniature
-      folder_path: C:/Program Files/Git/data/multistyle-v1/train_by_style/rl10_miniature
+      folder_path: ./data/multistyle-v1/train_by_style/rl10_miniature
       num_repeats: 1
       caption_ext: txt
       caption_dropout_rate: 0.05
@@ -54,7 +54,7 @@ config:
       resolution:
       - 1024
     - name: rl10_oilpaint
-      folder_path: C:/Program Files/Git/data/multistyle-v1/train_by_style/rl10_oilpaint
+      folder_path: ./data/multistyle-v1/train_by_style/rl10_oilpaint
       num_repeats: 1
       caption_ext: txt
       caption_dropout_rate: 0.05
@@ -63,7 +63,7 @@ config:
       resolution:
       - 1024
     - name: rl10_watercolor
-      folder_path: C:/Program Files/Git/data/multistyle-v1/train_by_style/rl10_watercolor
+      folder_path: ./data/multistyle-v1/train_by_style/rl10_watercolor
       num_repeats: 1
       caption_ext: txt
       caption_dropout_rate: 0.05

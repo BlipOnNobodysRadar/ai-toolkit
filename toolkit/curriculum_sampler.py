@@ -180,14 +180,20 @@ class CurriculumConfig:
         if isinstance(total_steps, bool) or not isinstance(total_steps, int) or total_steps < 1:
             raise ValueError(f'train.curriculum needs a positive integer train.steps, got {total_steps!r}')
         self.total_steps = int(total_steps)
-        self.enabled = bool(raw.get('enabled', False))
+        enabled_val = raw.get('enabled', False)
+        if not isinstance(enabled_val, bool):
+            raise ValueError(f'train.curriculum.enabled must be a boolean, got {enabled_val!r}')
+        self.enabled = enabled_val
         self.mode = str(raw.get('mode', 'step_weights'))
         if self.mode not in MODES:
             raise ValueError(f'train.curriculum.mode must be one of {MODES}, got {self.mode!r}')
         self.transition = str(raw.get('transition', 'step'))
         if self.transition not in TRANSITIONS:
             raise ValueError(f'train.curriculum.transition must be one of {TRANSITIONS}, got {self.transition!r}')
-        self.renormalize_weights = bool(raw.get('renormalize_weights', True))
+        renorm_val = raw.get('renormalize_weights', True)
+        if not isinstance(renorm_val, bool):
+            raise ValueError(f'train.curriculum.renormalize_weights must be a boolean, got {renorm_val!r}')
+        self.renormalize_weights = renorm_val
         log_every = raw.get('log_every', 50)
         if log_every is None:
             log_every = 0
@@ -241,6 +247,10 @@ class CurriculumConfig:
         them. A reference is an index into that list or a ``name``; a name shared by several entries (one raw dataset
         split over several resolutions) addresses the whole group and its weight is split evenly inside it.
         """
+        for i, cfg in enumerate(dataset_configs):
+            name = getattr(cfg, 'name', None)
+            if name is not None and not isinstance(name, str):
+                raise ValueError(f'dataset[{i}].name must be a string when train.curriculum is enabled, got {name!r}')
         names = dataset_display_names(dataset_configs)
         if not names:
             raise ValueError('train.curriculum needs at least one (non-reg) training dataset')
@@ -248,7 +258,7 @@ class CurriculumConfig:
         for i, cfg in enumerate(dataset_configs):
             name = getattr(cfg, 'name', None)
             if name is not None:
-                groups.setdefault(str(name), []).append(i)
+                groups.setdefault(name, []).append(i)
         count = len(names)
 
         def resolve_ref(stage_index: int, ref) -> List[int]:
@@ -301,7 +311,11 @@ class CurriculumConfig:
                 for member in active_members:
                     if member not in seen_active:
                         seen_active.append(member)
+            if any(not math.isfinite(w) for w in vector):
+                raise ValueError(f'curriculum stage {stage.index}: accumulated dataset weights overflowed to non-finite')
             total = sum(vector)
+            if not math.isfinite(total):
+                raise ValueError(f'curriculum stage {stage.index}: total dataset weight overflowed to non-finite')
             if total <= 0:
                 raise ValueError(f'curriculum stage {stage.index}: total dataset weight is 0')
             if self.renormalize_weights:
@@ -310,6 +324,8 @@ class CurriculumConfig:
                 raise ValueError(
                     f'curriculum stage {stage.index}: weights sum to {total:.6f}, not 1 (set renormalize_weights: true '
                     f'to normalize automatically)')
+            if any(not math.isfinite(w) or w < 0 for w in vector):
+                raise ValueError(f'curriculum stage {stage.index}: normalized weights are non-finite or negative')
             anchors.append(vector)
             active_sets.append(active)
         never_used = [names[i] for i in range(count) if all(a[i] == 0 for a in anchors)]
@@ -364,8 +380,11 @@ class CurriculumSchedule:
             raise ValueError(f'transition must be one of {TRANSITIONS}')
         width = len(anchors[0])
         for vector in anchors:
-            if len(vector) != width or any(w < 0 for w in vector) or abs(sum(vector) - 1.0) > 1e-6:
-                raise ValueError('every anchor must be a probability vector over the same datasets')
+            if (len(vector) != width
+                    or any(not math.isfinite(w) or w < 0 for w in vector)
+                    or not math.isfinite(sum(vector))
+                    or abs(sum(vector) - 1.0) > 1e-6):
+                raise ValueError('every anchor must be a finite probability vector over the same datasets')
         if list(ends) != sorted(set(ends)) or ends[0] < 1:
             raise ValueError('stage ends must be strictly increasing positive integers')
         if len(dataset_names) != width:
@@ -406,10 +425,16 @@ class CurriculumSchedule:
         return [(1.0 - f) * x + f * y for x, y in zip(a, b)]
 
     def replay_share_at(self, step: int) -> float:
-        """Probability mass on datasets outside the current stage's active set (the interleaved replay share)."""
+        """Probability mass on prior-stage datasets outside the current stage's active set (never future stages)."""
         i = self.stage_index_at(step)
         active = set(self.active_sets[i])
-        return sum(w for d, w in enumerate(self.weights_at(step)) if d not in active)
+        prior = set()
+        for prev in range(i):
+            prior.update(self.active_sets[prev])
+        prior -= active
+        if not prior:
+            return 0.0
+        return sum(w for d, w in enumerate(self.weights_at(step)) if d in prior)
 
     def to_dict(self) -> dict:
         return {
@@ -497,7 +522,7 @@ class _CurriculumDraws:
     """
 
     def __init__(self, schedule: CurriculumSchedule, unit_counts: Sequence[int], plan: StepPlan, seed: int,
-                 units_per_batch: int, batches_per_epoch: int):
+                 units_per_batch: int, batches_per_epoch: int, layout_fingerprint: Optional[str] = None):
         if len(unit_counts) != schedule.num_datasets:
             raise ValueError(f'schedule covers {schedule.num_datasets} datasets but the loader has {len(unit_counts)}')
         for d, n in enumerate(unit_counts):
@@ -514,6 +539,7 @@ class _CurriculumDraws:
         self.seed = int(seed)
         self.units_per_batch = int(units_per_batch)
         self.batches_per_epoch = int(batches_per_epoch)
+        self.layout_fingerprint = layout_fingerprint
         # mutable state
         self.ordinal = 0          # next batch ordinal to draw
         self.step = 0             # loop step that consumes the next batch
@@ -529,11 +555,14 @@ class _CurriculumDraws:
 
     # ----- contract -------------------------------------------------------------------------------------------------
     def contract(self) -> dict:
-        return {
+        out = {
             'version': STATE_VERSION, 'schedule': self.schedule.to_dict(), 'unit_counts': list(self.unit_counts),
             'plan': asdict(self.plan), 'seed': self.seed, 'units_per_batch': self.units_per_batch,
             'batches_per_epoch': self.batches_per_epoch,
         }
+        if self.layout_fingerprint is not None:
+            out['layout_fingerprint'] = self.layout_fingerprint
+        return out
 
     def _snapshot(self) -> tuple:
         return (self.ordinal, self.step, self.drawn_in_step, self.pos, self.epoch, tuple(self.counts))
@@ -594,10 +623,7 @@ class _CurriculumDraws:
             datasets.append(d)
         step = self.step
         self._planned[self.ordinal] = (step, before)
-        if len(self._planned) > _LOOKAHEAD_CAP:
-            # a standalone user (tests, the verifier) never reports consumption: keep only the recent lookahead
-            for old in [o for o in self._planned if o < self.ordinal - _LOOKAHEAD_CAP]:
-                del self._planned[old]
+        # Never evict unacknowledged draws (ordinal >= self.consumed): mark_consumed pops acknowledged entries.
         self.ordinal += 1
         self.drawn_in_step += 1
         self.pos += 1
@@ -648,8 +674,28 @@ class _CurriculumDraws:
         if not isinstance(counts, list) or len(counts) != len(self.unit_counts) or any(
                 isinstance(c, bool) or not isinstance(c, int) or c < 0 for c in counts):
             raise ValueError('invalid curriculum checkpoint counts')
-        self._restore((state['ordinal'], state['step'], state['drawn_in_step'], state['pos'], state['epoch'],
-                       tuple(counts)))
+        ordinal, step, drawn_in_step, pos, epoch = (
+            state['ordinal'], state['step'], state['drawn_in_step'], state['pos'], state['epoch']
+        )
+        if sum(counts) != ordinal * self.units_per_batch:
+            raise ValueError(
+                f'inconsistent curriculum checkpoint counts: sum(counts)={sum(counts)} != '
+                f'ordinal*units_per_batch={ordinal * self.units_per_batch}')
+        expected_epoch, expected_pos = divmod(ordinal, self.batches_per_epoch)
+        if epoch != expected_epoch or pos != expected_pos:
+            raise ValueError(
+                f'inconsistent curriculum checkpoint position: (epoch={epoch}, pos={pos}) != '
+                f'divmod(ordinal={ordinal}, batches_per_epoch={self.batches_per_epoch})=({expected_epoch}, {expected_pos})')
+        step_need = self.plan.main_batches(step)
+        if step_need == 0:
+            if drawn_in_step != 0:
+                raise ValueError(f'inconsistent curriculum checkpoint drawn_in_step={drawn_in_step} for non-consuming step {step}')
+        elif drawn_in_step > step_need:
+            raise ValueError(f'inconsistent curriculum checkpoint drawn_in_step={drawn_in_step} > main_batches({step})={step_need}')
+        if self.plan.batches_before(step) + drawn_in_step != ordinal:
+            raise ValueError(
+                f'inconsistent curriculum checkpoint step/ordinal: batches_before({step}) + {drawn_in_step} != {ordinal}')
+        self._restore((ordinal, step, drawn_in_step, pos, epoch, tuple(counts)))
         self._planned = {}
         self._perm_cache = {}
         self.consumed = self.ordinal
@@ -672,9 +718,10 @@ class _CurriculumSamplerBase(Sampler):
     """Shared Sampler plumbing: epoch iteration over a persistent draw engine, checkpoint state, verification."""
 
     def __init__(self, schedule: CurriculumSchedule, unit_counts: Sequence[int], plan: StepPlan, seed: int,
-                 units_per_batch: int, batches_per_epoch: int):
+                 units_per_batch: int, batches_per_epoch: int, layout_fingerprint: Optional[str] = None):
         super().__init__()
-        self._draws = _CurriculumDraws(schedule, unit_counts, plan, seed, units_per_batch, batches_per_epoch)
+        self._draws = _CurriculumDraws(schedule, unit_counts, plan, seed, units_per_batch, batches_per_epoch,
+                                       layout_fingerprint=layout_fingerprint)
 
     # exposed read-only views
     @property
@@ -774,12 +821,13 @@ class CurriculumSampler(_CurriculumSamplerBase):
     """
 
     def __init__(self, schedule: CurriculumSchedule, batch_counts: Sequence[int], plan: StepPlan, seed: int,
-                 batches_per_epoch: Optional[int] = None):
+                 batches_per_epoch: Optional[int] = None, layout_fingerprint: Optional[str] = None):
         total = sum(int(n) for n in batch_counts)
         if total < 1:
             raise ValueError('curriculum sampler needs at least one batch across the datasets')
         super().__init__(schedule, batch_counts, plan, seed, units_per_batch=1,
-                         batches_per_epoch=total if batches_per_epoch is None else batches_per_epoch)
+                         batches_per_epoch=total if batches_per_epoch is None else batches_per_epoch,
+                         layout_fingerprint=layout_fingerprint)
 
     def __iter__(self) -> Iterator[int]:
         for _step, indices, _datasets in self._iter_epoch():
@@ -794,14 +842,15 @@ class CurriculumBatchSampler(_CurriculumSamplerBase):
     """
 
     def __init__(self, schedule: CurriculumSchedule, item_counts: Sequence[int], batch_size: int, plan: StepPlan,
-                 seed: int, batches_per_epoch: Optional[int] = None):
+                 seed: int, batches_per_epoch: Optional[int] = None, layout_fingerprint: Optional[str] = None):
         if batch_size < 1:
             raise ValueError('batch_size must be >= 1')
         total_items = sum(int(n) for n in item_counts)
         if total_items < 1:
             raise ValueError('curriculum batch sampler needs at least one item across the datasets')
         per_epoch = int(math.ceil(total_items / float(batch_size))) if batches_per_epoch is None else batches_per_epoch
-        super().__init__(schedule, item_counts, plan, seed, units_per_batch=batch_size, batches_per_epoch=per_epoch)
+        super().__init__(schedule, item_counts, plan, seed, units_per_batch=batch_size, batches_per_epoch=per_epoch,
+                         layout_fingerprint=layout_fingerprint)
         self.batch_size = int(batch_size)
 
     def __iter__(self) -> Iterator[List[int]]:
@@ -818,6 +867,49 @@ def get_curriculum_sampler(dataloader) -> Optional[_CurriculumSamplerBase]:
         if isinstance(candidate, _CurriculumSamplerBase):
             return candidate
     return None
+
+
+def seed_curriculum_buckets(datasets: Sequence, seed: int) -> None:
+    """Deterministically order and build bucket ``batch_indices`` from ``seed`` when ``train.curriculum`` is enabled.
+
+    ``BucketsMixin.setup_buckets()`` shuffles each bucket with Python's global ``random`` module, which would make
+    two runs with the same ``curriculum.seed`` build different batches under different global RNG states. Sorting
+    each bucket's indices first and shuffling with a local seeded RNG makes bucket membership and batch ordering
+    reproducible from ``seed`` alone without touching global RNG state."""
+    for ds_idx, ds in enumerate(datasets):
+        buckets = getattr(ds, 'buckets', None)
+        build_fn = getattr(ds, 'build_batch_indices', None)
+        if not isinstance(buckets, dict) or not callable(build_fn):
+            continue
+        for b_idx, key in enumerate(sorted(buckets.keys())):
+            bucket = buckets[key]
+            idxs = getattr(bucket, 'file_list_idx', None)
+            if isinstance(idxs, list):
+                idxs.sort()
+                random.Random(_mix64(int(seed), 0xB0C4E7, ds_idx, b_idx)).shuffle(idxs)
+        build_fn()
+
+
+def compute_datasets_fingerprint(datasets: Sequence) -> str:
+    """Deterministic SHA-256 fingerprint of ordered dataset membership and bucket batch layout.
+
+    Bound into the curriculum checkpoint contract so a cursor can only resume against datasets whose
+    item order and bucket batch membership match what the cursor was recorded against."""
+    import hashlib
+    import json
+    payload = []
+    for ds in datasets:
+        records = getattr(ds, 'file_list', None)
+        paths = []
+        if records is not None:
+            if hasattr(records, 'get_rid') and hasattr(records, 'path'):
+                paths = [str(records.path(records.get_rid(i))) for i in range(len(records))]
+            else:
+                paths = [str(getattr(item, 'path', i)) for i, item in enumerate(records)]
+        batches = getattr(ds, 'batch_indices', None)
+        batch_lists = [list(b) for b in batches] if batches is not None else None
+        payload.append({'len': len(ds), 'paths': paths, 'batches': batch_lists})
+    return hashlib.sha256(json.dumps(payload, separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
 def dataset_index_of_concat_index(unit_counts: Sequence[int], concat_index: int) -> int:

@@ -1158,9 +1158,12 @@ def get_dataloader_from_datasets(
             assert dataset.dataset_config.buckets, f"buckets not found on dataset {dataset.dataset_config.folder_path}, you either need all buckets or none"
 
         if curriculum is not None:
+            from toolkit.curriculum_sampler import compute_datasets_fingerprint, seed_curriculum_buckets
+            # deterministically order bucket membership from curriculum.seed before fingerprinting
+            seed_curriculum_buckets(datasets, curriculum.seed)
             # every dataset entry is already one resolution-coherent batch: pick the dataset by p(t), then its entry
             sampler = CurriculumSampler(curriculum.schedule, [len(ds) for ds in datasets], curriculum.plan,
-                                        curriculum.seed)
+                                        curriculum.seed, layout_fingerprint=compute_datasets_fingerprint(datasets))
             data_loader = DataLoader(
                 concatenated_dataset,
                 batch_size=None,
@@ -1187,9 +1190,21 @@ def get_dataloader_from_datasets(
                     f"Dataset level batch_size requires buckets to be enabled. Dataset {config.folder_path or config.dataset_path} has buckets disabled."
                 )
         if curriculum is not None:
+            from toolkit.curriculum_sampler import compute_datasets_fingerprint
+            # unbucketed batches mix items across datasets, so all positive-weight datasets must share one resolution
+            active_res = set()
+            for idx, ds in enumerate(datasets):
+                if any(a[idx] > 0 for a in curriculum.schedule.anchors):
+                    res = getattr(ds.dataset_config, 'resolution', None)
+                    active_res.add(tuple(res) if isinstance(res, list) else (res,))
+            if len(active_res) > 1:
+                raise ValueError(
+                    f'train.curriculum without buckets requires all active datasets to share the same resolution, '
+                    f'got {sorted(active_res)}; enable buckets: true to mix resolutions')
             # unbucketed items share one geometry, so every slot of a batch picks its dataset by p(t) on its own
             batch_sampler = CurriculumBatchSampler(curriculum.schedule, [len(ds) for ds in datasets], batch_size,
-                                                   curriculum.plan, curriculum.seed)
+                                                   curriculum.plan, curriculum.seed,
+                                                   layout_fingerprint=compute_datasets_fingerprint(datasets))
             data_loader = DataLoader(
                 concatenated_dataset,
                 batch_sampler=batch_sampler,
