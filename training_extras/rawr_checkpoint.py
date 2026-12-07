@@ -1,5 +1,6 @@
 """RAWR-only checkpoint continuation helpers; no trainer or model imports."""
 import copy
+import math
 import os
 import tempfile
 import warnings
@@ -16,6 +17,33 @@ def completed_step(trainer_step, completed_update_step, config):
     if config is not None and completed_update_step is not None:
         return int(completed_update_step)
     return int(trainer_step)
+
+
+def grad_scale(optimizer):
+    """The AMP GradScaler scale the pending gradients carry (1.0 without AMP)."""
+    scaler = getattr(optimizer, 'scaler', None)
+    if scaler is not None and scaler.is_enabled():
+        return float(scaler.get_scale())
+    return 1.0
+
+
+def pending_grad_rescale(optimizer, state, warn=True):
+    """current / saved AMP scale of a partial window. The saved pending gradients and the RL-010 |g_k| sums are
+    multiplied by it on restore so they add to microbatches produced at the resumed scale (saved at 8, resumed at 16:
+    +1 then -1 still cancels exactly). 1.0 when nothing is pending or the scale is unchanged. A pair predating the
+    saved scale cannot be told apart from a matching one and is assumed to match (warning)."""
+    pending = any(g is not None for group in (state.get('gradients') or []) for g in group)
+    if not pending:
+        return 1.0
+    saved = state.get('grad_scale')
+    if saved is None:
+        if warn:
+            warnings.warn('RAWR checkpoint predates the saved AMP gradient scale; its partial window is assumed to '
+                          'have been saved at the current scale', RuntimeWarning, stacklevel=2)
+        return 1.0
+    if isinstance(saved, bool) or not isinstance(saved, (int, float)) or not math.isfinite(saved) or saved <= 0:
+        raise ValueError('Invalid RAWR gradient scale')
+    return grad_scale(optimizer) / float(saved)
 
 
 def is_rawr_name(name):
@@ -186,6 +214,8 @@ def training_state(trainer, checkpoint_step):
         'next_accumulation_step': counter,
         'gradients': gradients,
         'gradient_locations': locations,
+        # the AMP scale these pending gradients (and the consensus |g_k| sums) carry; restore rescales to the resumed one
+        'grad_scale': grad_scale(trainer.optimizer),
     }
     consensus = getattr(trainer, 'grad_consensus', None)
     if consensus is not None:
@@ -247,6 +277,7 @@ def restore_consensus_state(trainer, captured):
         consensus.reset()
         return
     consensus.load_state_dict(saved, trainer.optimizer)
+    consensus.rescale(pending_grad_rescale(trainer.optimizer, state, warn=False))  # restore_training_state warned
 
 
 def restore_training_state(optimizer, captured, config, trainer_step):
@@ -297,11 +328,15 @@ def restore_training_state(optimizer, captured, config, trainer_step):
                 raise ValueError('Invalid RAWR gradient shape or dtype')
     # A hidden buffer only means something to an optimizer that consumes it; anything else gets p.grad.
     hidden_ok = isinstance(getattr(optimizer, 'optimizer', optimizer), pending_grads.PendingGradZeroGradMixin)
+    ratio = pending_grad_rescale(optimizer, state)
     for group, saved, where in zip(groups, gradients, locations):
         for p, grad, location in zip(group['params'], saved, where):
             if location == pending_grads.HIDDEN and not hidden_ok:
                 location = pending_grads.GRAD
-            pending_grads.restore(p, None if grad is None else grad.to(device=p.device).clone(), location)
+            restored = None if grad is None else grad.to(device=p.device).clone()
+            if restored is not None and ratio != 1.0:
+                restored.mul_(ratio)  # saved under another AMP scale: bring it to the resumed scale
+            pending_grads.restore(p, restored, location)
     return counter
 
 

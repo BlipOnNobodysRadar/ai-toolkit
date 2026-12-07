@@ -1151,8 +1151,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 f"accumulate gradients over several backward passes (gradient_accumulation_steps={gas}, "
                 f"gradient_accumulation={self.train_config.gradient_accumulation}). Use 1 for both, or an unfused "
                 f"optimizer (e.g. automagic3 with optimizer_params fused: false).")
-        # RL-010 soft AND-mask needs the whole window's gradient before any update
-        grad_consensus_mod.check_optimizer_support(self.train_config, optimizer, pending_grads.steps_in_backward(optimizer))
+        # RL-010 soft AND-mask needs the whole window's gradient before any update, one process and a fixed window of
+        # single-backward microbatches; RL-003 adds its penalty gradient after the window's data backward
+        processes = getattr(getattr(self, 'accelerator', None), 'num_processes', 1) or 1
+        grad_consensus_mod.check_optimizer_support(self.train_config, optimizer, pending_grads.steps_in_backward(optimizer),
+                                                   num_processes=processes)
+        lora_ortho.check_optimizer_support(self.train_config, pending_grads.steps_in_backward(optimizer))
 
     def drop_optimizer_state(self, params):
         # params that start over: the optimizer rebuilds their state on the next step
