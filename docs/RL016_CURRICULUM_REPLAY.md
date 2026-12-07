@@ -146,7 +146,7 @@ batches, no zero-weight dataset is ever drawn, each stage's empirical mix matche
 chi-square test), and a mid-run cursor resumes to the identical draw sequence. It writes
 `curriculum_schedule_preview.html`, a self-contained page with the weight curves, the replay share, the simulated mix
 per window and per-stage tables. `config/examples/rl016_curriculum_shootout/` holds a pack generated with placeholder
-paths plus its dry-run report.
+paths plus its rendered preview.
 
 Evaluate the arms with the RL-010 three-pillar benchmark (base retention, OOD, target fidelity); the flat control's mix
 is proportional to images × `num_repeats`, so compare it against arm 0b as well when the sampler itself is in question.
