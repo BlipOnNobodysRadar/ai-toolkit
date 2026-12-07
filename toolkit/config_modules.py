@@ -679,6 +679,23 @@ class TrainConfig:
         # merge all datasets into one file list so buckets/batches mix across folders;
         # reg datasets pool separately from non-reg ones
         self.pool_datasets: bool = kwargs.get('pool_datasets', False)
+        # RL-016: step-scheduled per-dataset sampling weights / staged interleaved replay (toolkit/curriculum_sampler.py,
+        # docs/RL016_CURRICULUM_REPLAY.md). None when absent or `enabled: false`: that path constructs nothing and the
+        # loader keeps its plain shuffle. An enabled block is validated here, before any model loads.
+        self.curriculum = None
+        curriculum_raw = kwargs.get('curriculum', None)
+        if curriculum_raw is not None:
+            if not isinstance(curriculum_raw, dict):
+                raise ValueError(f'train.curriculum must be a mapping, got {type(curriculum_raw).__name__}')
+            if curriculum_raw.get('enabled', False):
+                from toolkit.curriculum_sampler import CurriculumConfig
+                parsed = CurriculumConfig(curriculum_raw, self.steps)
+                if self.gradient_accumulation_steps == -1:
+                    raise ValueError('train.curriculum needs a fixed gradient_accumulation_steps (not -1): stages change '
+                                     'between optimizer updates, which whole-epoch accumulation cannot place')
+                if self.pool_datasets:
+                    raise ValueError('train.curriculum weights datasets individually; it cannot be combined with pool_datasets')
+                self.curriculum = parsed
         # for swapping which parameters are trained during training
         self.do_paramiter_swapping = kwargs.get('do_paramiter_swapping', False)
         # 0.1 is 10% of the parameters active at a time lower is less vram, higher is more
@@ -1056,6 +1073,11 @@ class DatasetConfig:
         self.folder_path: str = kwargs.get('folder_path', None)
         # can be json or folder path
         self.dataset_path: str = kwargs.get('dataset_path', None)
+        # optional label; train.curriculum stages address datasets by it (and loggers use it as the weight key).
+        # Entries split over several resolutions share the name and are addressed as one group
+        self.name: Union[str, None] = kwargs.get('name', None)
+        if self.name is not None and not isinstance(self.name, str):
+            raise ValueError(f'dataset name must be a string, got {self.name!r}')
         # DPO preference data: chosen images live in folder_path, rejected images
         # live in a separate sibling tree with the same relative names/extensions.
         self.rejected_path: Union[str, None] = kwargs.get('rejected_path', None)

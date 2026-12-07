@@ -32,6 +32,7 @@ from toolkit.buckets import get_bucket_for_image_size
 from toolkit.clip_vision_adapter import ClipVisionAdapter
 from toolkit.custom_adapter import CustomAdapter
 from toolkit.data_loader import get_dataloader_from_datasets, trigger_dataloader_setup_epoch
+from toolkit.curriculum_sampler import get_curriculum_sampler
 from toolkit.data_transfer_object.data_loader import FileItemDTO, DataLoaderBatchDTO
 from toolkit.ema import ExponentialMovingAverage
 from toolkit.embedding import Embedding
@@ -251,6 +252,14 @@ class BaseSDTrainProcess(BaseTrainProcess):
         self.lr_scheduler = None
         self.data_loader: Union[DataLoader, None] = None
         self.data_loader_reg: Union[DataLoader, None] = None
+        # RL-016 curriculum sampler bookkeeping (toolkit/curriculum_sampler.py). The fetch counter always runs; the
+        # sampler, schedule and saved cursor stay None unless train.curriculum is enabled
+        self._main_batches_fetched = 0
+        self._curriculum_schedule = None
+        self._curriculum_sampler = None
+        self._curriculum_saved = None
+        self._curriculum_fetch_base = 0
+        self._curriculum_last_stage = None
         self.trigger_word = self.get_conf('trigger_word', None)
 
         self.guidance_config: Union[GuidanceConfig, None] = None
@@ -298,7 +307,11 @@ class BaseSDTrainProcess(BaseTrainProcess):
                         self.datasets = []
                     self.datasets.append(dataset)
                 self.dataset_configs.append(dataset)
-        
+        if self.train_config.curriculum is not None:
+            # bind stage dataset references to the (non-reg) training datasets now, so a bad name or index fails
+            # before any model loads; the sampler itself is built with the main loader
+            self._curriculum_schedule = self.train_config.curriculum.resolve(self.datasets or [])
+
         self.is_caching_text_embeddings = any(
             dataset.cache_text_embeddings for dataset in self.dataset_configs
         )
@@ -555,6 +568,10 @@ class BaseSDTrainProcess(BaseTrainProcess):
         cursor = getattr(self, '_clean_share_cursor', None)
         if cursor is not None:
             info['clean_share_curriculum'] = cursor.state_dict()
+        curriculum_sampler = getattr(self, '_curriculum_sampler', None)
+        if curriculum_sampler is not None:
+            # as of the batch the loop consumed last, not the lookahead the loader workers may hold
+            info['curriculum'] = curriculum_sampler.state_dict()
         feedback = getattr(self, '_feedback_schedule', None)
         if feedback is not None:
             info['dpo_feedback'] = feedback.state_dict()
@@ -759,6 +776,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 try:
                     with self.timer('get_batch'):
                         batch = next(dataloader_iterator)
+                    self._main_batches_fetched += 1
                 except StopIteration:
                     with self.timer('reset_batch'):
                         # hit the end of an epoch, reset
@@ -779,6 +797,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                             self._main_loader_has_batches()
                     with self.timer('get_batch'):
                         batch = next(dataloader_iterator)
+                    self._main_batches_fetched += 1
                 self._epoch_cursor += 1
                 if (self.train_config.gradient_accumulation_steps == -1
                         and self._epoch_cursor >= self._main_epoch_len):
@@ -1912,6 +1931,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
             if 'epoch' in meta['training_info']:
                 self.epoch_num = meta['training_info']['epoch']
             self._clean_share_saved = meta['training_info'].get('clean_share_curriculum')
+            self._curriculum_saved = meta['training_info'].get('curriculum')
             self._saved_feedback_schedule = meta['training_info'].get('dpo_feedback')
             self.start_step = self.step_num
             print_acc(f"Found step {self.step_num} in metadata, starting from there")
@@ -1999,6 +2019,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 if 'epoch' in meta['training_info']:
                     self.epoch_num = meta['training_info']['epoch']
                 self._clean_share_saved = meta['training_info'].get('clean_share_curriculum')
+                self._curriculum_saved = meta['training_info'].get('curriculum')
                 self._saved_feedback_schedule = meta['training_info'].get('dpo_feedback')
                 self.start_step = self.step_num
                 print_acc(f"Found step {self.step_num} in metadata, starting from there")
@@ -2858,6 +2879,63 @@ class BaseSDTrainProcess(BaseTrainProcess):
         if seed is not None and isinstance(sampler, torch.utils.data.RandomSampler):
             sampler.generator = torch.Generator().manual_seed(seed)
 
+    # RL-016 curriculum (toolkit/curriculum_sampler.py, docs/RL016_CURRICULUM_REPLAY.md). Both helpers are no-ops on
+    # the default path: _curriculum_runtime returns None and _curriculum_after_fetch is only called with a sampler.
+
+    def _curriculum_runtime(self):
+        """What the main loader needs to sample by the configured curriculum, or None when it is not enabled."""
+        cfg = self.train_config.curriculum
+        if cfg is None:
+            return None
+        from toolkit.curriculum_sampler import CurriculumRuntime, StepPlan
+        if self._curriculum_schedule is None:
+            self._curriculum_schedule = cfg.resolve(self.datasets or [])
+        if self.train_config.dpo_feedback is not None:
+            raise ValueError('train.curriculum cannot be combined with dpo_feedback: preference windows consume no '
+                             'ordinary batches, so the sampler could not place its stages on loop steps')
+        if getattr(self.accelerator, 'num_processes', 1) != 1:
+            raise ValueError('train.curriculum currently supports single-process training only')
+        sample_every = None if self.train_config.disable_sampling else (self.sample_config.sample_every or None)
+        plan = StepPlan(
+            batches_per_step=int(self.train_config.gradient_accumulation),
+            window=int(self.train_config.gradient_accumulation_steps),
+            reg_interleave=self.datasets_reg is not None and len(self.datasets_reg) > 0,
+            save_every=self.save_config.save_every or None,
+            sample_every=sample_every,
+            sample_start_step=int(getattr(self.sample_config, 'sample_start_step', 0) or 0),
+        )
+        seed = cfg.seed
+        if seed is None:
+            seed = self._rng_seed(4, 0)  # its own stream next to the step (0), main-epoch (1) and reg (2) streams
+        if seed is None:
+            seed = random.randrange(2 ** 31)
+            print_acc(f"Curriculum: no training_seed or curriculum.seed; using sampler seed {seed}")
+        return CurriculumRuntime(schedule=self._curriculum_schedule, plan=plan, seed=int(seed), log_every=cfg.log_every)
+
+    def _curriculum_after_fetch(self, step):
+        """Check the fetched batches were drawn for this loop step, release them from the sampler's lookahead log,
+        announce stage changes and stage the curriculum scalars for the logger."""
+        sampler = self._curriculum_sampler
+        consumed_before = sampler.consumed
+        consumed_now = self._main_batches_fetched - self._curriculum_fetch_base
+        sampler.verify_fetched(step, consumed_before, consumed_now - consumed_before)
+        sampler.mark_consumed(consumed_now)
+        schedule = sampler.schedule
+        stage = sampler.stage_index_at(step)
+        weights = sampler.weights_at(step)
+        if stage != self._curriculum_last_stage:
+            mix = ', '.join(f'{name}={w:.3f}' for name, w in zip(schedule.dataset_names, weights) if w > 0)
+            print_acc(f"Curriculum: stage {stage} ({schedule.stage_labels[stage]}) from step {step}: {mix}")
+            self._curriculum_last_stage = stage
+        log_every = self.train_config.curriculum.log_every
+        if log_every and step % log_every == 0:
+            self.additional_logs['curriculum/stage_idx'] = float(stage)
+            for name, w in zip(schedule.dataset_names, weights):
+                self.additional_logs[f'curriculum/weight_{name}'] = float(w)
+            if schedule.mode == 'staged_replay':
+                self.additional_logs['curriculum/replay_share'] = float(
+                    schedule.replay_share_at(sampler.plan.schedule_step(step)))
+
     def run(self):
         try:
             self._run_training()
@@ -3458,6 +3536,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
             self.data_loader = get_dataloader_from_datasets(
                 self.datasets, self.train_config.batch_size, self.sd,
                 pool_datasets=self.train_config.pool_datasets,
+                curriculum=self._curriculum_runtime(),  # None unless train.curriculum is enabled
             )
         if self.datasets_reg is not None:
             self.data_loader_reg = get_dataloader_from_datasets(
@@ -3692,10 +3771,29 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 skip = 0 if feedback_recorded else ordinary_skip
             if curriculum_cursor is not None:
                 self._data_epoch, skip = curriculum_cursor.position
+            curriculum_sampler = get_curriculum_sampler(dataloader)
+            if curriculum_sampler is not None:
+                # RL-016: the sampler carries its own position. A saved cursor restores the exact stage, weights,
+                # per-dataset cycles and in-epoch offset; without one the draws are replayed up to this step. Either
+                # way the loader continues from inside the sampler, so there is nothing to skip here.
+                self._curriculum_sampler = curriculum_sampler
+                self._curriculum_fetch_base = self._main_batches_fetched
+                self._curriculum_last_stage = None
+                if self.step_num > 0:
+                    if self._curriculum_saved is not None:
+                        curriculum_sampler.load_state_dict(self._curriculum_saved)
+                    else:
+                        print_acc("Resume: the checkpoint has no curriculum cursor; replaying the sampler's draws up to "
+                                  f"step {self.step_num}")
+                        curriculum_sampler.fast_forward_to_step(self.step_num)
+                self._data_epoch, position = curriculum_sampler.position
+                skip = 0
+                if position > 0:
+                    cursor = position
             if feedback_recorded:
                 dataloader_iterator = iter(dataloader)
                 cursor = ordinary_skip
-            elif skip == 0 and self._data_epoch > 0:
+            elif skip == 0 and self._data_epoch > 0 and cursor is None:
                 # resumed exactly on an epoch boundary: let the first fetch take the in-loop epoch reset, like an
                 # uninterrupted run (creating an iterator draws a worker base seed from the global RNG, so creating
                 # it here instead would shift that step's noise and timesteps)
@@ -3820,6 +3918,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
                             raise ValueError('primary loader length changed during clean-share curriculum')
                         for batch in batch_list:
                             curriculum_cursor.stamp(batch)
+                    if self._curriculum_sampler is not None:
+                        self._curriculum_after_fetch(step)
 
                 # setup accumulation
                 self._setup_accumulation_iteration()

@@ -1046,7 +1046,14 @@ def get_dataloader_from_datasets(
         batch_size=1,
         sd: 'StableDiffusion' = None,
         pool_datasets: bool = False,
+        curriculum=None,
 ) -> DataLoader:
+    """Build the loader over all ``dataset_options`` (concatenated, one AiToolkitDataset each).
+
+    ``curriculum`` (a ``toolkit.curriculum_sampler.CurriculumRuntime``) swaps the plain shuffle for a step-scheduled
+    per-dataset sampler on this loader only; the trainer passes it for the main training loader and never for the
+    regularization or validation loaders. With ``curriculum=None`` (the default) this function is unchanged.
+    """
     if dataset_options is None or len(dataset_options) == 0:
         return None
 
@@ -1100,6 +1107,17 @@ def get_dataloader_from_datasets(
 
     concatenated_dataset = ConcatDataset(datasets)
 
+    if curriculum is not None:
+        # RL-016 step-scheduled dataset weights: a stateful sampler in the main process replaces shuffle=True. Workers
+        # only ever receive indices, so nothing of the sampler is pickled to them (Windows spawn included).
+        from toolkit.curriculum_sampler import CurriculumBatchSampler, CurriculumSampler
+        if pool_datasets and len(dataset_config_list) > 1:
+            raise ValueError("train.curriculum weights datasets individually; it cannot be combined with pool_datasets")
+        if len(datasets) != curriculum.schedule.num_datasets:
+            raise ValueError(
+                f"train.curriculum was resolved over {curriculum.schedule.num_datasets} datasets but the loader has "
+                f"{len(datasets)}")
+
     # todo build scheduler that can get buckets from all datasets that match
     # todo and evenly distribute reg images
 
@@ -1139,6 +1157,19 @@ def get_dataloader_from_datasets(
         for dataset in datasets:
             assert dataset.dataset_config.buckets, f"buckets not found on dataset {dataset.dataset_config.folder_path}, you either need all buckets or none"
 
+        if curriculum is not None:
+            # every dataset entry is already one resolution-coherent batch: pick the dataset by p(t), then its entry
+            sampler = CurriculumSampler(curriculum.schedule, [len(ds) for ds in datasets], curriculum.plan,
+                                        curriculum.seed)
+            data_loader = DataLoader(
+                concatenated_dataset,
+                batch_size=None,
+                drop_last=False,
+                sampler=sampler,
+                collate_fn=dto_collation,
+                **dataloader_kwargs
+            )
+            return data_loader
         data_loader = DataLoader(
             concatenated_dataset,
             batch_size=None,  # we batch in the datasets for now
@@ -1155,6 +1186,17 @@ def get_dataloader_from_datasets(
                 raise ValueError(
                     f"Dataset level batch_size requires buckets to be enabled. Dataset {config.folder_path or config.dataset_path} has buckets disabled."
                 )
+        if curriculum is not None:
+            # unbucketed items share one geometry, so every slot of a batch picks its dataset by p(t) on its own
+            batch_sampler = CurriculumBatchSampler(curriculum.schedule, [len(ds) for ds in datasets], batch_size,
+                                                   curriculum.plan, curriculum.seed)
+            data_loader = DataLoader(
+                concatenated_dataset,
+                batch_sampler=batch_sampler,
+                collate_fn=dto_collation,
+                **dataloader_kwargs
+            )
+            return data_loader
         data_loader = DataLoader(
             concatenated_dataset,
             batch_size=batch_size,
