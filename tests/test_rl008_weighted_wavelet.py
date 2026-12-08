@@ -14,12 +14,14 @@ Everything here runs on the CPU. The identities checked:
 """
 import itertools
 import json
+import math
 import os
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
+import yaml
 
 from extensions_built_in.sd_trainer.SDTrainer import SDTrainer
 from toolkit import config_modules as cm
@@ -352,6 +354,68 @@ def test_sigma_from_timesteps_flow_and_ddpm():
     assert s[0] < s[1] < s[2] and s[2] > 0.99
 
 
+def test_sigma_from_timesteps_normalized_flow_and_edm():
+    ts = torch.tensor([[0.25], [1.0]])
+    assert torch.equal(sigma_from_timesteps(ts, True, num_train_timesteps=1), ts.flatten())
+    normalized = SimpleNamespace(config=SimpleNamespace(num_train_timesteps=1))
+    assert torch.equal(sigma_from_timesteps(ts, True, normalized), ts.flatten())
+    standard = SimpleNamespace(config=SimpleNamespace(num_train_timesteps=1000))
+    assert torch.equal(sigma_from_timesteps(ts, True, standard), ts.flatten() / 1000)
+
+    edm = SimpleNamespace(timesteps=torch.tensor([0.75, -0.5, -1.25]),
+                          sigmas=torch.tensor([4.0, 0.25, 0.05, 0.0]))
+    assert torch.equal(sigma_from_timesteps(edm.timesteps[[2, 0, 1]], False, edm),
+                       torch.tensor([0.05, 1.0, 0.25]))
+    indexed = SimpleNamespace(sigmas=[0.625, 0.25, 0.125])
+    assert torch.equal(sigma_from_timesteps(torch.tensor([2, 0]), False, indexed), torch.tensor([0.125, 0.625]))
+
+
+def test_normalized_energy_sigma_gradient_matches_finite_difference():
+    pred = torch.ones(1, 1, 2, 2, dtype=torch.float64)
+    sigma = torch.tensor([0.5], dtype=torch.float64, requires_grad=True)
+
+    def loss(noise_level):
+        return weighted_wavelet_loss(pred, torch.zeros_like(pred), sigma=noise_level,
+                                     hf_sigma_gate=1.0, reduction="mean")
+
+    grad, = torch.autograd.grad(loss(sigma), sigma)
+    assert grad.item() == pytest.approx(0.32)
+    assert torch.autograd.gradcheck(loss, (sigma,))
+
+
+@pytest.mark.parametrize("normalize_energy", [True, False])
+@pytest.mark.parametrize("shape", [(1, 1, 1, 1), (1, 1, 2, 1, 1), (1, 1, 4, 1)])
+def test_zero_effective_wavelet_weight_raises(shape, normalize_energy):
+    pred = torch.ones(shape)
+    with pytest.raises(ValueError, match="effective wavelet band weight sum is zero for input shape"):
+        weighted_wavelet_loss(pred, torch.zeros_like(pred), ll_weight=0, lh_weight=2, hl_weight=0, hh_weight=0,
+                              temporal_weight=4.0, normalize_energy=normalize_energy)
+
+
+@pytest.mark.parametrize("neutral", [True, False])
+@pytest.mark.parametrize("pre_dwt", [True, False])
+def test_wavelet_clamps_negative_mask(neutral, pre_dwt):
+    weights = dict(lh_weight=1, hl_weight=1, hh_weight=1) if neutral else {}
+    pred = torch.ones(1, 1, 2, 2, requires_grad=True)
+    for mask in (-1.0, -torch.ones_like(pred)):
+        loss = weighted_wavelet_loss(pred, torch.zeros_like(pred), mask=mask, mask_pre_dwt=pre_dwt,
+                                     reduction="sum", **weights)
+        assert loss.item() == 0.0
+        grad, = torch.autograd.grad(loss, pred)
+        assert torch.count_nonzero(grad).item() == 0
+
+
+@pytest.mark.parametrize("fast_neutral", [True, False])
+def test_wavelet_single_frame_stats(fast_neutral):
+    pred = torch.tensor([[[[[1.0, 2.0], [3.0, 4.0]]]]])
+    weights = dict(lh_weight=1, hl_weight=1, hh_weight=1)
+    loss, stats = weighted_wavelet_loss(pred, torch.zeros_like(pred), temporal_weight=1.0,
+                                        fast_neutral=fast_neutral, return_stats=True, **weights)
+    assert torch.isfinite(loss).all()
+    assert stats["ll_rms"].item() == pytest.approx(5.0)
+    assert stats["temporal_hf_rms"].item() == 0.0
+
+
 def test_temporal_weight_targets_flicker_only():
     e = torch.zeros(1, 2, 4, 4, 4)
     e[:, :, 0::2] = 1.0
@@ -440,6 +504,18 @@ def test_train_config_rejects_bad_wavelet_values(bad):
     TrainConfig(loss_type="mse", **bad)  # other losses never read them, so they are not policed
 
 
+@pytest.mark.parametrize(("options", "message"), [
+    (dict(wavelet_ll_weight=0, wavelet_lh_weight=0, wavelet_hl_weight=0, wavelet_hh_weight=0), "positive sum"),
+    (dict(loss_target="source"), "loss_target='source'"),
+    (dict(loss_target="unaugmented"), "loss_target='unaugmented'"),
+    (dict(training_extras={}), "training_extras loss override"),
+])
+def test_train_config_rejects_incompatible_wavelet_options(options, message):
+    with pytest.raises(ValueError, match=message):
+        TrainConfig(loss_type="weighted_wavelet", **options)
+    TrainConfig(loss_type="mse", **options)
+
+
 # --------------------------------------------------------------------------------------------------------------------
 # trainer dispatch
 # --------------------------------------------------------------------------------------------------------------------
@@ -471,6 +547,120 @@ def _make_batch(latents, multipliers=None):
         get_is_reg_list=lambda: [False] * latents.shape[0],
         sigmas=None,
     )
+
+
+NEUTRAL_WEIGHTS = dict(wavelet_lh_weight=1.0, wavelet_hl_weight=1.0, wavelet_hh_weight=1.0)
+
+
+def _calculate_loss(trainer, pred, mask=1.0, prior=None):
+    zero = torch.zeros_like(pred)
+    return trainer.calculate_loss(noise_pred=pred, noise=zero, noisy_latents=zero, timesteps=torch.tensor([500.0]),
+                                  batch=_make_batch(zero), mask_multiplier=mask, prior_pred=prior)
+
+
+@pytest.mark.parametrize("bypass", ["source", "unaugmented", "training_extras"])
+def test_weighted_wavelet_rejects_runtime_loss_bypasses(bypass):
+    trainer = _make_trainer("weighted_wavelet")
+    if bypass == "training_extras":
+        trainer.training_extras = SimpleNamespace(bridge=SimpleNamespace(element_loss=lambda *_: 7))
+    else:
+        trainer.train_config.loss_target = bypass
+    with pytest.raises(ValueError, match=f"weighted_wavelet is incompatible with .*{bypass}"):
+        _calculate_loss(trainer, torch.ones(1, 1, 2, 2))
+
+
+def test_weighted_wavelet_mask_area_resize_matches_mse():
+    pred = torch.ones(1, 1, 2, 2)
+    checker = torch.tensor([[0.0, 1.0], [1.0, 0.0]]).repeat(2, 2).view(1, 1, 4, 4)
+    mse = _calculate_loss(_make_trainer("mse"), pred, checker)
+    neutral = _make_trainer("weighted_wavelet", **NEUTRAL_WEIGHTS)
+    assert mse.item() == 0.5
+    assert torch.equal(_calculate_loss(neutral, pred, checker), mse)
+
+
+@pytest.mark.parametrize("pre_dwt", [True, False])
+@pytest.mark.parametrize("resize", [False, True])
+def test_weighted_wavelet_native_video_mask(pre_dwt, resize, capsys):
+    pred = torch.tensor([1.0, 5.0, 2.0]).view(1, 1, 3, 1, 1).repeat(1, 2, 1, 1, 1).requires_grad_()
+    mask = torch.tensor([1.0, 0.0, 0.0]).view(1, 1, 3, 1, 1)
+    if resize:
+        mask = mask * torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+    trainer = _make_trainer("weighted_wavelet", wavelet_mask_pre_dwt=pre_dwt, **NEUTRAL_WEIGHTS)
+    loss = _calculate_loss(trainer, pred, mask)
+    assert loss.item() == pytest.approx((0.5 if resize else 1.0) / 3)
+    assert "Could not apply mask" not in capsys.readouterr().out
+    loss.backward()
+    assert torch.count_nonzero(pred.grad[:, :, 1:]).item() == 0
+
+
+@pytest.mark.parametrize("prior_divergence", [True, False])
+@pytest.mark.parametrize("foreground", [0.0, 1.0])
+def test_neutral_wavelet_masks_auxiliary_loss_like_mse(prior_divergence, foreground):
+    pred = torch.tensor([[[[foreground, 2.0]]]], requires_grad=True)
+    mask = torch.tensor([[[[1.0, 0.0]]]])
+    prior = torch.zeros_like(pred)
+    mse = _make_trainer("mse", do_prior_divergence=prior_divergence)
+    neutral = _make_trainer("weighted_wavelet", do_prior_divergence=prior_divergence, **NEUTRAL_WEIGHTS)
+    for trainer in (mse, neutral):
+        trainer.sd.dopsd_self_ref = not prior_divergence
+    reference = _calculate_loss(mse, pred, mask, prior)
+    loss = _calculate_loss(neutral, pred, mask, prior)
+    assert torch.equal(loss, reference)
+    assert loss.item() == (0.0 if prior_divergence else foreground ** 2)
+    grad, = torch.autograd.grad(loss, pred)
+    reference_grad, = torch.autograd.grad(reference, pred)
+    assert torch.equal(grad, reference_grad)
+    assert grad[..., 1].item() == 0.0
+
+
+def test_boosted_wavelet_masks_dopsd_bleed_with_nonzero_primary_loss():
+    pred = torch.tensor([[[[1.0, 2.0], [0.0, 0.0]]]], requires_grad=True)
+    mask = torch.tensor([[[[1.0, 0.0], [0.0, 0.0]]]])
+    trainer = _make_trainer("weighted_wavelet")
+    trainer.sd.dopsd_self_ref = True
+    loss = _calculate_loss(trainer, pred, mask, torch.zeros_like(pred))
+    loss.backward()
+    assert loss.item() > 0 and pred.grad[..., 0, 0].item() > 0
+    assert torch.count_nonzero(pred.grad[mask == 0]).item() == 0
+
+
+@pytest.mark.parametrize("model_name", ["wan", "ltx"])
+def test_weighted_wavelet_combines_subject_and_model_masks_before_temporal_haar(model_name):
+    if model_name == "wan":
+        from extensions_built_in.diffusion_models.wan22.wan22_5b_model import Wan225bModel as model
+    else:
+        from extensions_built_in.diffusion_models.ltx2.ltx2 import LTX2Model as model
+
+    trainer = _make_trainer("weighted_wavelet", wavelet_temporal_weight=4.0)
+    trainer.sd.take_loss_mask = model.take_loss_mask.__get__(trainer.sd)
+    trainer.sd.scale_loss = model.scale_loss.__get__(trainer.sd)
+    model_mask = torch.tensor([0.0, 1.0]).view(1, 1, 2, 1, 1)
+    for residual, subject_mask in [([1.0, 0.0], 1.0), ([1.0, 10.0], torch.zeros(1, 1, 1, 1))]:
+        trainer.sd._i2v_loss_mask = model_mask
+        pred = torch.tensor(residual).view_as(model_mask).requires_grad_()
+        loss = _calculate_loss(trainer, pred, subject_mask)
+        assert loss.item() == 0.0
+        loss.backward()
+        assert torch.count_nonzero(pred.grad).item() == 0
+        assert trainer.sd._i2v_loss_mask is None
+
+    trainer.sd._i2v_loss_mask = model_mask
+    pred = torch.tensor([0.0, 1.0]).view_as(model_mask)
+    # Normalized so a retained unit residual in one of two frames has unit loss.
+    assert _calculate_loss(trainer, pred).item() == pytest.approx(1.0)
+
+
+def test_weighted_wavelet_turbo_masks_before_spatial_haar():
+    trainer = _make_trainer("weighted_wavelet", train_turbo=True)
+    trainer.process_output_for_turbo = lambda pred, *_: (pred[:, :3], torch.zeros_like(pred[:, :3]))
+    pred = torch.tensor([0.0, 2.0]).view(1, 1, 1, 2).repeat(1, 4, 1, 1).requires_grad_()
+    latent_mask = torch.zeros_like(pred)
+    latent_mask[:, 3, :, 0] = 1.0
+    loss = _calculate_loss(trainer, pred, latent_mask)
+    assert loss.item() == 0.0
+    loss.backward()
+    assert torch.count_nonzero(pred.grad).item() == 0
+    assert _calculate_loss(trainer, pred, torch.ones(1, 1, 1, 1)).item() > 0.0
 
 
 def _inputs(shape, seed=11):
@@ -616,7 +806,10 @@ def test_no_local_paths_in_rl008_files():
     import glob
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     files = ["toolkit/util/wavelet_loss.py", "tests/test_rl008_weighted_wavelet.py", "docs/RL008_WEIGHTED_WAVELET.md",
-             "scripts/rl008_wavelet_cpu_bench.py", "scripts/generate_rl008_wavelet_configs.py"]
+             "scripts/rl008_wavelet_cpu_bench.py", "scripts/generate_rl008_wavelet_configs.py",
+             "toolkit/config_modules.py", "extensions_built_in/sd_trainer/SDTrainer.py",
+             "extensions_built_in/diffusion_models/wan22/wan22_5b_model.py",
+             "extensions_built_in/diffusion_models/ltx2/ltx2.py"]
     files += glob.glob(os.path.join(repo, "config", "examples", "rl008_wavelet_shootout", "*"))
     files += glob.glob(os.path.join(repo, "docs", "rl008", "*"))
     # assembled so this file does not contain them itself
@@ -640,6 +833,12 @@ def test_generate_configs_pack_verifies(tmp_path):
     assert gen_main(["--out", str(out), "--steps", "30"]) == 0
     files = sorted(p.name for p in out.glob("*.yaml"))
     assert len(files) == 8 and files[0].startswith("moss_base_1024_arm0") and files[-1].startswith("sdxl_1024_arm3")
+    for filename in files:
+        cfg = yaml.safe_load((out / filename).read_text(encoding="utf-8"))
+        for dataset in cfg["config"]["process"][0]["datasets"]:
+            assert dataset["mask_path"] == dataset["folder_path"] + "_masks"
+            assert dataset["num_workers"] == 0
+            assert dataset["batch_load_threads"] == 1
     manifest = json.loads((out / "rl008_shootout_manifest.json").read_text(encoding="utf-8"))
     assert manifest["all_passed"] and len(manifest["results"]) == 8 and not manifest["parity_lock_problems"]
     assert gen_main(["--verify-only", "--out", str(out)]) == 0
@@ -649,10 +848,87 @@ def test_generate_configs_pack_verifies(tmp_path):
     assert gen_main(["--verify-only", "--out", str(out)]) == 1
 
 
+@pytest.mark.parametrize("mask_dir", ["images", "images/masks", ".", "masks/../images/masks"])
+def test_pack_refuses_overlapping_mask_roots_in_generation_and_verification(tmp_path, mask_dir):
+    from scripts.generate_rl008_wavelet_configs import main as gen_main, verify
+
+    out = tmp_path / "pack"
+    images = tmp_path / "images"
+    masks = tmp_path / mask_dir
+    args = ["--out", str(out), "--dataset-root", str(images), "--families", "moss", "--mask-root"]
+    assert gen_main([*args, str(masks)]) == 1
+    assert not out.exists()
+    assert gen_main([*args, str(tmp_path / "masks")]) == 0
+    arm = out / "moss_base_1024_arm0_mse.yaml"
+    config = yaml.safe_load(arm.read_text(encoding="utf-8"))
+    dataset = config["config"]["process"][0]["datasets"][0]
+    assert dataset["mask_path"] == (tmp_path / "masks").as_posix()
+    dataset["mask_path"] = masks.as_posix()
+    arm.write_text(yaml.safe_dump(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="folder_path and mask_path overlap"):
+        verify(str(arm))
+    assert gen_main(["--verify-only", "--out", str(out)]) == 1
+
+
+@pytest.mark.parametrize(("key", "bad"), [("num_workers", 2), ("batch_load_threads", 4)])
+def test_pack_refuses_loader_drift_even_when_arms_match(tmp_path, capsys, key, bad):
+    from scripts.generate_rl008_wavelet_configs import main as gen_main
+
+    assert gen_main(["--out", str(tmp_path)]) == 0
+    for path in tmp_path.glob("*.yaml"):
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+        cfg["config"]["process"][0]["datasets"][0][key] = bad
+        path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    assert gen_main(["--verify-only", "--out", str(tmp_path)]) == 1
+    assert f"datasets[0].{key} must be" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_pack_verification_fails_without_yamls(tmp_path, capsys, exists):
+    from scripts.generate_rl008_wavelet_configs import main as gen_main
+
+    out = tmp_path if exists else tmp_path / "missing"
+    assert gen_main(["--verify-only", "--out", str(out)]) == 1
+    result = capsys.readouterr().out
+    assert "no shootout YAML files found" in result
+    assert "ALL CHECKS PASSED" not in result
+
+
+@pytest.mark.parametrize("shape", [(1, 5), (5, 3), (4, 4)])
+def test_hf_support_count_matches_impulse_basis_on_odd_and_flat_masks(shape):
+    from scripts.rl008_wavelet_cpu_bench import haar_support_counts
+
+    mask = torch.ones(1, 1, *shape)
+    if shape != (4, 4):
+        mask[..., ::2, ::2] = 0.0
+    impulses = torch.eye(mask.numel()).reshape(mask.numel(), 1, *shape)
+    basis = haar2d_forward(impulses * mask, 2)
+    expected_hf = sum(band.ne(0).any(dim=0).sum() for bands in basis.details for band in bands)
+    low, hf = haar_support_counts(mask, 2)
+    assert low == basis.ll.ne(0).any(dim=0).sum()
+    assert hf == expected_hf
+    if shape == (4, 4):
+        assert hf.item() == 15
+
+
+def test_hf_psnr_uses_full_foreground_coefficient_count(monkeypatch):
+    from scripts import rl008_wavelet_cpu_bench as bench
+
+    x0 = torch.zeros(1, 1, 4, 4)
+    x0[..., 0, 0] = 1.0
+    error = torch.zeros_like(x0)
+    error[..., 1, 1] = 1.0
+    monkeypatch.setattr(bench, "noise_batch", lambda x0, gen, sigma: (x0 + error, sigma, None))
+    mask = torch.ones_like(x0)
+    result = bench.evaluate(lambda x_t, sigma: torch.zeros_like(x_t), x0, mask, mask, eval_gen_seed=0)
+    # One unit impulse contributes 15/16 of its energy to the 15 detail coefficients.
+    assert result["mean"]["high"] == pytest.approx(10.0 * math.log10(16.0))
+
+
 def test_cpu_bench_quick_mode_writes_report(tmp_path):
     from scripts.rl008_wavelet_cpu_bench import main as bench_main
     out = tmp_path / "bench"
-    assert bench_main(["--quick", "--out", str(out), "--allow-gpu"]) == 0
+    assert bench_main(["--quick", "--out", str(out)]) == 0
     res = json.loads((out / "results.json").read_text(encoding="utf-8"))
     assert all(r["neutral_fast_bit_identical"] for r in res["transform"])
     assert max(r["parseval_rel"] for r in res["transform"]) < 1e-6

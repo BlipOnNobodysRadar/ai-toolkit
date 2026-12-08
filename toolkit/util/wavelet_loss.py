@@ -152,16 +152,37 @@ def hf_gate_from_sigma(sigma: torch.Tensor, power: float = 1.0) -> torch.Tensor:
 
 
 def sigma_from_timesteps(timesteps: torch.Tensor, is_flow_matching: bool, scheduler=None,
-                         num_train_timesteps: int = 1000) -> torch.Tensor:
-    """The noise level in ``[0, 1]`` per sample. Flow matching: ``t / 1000`` (the mixing coefficient on the noise).
-    DDPM-style schedulers: ``sqrt(1 - alphas_cumprod[t])``, the noise standard deviation of the variance-preserving
-    forward process, which plays the same role (0 = clean, 1 = pure noise)."""
+                         num_train_timesteps: Optional[int] = None) -> torch.Tensor:
+    """Return the per-sample noise level in [0, 1] for the HF gate.
+
+    Flow uses the declared timestep scale (1000 by default, 1 for normalized timesteps). DDPM uses
+    sqrt(1 - alpha_bar[t]). EDM-style schedules use their sigma table, clamped to the gate's range.
+    """
     ts = timesteps.reshape(-1).float()
-    if is_flow_matching or scheduler is None or not hasattr(scheduler, "alphas_cumprod"):
-        return (ts / float(num_train_timesteps)).clamp(0.0, 1.0)
-    ac = scheduler.alphas_cumprod.to(device=ts.device, dtype=torch.float32)
-    idx = ts.long().clamp(0, ac.shape[0] - 1)
-    return (1.0 - ac[idx]).clamp_min(0.0).sqrt()
+    if not is_flow_matching:
+        alphas = getattr(scheduler, "alphas_cumprod", None)
+        if alphas is not None:
+            ac = torch.as_tensor(alphas, device=ts.device, dtype=ts.dtype)
+            idx = ts.long().clamp(0, ac.shape[0] - 1)
+            return (1.0 - ac[idx]).clamp_min(0.0).sqrt()
+        sigmas = getattr(scheduler, "sigmas", None)
+        if sigmas is not None:
+            sigmas = torch.as_tensor(sigmas, device=ts.device, dtype=ts.dtype)
+            schedule = getattr(scheduler, "timesteps", None)
+            if schedule is None:
+                idx = ts.long().clamp(0, sigmas.numel() - 1)
+            else:
+                # EDM timesteps can be fractional log-sigmas. The extra terminal sigma has no timestep.
+                schedule = torch.as_tensor(schedule, device=ts.device, dtype=ts.dtype)
+                if sigmas.numel() not in (schedule.numel(), schedule.numel() + 1):
+                    raise ValueError("scheduler timesteps and sigmas are misaligned")
+                idx = (ts[:, None] - schedule).abs().argmin(dim=1)
+            return sigmas[idx].clamp(0.0, 1.0)
+
+    if num_train_timesteps is None:
+        config = getattr(scheduler, "config", None)
+        num_train_timesteps = getattr(config, "num_train_timesteps", 1000)
+    return (ts / float(num_train_timesteps)).clamp(0.0, 1.0)
 
 
 def band_weights(
@@ -213,7 +234,7 @@ def band_weights(
     return out
 
 
-def _is_neutral(ll_weight, lh_weight, hl_weight, hh_weight, temporal_weight) -> bool:
+def wavelet_weights_are_neutral(ll_weight, lh_weight, hl_weight, hh_weight, temporal_weight) -> bool:
     ws = [ll_weight, lh_weight, hl_weight, hh_weight] + ([] if temporal_weight is None else [temporal_weight])
     return all(float(w) == 1.0 for w in ws)
 
@@ -222,18 +243,22 @@ def _is_neutral(ll_weight, lh_weight, hl_weight, hh_weight, temporal_weight) -> 
 # The loss
 # --------------------------------------------------------------------------------------------------------------------
 
-def _expand_mask(mask: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
+def align_wavelet_mask(mask: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
     """Broadcast a mask to the residual's shape. Accepts ``(B, 1|C, H, W)`` for 4D residuals and ``(B, 1|C, [1|T,] H, W)``
     for 5D ones (a 4D mask on video is shared across frames)."""
-    m = mask.to(device=like.device, dtype=like.dtype)
+    dtype = torch.float64 if like.dtype == torch.float64 else torch.float32
+    m = mask.to(device=like.device, dtype=dtype)
     if like.dim() == 5 and m.dim() == 4:
         m = m.unsqueeze(2)
     if m.dim() != like.dim():
         raise ValueError(f"mask has {m.dim()} dims for a {like.dim()}D residual")
     if m.shape[-2:] != like.shape[-2:]:
-        m = F.interpolate(m.reshape(-1, 1, *m.shape[-2:]), size=like.shape[-2:], mode="nearest")
-        m = m.reshape(*mask.shape[:-2] if mask.dim() == like.dim() else (*mask.shape[:2], 1), *like.shape[-2:])
-    return m.expand_as(like)
+        leading_shape = m.shape[:-2]
+        m = F.interpolate(m.reshape(-1, 1, *m.shape[-2:]), size=like.shape[-2:], mode="area")
+        m = m.reshape(*leading_shape, *like.shape[-2:])
+    if any(mask_size != 1 and mask_size != size for mask_size, size in zip(m.shape, like.shape)):
+        raise ValueError(f"mask shape {tuple(m.shape)} cannot broadcast to residual shape {tuple(like.shape)}")
+    return m.clamp_min(0.0)
 
 
 def _scale(t: torch.Tensor, per_sample: torch.Tensor) -> torch.Tensor:
@@ -268,7 +293,7 @@ def _weighted_coeffs(coeffs: HaarCoeffs, w: Dict[str, torch.Tensor], extra: Opti
 def _band_rms(coeffs: HaarCoeffs) -> Tuple[torch.Tensor, torch.Tensor]:
     """RMS of the LL coefficients and of all detail coefficients (diagnostics, no grad)."""
     ll_sq = coeffs.ll.detach().pow(2)
-    ll_rms = ll_sq.mean().sqrt()
+    ll_rms = (ll_sq.sum() / max(ll_sq.numel(), 1)).sqrt()
     hf_sum = ll_sq.new_zeros(())
     hf_n = 0
     for lh, hl, hh in coeffs.details:
@@ -332,9 +357,9 @@ def weighted_wavelet_loss(
 
     m = None
     if mask is not None and torch.is_tensor(mask):
-        m = _expand_mask(mask, e)
+        m = align_wavelet_mask(mask, e)
     elif mask is not None:
-        m = torch.full_like(e, float(mask))
+        m = e.new_full((), float(mask)).clamp_min(0.0)
 
     gate = None
     if sigma is not None and hf_sigma_gate is not None:
@@ -342,7 +367,7 @@ def weighted_wavelet_loss(
         gate = hf_sigma_gate(s) if callable(hf_sigma_gate) else hf_gate_from_sigma(s, float(hf_sigma_gate))
         gate = _as_batch_vector(gate, batch, e)
 
-    neutral = _is_neutral(ll_weight, lh_weight, hl_weight, hh_weight, temporal)
+    neutral = wavelet_weights_are_neutral(ll_weight, lh_weight, hl_weight, hh_weight, temporal)
     stats: Dict[str, torch.Tensor] = {}
     if neutral and fast_neutral:
         # all weights 1: the transform is the identity on the energy, so this *is* the masked MSE. Multiplying the
@@ -352,7 +377,7 @@ def weighted_wavelet_loss(
             out = out * m
         if return_stats:
             with torch.no_grad():
-                em = e if m is None else e * m.clamp_min(0.0).sqrt()
+                em = e if m is None else e * m.sqrt()
                 if temporal is not None:
                     t_low, t_high = haar1d_split(em, 2)
                     ll_lo, hf_lo = _band_rms(haar2d_forward(t_low, levels))
@@ -361,7 +386,7 @@ def weighted_wavelet_loss(
                     stats = {
                         "ll_rms": ((ll_lo.pow(2) * n_lo + ll_hi.pow(2) * n_hi) / max(n_lo + n_hi, 1)).sqrt(),
                         "hf_rms": ((hf_lo.pow(2) * n_lo + hf_hi.pow(2) * n_hi) / max(n_lo + n_hi, 1)).sqrt(),
-                        "temporal_hf_rms": t_high.pow(2).mean().sqrt(),
+                        "temporal_hf_rms": (t_high.pow(2).sum() / max(n_hi, 1)).sqrt(),
                     }
                 else:
                     ll_rms, hf_rms = _band_rms(haar2d_forward(em, levels))
@@ -369,7 +394,7 @@ def weighted_wavelet_loss(
         m = None
     else:
         if m is not None and mask_pre_dwt:
-            e = e * m.clamp_min(0.0).sqrt()
+            e = e * m.sqrt()
         w = band_weights(batch=batch, levels=levels, ref=e, ll_weight=ll_weight, lh_weight=lh_weight,
                          hl_weight=hl_weight, hh_weight=hh_weight, level_decay=level_decay,
                          temporal_weight=temporal, gate=gate)
@@ -384,7 +409,7 @@ def weighted_wavelet_loss(
                 stats = {
                     "ll_rms": ((ll_lo.pow(2) * n_lo + ll_hi.pow(2) * n_hi) / max(n_lo + n_hi, 1)).sqrt(),
                     "hf_rms": ((hf_lo.pow(2) * n_lo + hf_hi.pow(2) * n_hi) / max(n_lo + n_hi, 1)).sqrt(),
-                    "temporal_hf_rms": t_high.detach().pow(2).mean().sqrt(),
+                    "temporal_hf_rms": (t_high.detach().pow(2).sum() / max(n_hi, 1)).sqrt(),
                 }
             wc_low, total_low = _weighted_coeffs(c_low, w, None)
             wc_high, total_high = _weighted_coeffs(c_high, w, w["temporal"])
@@ -398,9 +423,18 @@ def weighted_wavelet_loss(
             wc, total = _weighted_coeffs(c, w, None)
             out = haar2d_inverse(wc)
         out = out.pow(2)
+        # A positive LL weight guarantees nonzero total for the built-in gates. Only inspect the
+        # dynamic total when LL can go away or a caller supplies its own gate.
+        if ll_weight < torch.finfo(e.dtype).tiny or callable(hf_sigma_gate):
+            message = f"effective wavelet band weight sum is zero for input shape {tuple(e.shape)}"
+            positive_total = (total > 0).all()
+            if torch.compiler.is_compiling():
+                torch._assert_async(positive_total, message)
+            elif not positive_total:
+                raise ValueError(message)
         if normalize_energy:
             n_per_sample = e[0].numel()
-            out = _scale(out, (n_per_sample / total).detach())
+            out = _scale(out, n_per_sample / total)
 
     if m is not None and not mask_pre_dwt:
         out = out * m

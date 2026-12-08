@@ -22,6 +22,7 @@ import copy
 import json
 import os
 import sys
+from pathlib import Path
 from typing import Dict, List, Tuple
 
 import yaml
@@ -66,8 +67,8 @@ def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default=os.path.join(REPO, "config", "examples", "rl008_wavelet_shootout"))
     ap.add_argument("--dataset-root", default="../datasets/rl008_subject_bg0",
-                    help="folder of images + .txt captions + mask_path masks (bg=0 subject masks)")
-    ap.add_argument("--mask-root", default=None, help="mask folder; default <dataset-root>/masks")
+                    help="folder of training images and .txt captions")
+    ap.add_argument("--mask-root", default=None, help="separate folder of bg=0 masks; default <dataset-root>_masks")
     ap.add_argument("--moss-model", default="../models/MOSS-Image-Base",
                     help="MOSS-Image Base checkpoint folder or hub id")
     ap.add_argument("--sdxl-model", default="../models/sdxl_base_1024.safetensors")
@@ -80,14 +81,26 @@ def parse_args(argv=None):
     return ap.parse_args(argv)
 
 
+def check_dataset_roots(folder_path: str, mask_path: str) -> None:
+    if not folder_path or not mask_path:
+        raise ValueError("shootout datasets require folder_path and mask_path")
+    images = Path(folder_path).resolve()
+    masks = Path(mask_path).resolve()
+    if images == masks or images in masks.parents or masks in images.parents:
+        raise ValueError("folder_path and mask_path overlap; use separate image and mask directories")
+
+
 def dataset_block(args) -> dict:
-    mask_root = args.mask_root or _posix(os.path.join(args.dataset_root, "masks"))
+    mask_root = args.mask_root or (os.path.normpath(args.dataset_root) + "_masks")
+    check_dataset_roots(args.dataset_root, mask_root)
     return {
         "folder_path": _posix(args.dataset_root),
         "mask_path": _posix(mask_root),
         "mask_min_value": 0.0,  # bg = 0: masked-out pixels carry no loss at all
         "caption_ext": "txt",
         "caption_dropout_rate": 0.05,
+        "num_workers": 0,
+        "batch_load_threads": 1,
         "shuffle_tokens": False,
         "cache_latents_to_disk": True,
         "resolution": [1024],
@@ -213,9 +226,10 @@ def build(args) -> List[Tuple[str, dict]]:
 
 
 def write_pack(args) -> List[str]:
+    configs = build(args)
     os.makedirs(args.out, exist_ok=True)
     paths = []
-    for filename, cfg in build(args):
+    for filename, cfg in configs:
         family, arm = filename[:-5].split("_arm", 1)
         arm = "arm" + arm
         path = os.path.join(args.out, filename)
@@ -243,6 +257,8 @@ def verify(path: str) -> Dict[str, object]:
     os.environ["AITK_STRICT_CONFIG"] = "1"
     raw = get_config(path)
     process = raw["config"]["process"][0]
+    for dataset in process["datasets"]:
+        check_dataset_roots(dataset.get("folder_path"), dataset.get("mask_path"))
     messages = check_train_process(_Process(process), log=lambda *_: None)
     train = cm.TrainConfig(**process["train"])
     model = cm.ModelConfig(**process["model"])
@@ -266,13 +282,21 @@ def verify(path: str) -> Dict[str, object]:
 
 
 def parity_lock_check(paths: List[str]) -> List[str]:
-    """Within a family, every key outside train.loss_type / train.wavelet_* / config.name must be identical."""
+    """Require serial dataset loading and identical non-loss settings within each family."""
+    if not paths:
+        return ["no shootout YAML files found"]
     problems = []
     by_family: Dict[str, List[Tuple[str, dict]]] = {}
     for p in paths:
         fam = os.path.basename(p).split("_arm")[0]
         with open(p, encoding="utf-8") as f:
-            by_family.setdefault(fam, []).append((p, yaml.safe_load(f)))
+            cfg = yaml.safe_load(f)
+        by_family.setdefault(fam, []).append((p, cfg))
+        for index, dataset in enumerate(cfg["config"]["process"][0]["datasets"]):
+            for key, expected in (("num_workers", 0), ("batch_load_threads", 1)):
+                actual = dataset.get(key)
+                if type(actual) is not int or actual != expected:
+                    problems.append(f"{os.path.basename(p)}: datasets[{index}].{key} must be {expected}")
     for fam, items in by_family.items():
         def strip(cfg):
             c = copy.deepcopy(cfg)
@@ -292,9 +316,16 @@ def parity_lock_check(paths: List[str]) -> List[str]:
 def main(argv=None) -> int:
     args = parse_args(argv)
     if args.verify_only:
-        paths = sorted(os.path.join(args.out, f) for f in os.listdir(args.out) if f.endswith(".yaml"))
+        paths = sorted(str(p) for p in Path(args.out).glob("*.yaml") if p.is_file())
     else:
-        paths = write_pack(args)
+        try:
+            paths = write_pack(args)
+        except ValueError as exc:
+            print(f"FAIL  {exc}")
+            return 1
+    if not paths:
+        print(f"FAIL  no shootout YAML files found in {args.out}")
+        return 1
     results = []
     failures = 0
     for p in paths:
@@ -315,7 +346,8 @@ def main(argv=None) -> int:
         "families": {k: v[0] for k, v in FAMILIES.items() if k in args.families},
         "steps": args.steps, "seed": args.seed,
         "verification": "get_config + AITK_STRICT_CONFIG=1 check_train_process + TrainConfig/ModelConfig/SaveConfig/"
-                        "DatasetConfig/NetworkConfig/SampleConfig + validate_configs + parity lock",
+                        "DatasetConfig/NetworkConfig/SampleConfig + validate_configs + disjoint dataset/mask roots"
+                        " + serial loader parity lock",
         "results": results,
         "parity_lock_problems": lock,
         "all_passed": failures == 0 and not lock,

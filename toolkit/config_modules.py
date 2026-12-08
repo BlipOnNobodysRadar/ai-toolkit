@@ -606,6 +606,10 @@ class TrainConfig:
                 raise ValueError(f'train.wavelet_levels must be an integer >= 1, got {self.wavelet_levels!r}')
             for _name in ('wavelet_ll_weight', 'wavelet_lh_weight', 'wavelet_hl_weight', 'wavelet_hh_weight'):
                 _num(_name, getattr(self, _name))
+            if not any((self.wavelet_ll_weight, self.wavelet_lh_weight, self.wavelet_hl_weight, self.wavelet_hh_weight)):
+                raise ValueError('weighted_wavelet requires a positive sum of spatial band weights')
+            if self.loss_target in ('source', 'unaugmented'):
+                raise ValueError(f"weighted_wavelet is incompatible with loss_target={self.loss_target!r}")
             _num('wavelet_level_decay', self.wavelet_level_decay, 0.0, 1.0)
             _num('wavelet_temporal_weight', self.wavelet_temporal_weight, allow_none=True)
             _num('wavelet_hf_sigma_gate_power', self.wavelet_hf_sigma_gate_power, allow_none=True)
@@ -639,6 +643,8 @@ class TrainConfig:
         self.training_extras = kwargs.get('training_extras', None)
         if self.training_extras is not None and not isinstance(self.training_extras, dict):
             raise ValueError('training_extras must be a mapping')
+        if self.loss_type == 'weighted_wavelet' and self.training_extras is not None:
+            raise ValueError('weighted_wavelet is incompatible with the training_extras loss override')
         
         # do the loss on a timestep to 0 prediction
         self.t0_loss_target = kwargs.get('t0_loss_target', False)

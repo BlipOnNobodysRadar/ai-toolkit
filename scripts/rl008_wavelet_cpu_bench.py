@@ -227,11 +227,29 @@ def psnr(mse: float, peak: float) -> float:
     return 10.0 * math.log10(peak * peak / max(mse, 1e-12))
 
 
+def haar_support_counts(mask: torch.Tensor, levels: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Count LL and detail coefficients whose Haar support intersects the subject."""
+    support = (mask > 0).float()
+    detail_count = support.new_zeros((), dtype=torch.long)
+    for _ in range(levels):
+        height, width = support.shape[-2:]
+        if height == width == 1:
+            break
+        support = F.max_pool2d(support, kernel_size=2, stride=2, ceil_mode=True)
+        # Odd trailing rows and columns pass through only into the low band on their axis.
+        detail_count += support[..., :, :width // 2].sum(dtype=torch.long)
+        detail_count += support[..., :height // 2, :].sum(dtype=torch.long)
+        detail_count += support[..., :height // 2, :width // 2].sum(dtype=torch.long)
+    return support.sum(dtype=torch.long), detail_count
+
+
 @torch.no_grad()
 def evaluate(model: Denoiser, x0: torch.Tensor, mask: torch.Tensor, edges: torch.Tensor, eval_gen_seed: int
              ) -> Dict[str, Dict[str, float]]:
     """PSNR inside the subject mask per band and noise level. peak = range of the clean subject pixels."""
     peak = float((x0[mask.expand_as(x0) > 0].max() - x0[mask.expand_as(x0) > 0].min()).item())
+    m = mask.expand_as(x0)
+    low_n, hf_n = haar_support_counts(m, 2)
     out = {}
     for s in EVAL_SIGMAS:
         gen = torch.Generator().manual_seed(eval_gen_seed)
@@ -240,13 +258,11 @@ def evaluate(model: Denoiser, x0: torch.Tensor, mask: torch.Tensor, edges: torch
         v_hat = model(x_t, sigma)
         x0_hat = x_t - sigma.view(-1, 1, 1, 1) * v_hat
         err = (x0_hat - x0) * mask
-        m = mask.expand_as(err)
         all_mse = (err.pow(2).sum() / m.sum()).item()
         c = haar2d_forward(err, 2)
-        low_mse = (c.ll.pow(2).sum() / (haar2d_forward(m, 2).ll > 0).sum().clamp_min(1)).item()
+        low_mse = (c.ll.pow(2).sum() / low_n.clamp_min(1)).item()
         hf_sum = sum(t.pow(2).sum() for d in c.details for t in d)
-        hf_n = sum((t.abs() > 0).sum() for d in haar2d_forward(m, 2).details for t in d).clamp_min(1)
-        high_mse = (hf_sum / hf_n).item()
+        high_mse = (hf_sum / hf_n.clamp_min(1)).item()
         e = edges.expand_as(err)
         edge_mse = ((err * e).pow(2).sum() / e.sum().clamp_min(1)).item()
         out[f"{s:.1f}"] = {"low": psnr(low_mse, peak), "high": psnr(high_mse, peak), "edge": psnr(edge_mse, peak),
@@ -721,8 +737,9 @@ taken/requested (a 1x1 low band stops the recursion).</p>
 <div class="card">
 <p>Held-out PSNR inside the subject mask, averaged over noise levels {', '.join(f'{s:.1f}' for s in EVAL_SIGMAS)} and
 {len(rest['seeds'])} seeds, shown as the change against the MSE arm trained on the identical stream of images, noise and
-sigmas. Error bars: standard deviation of the per-seed difference. Bands: level-2 LL coefficients (low), all detail
-coefficients (high), pixels within 1 px of a strong clean-image gradient (edge), every subject pixel (all).</p>
+sigmas. Error bars show the standard deviation of the per-seed difference. For low and high PSNR, the denominator counts
+level-2 LL and detail coefficients, respectively, whose Haar support intersects the subject. Edge PSNR uses pixels
+within 1 px of a strong clean-image gradient. Overall PSNR uses every subject pixel.</p>
 {legend_html(wave_labels)}
 {chart_delta}
 <p>Read it plainly: the Parseval control should sit at zero on every band (it is the same objective as MSE, so any

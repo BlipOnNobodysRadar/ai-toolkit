@@ -12,7 +12,7 @@
   },
   "steps": 900,
   "seed": 20261207,
-  "verification": "get_config + AITK_STRICT_CONFIG=1 check_train_process + TrainConfig/ModelConfig/SaveConfig/DatasetConfig/NetworkConfig/SampleConfig + validate_configs + parity lock",
+  "verification": "get_config + AITK_STRICT_CONFIG=1 check_train_process + TrainConfig/ModelConfig/SaveConfig/DatasetConfig/NetworkConfig/SampleConfig + validate_configs + disjoint dataset/mask roots + serial loader parity lock",
   "results": [
     {
       "file": "moss_base_1024_arm0_mse.yaml",
