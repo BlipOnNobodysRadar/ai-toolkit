@@ -580,7 +580,40 @@ class TrainConfig:
         self.correct_pred_norm = kwargs.get('correct_pred_norm', False)
         self.correct_pred_norm_multiplier = kwargs.get('correct_pred_norm_multiplier', 1.0)
 
-        self.loss_type = kwargs.get('loss_type', 'mse') # mse, mae, wavelet, band, pixelspace, mean_flow, pseudo_huber
+        self.loss_type = kwargs.get('loss_type', 'mse') # mse, mae, wavelet, weighted_wavelet, band, pixelspace, mean_flow, pseudo_huber
+        # loss_type weighted_wavelet: multi-level orthonormal Haar subband weights on the residual
+        # (toolkit/util/wavelet_loss.py). Read for every job so the config key check knows them; they act only when
+        # loss_type == 'weighted_wavelet'. LH = low along H / high along W, HL the opposite, HH both; level 1 is finest.
+        self.wavelet_levels = kwargs.get('wavelet_levels', 2)
+        self.wavelet_ll_weight = kwargs.get('wavelet_ll_weight', 1.0)
+        self.wavelet_lh_weight = kwargs.get('wavelet_lh_weight', 1.5)
+        self.wavelet_hl_weight = kwargs.get('wavelet_hl_weight', 1.5)
+        self.wavelet_hh_weight = kwargs.get('wavelet_hh_weight', 2.0)
+        self.wavelet_level_decay = kwargs.get('wavelet_level_decay', 1.0)  # boost above 1.0 decays by this per level
+        self.wavelet_temporal_weight = kwargs.get('wavelet_temporal_weight', None)  # video only: extra weight on temporal HF
+        self.wavelet_normalize_energy = kwargs.get('wavelet_normalize_energy', True)  # white-noise residual keeps MSE scale
+        self.wavelet_mask_pre_dwt = kwargs.get('wavelet_mask_pre_dwt', True)  # sqrt(mask) before the transform
+        self.wavelet_hf_sigma_gate_power = kwargs.get('wavelet_hf_sigma_gate_power', None)  # HF boost * (1 - sigma)^p
+        if self.loss_type == 'weighted_wavelet':
+            def _num(name, value, low=0.0, high=None, allow_none=False):
+                if value is None and allow_none:
+                    return
+                if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+                        or value < low or (high is not None and value > high)):
+                    span = f"in [{low}, {high}]" if high is not None else f">= {low}"
+                    raise ValueError(f'train.{name} must be a finite number {span}, got {value!r}')
+            if isinstance(self.wavelet_levels, bool) or not isinstance(self.wavelet_levels, int) or self.wavelet_levels < 1:
+                raise ValueError(f'train.wavelet_levels must be an integer >= 1, got {self.wavelet_levels!r}')
+            for _name in ('wavelet_ll_weight', 'wavelet_lh_weight', 'wavelet_hl_weight', 'wavelet_hh_weight'):
+                _num(_name, getattr(self, _name))
+            _num('wavelet_level_decay', self.wavelet_level_decay, 0.0, 1.0)
+            _num('wavelet_temporal_weight', self.wavelet_temporal_weight, allow_none=True)
+            _num('wavelet_hf_sigma_gate_power', self.wavelet_hf_sigma_gate_power, allow_none=True)
+            if self.wavelet_hf_sigma_gate_power is not None and self.wavelet_hf_sigma_gate_power <= 0:
+                raise ValueError('train.wavelet_hf_sigma_gate_power must be > 0 (or null to disable the gate)')
+            for _name in ('wavelet_normalize_energy', 'wavelet_mask_pre_dwt'):
+                if not isinstance(getattr(self, _name), bool):
+                    raise ValueError(f'train.{_name} must be true or false, got {getattr(self, _name)!r}')
         self.dpo_feedback = kwargs.get('dpo_feedback')
         if self.dpo_feedback is not None:
             if not isinstance(self.dpo_feedback, dict) or self.dpo_feedback.keys() - {'every', 'start_after'}:

@@ -1,0 +1,73 @@
+# RL-008 weighted Haar wavelet loss shootout: family sdxl_1024, arm0_mse.
+# Parity-locked: the four arms of a family differ only in train.loss_type and train.wavelet_* (see
+# docs/RL008_WEIGHTED_WAVELET.md). Placeholder paths are relative; regenerate with real roots via
+# scripts/generate_rl008_wavelet_configs.py --out ... --dataset-root ... --moss-model ... --sdxl-model ...
+# Baseline: plain elementwise MSE on the residual.
+job: extension
+config:
+  name: rl008_sdxl_1024_arm0_mse
+  process:
+  - type: sd_trainer
+    training_folder: ../runs/rl008_wavelet_shootout
+    training_seed: 20261207
+    device: cuda:0
+    network:
+      type: lora
+      linear: 32
+      linear_alpha: 16
+      dropout: null
+    save:
+      dtype: float16
+      save_every: 300
+      max_step_saves_to_keep: 4
+    datasets:
+    - folder_path: ../datasets/rl008_subject_bg0
+      mask_path: ../datasets/rl008_subject_bg0/masks
+      mask_min_value: 0.0
+      caption_ext: txt
+      caption_dropout_rate: 0.05
+      shuffle_tokens: false
+      cache_latents_to_disk: true
+      resolution:
+      - 1024
+    train:
+      batch_size: 4
+      steps: 900
+      gradient_accumulation: 1
+      train_unet: true
+      train_text_encoder: false
+      cache_text_embeddings: true
+      gradient_checkpointing: true
+      noise_scheduler: ddim
+      min_snr_gamma: 5.0
+      noise_offset: 0.03
+      optimizer: adamw8bit
+      lr: 0.0001
+      lr_scheduler: cosine
+      dtype: bf16
+      reseed_per_step: true
+      mask_resize_mode: area
+      disable_sampling: false
+      skip_first_sample: true
+      loss_type: mse
+    model:
+      name_or_path: ../models/sdxl_base_1024.safetensors
+      arch: sdxl
+      is_xl: true
+      is_v_pred: false
+    sample:
+      sampler: ddim
+      sample_every: 300
+      width: 1024
+      height: 1024
+      prompts:
+      - a studio portrait of the subject, sharp focus, fine fabric texture, soft key light
+      - the subject standing in a sunlit field, crisp edges, detailed foliage
+      neg: low quality, blurry, watermark
+      seed: 42
+      walk_seed: false
+      guidance_scale: 6.0
+      sample_steps: 28
+meta:
+  name: '[name]'
+  version: '1.0'

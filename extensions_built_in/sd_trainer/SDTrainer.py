@@ -39,6 +39,7 @@ import math
 from toolkit.train_tools import precondition_model_outputs_flow_match
 from toolkit.models.diffusion_feature_extraction import DiffusionFeatureExtractor, load_dfe
 from toolkit.util.losses import wavelet_loss, stepped_loss, band_loss
+from toolkit.util.wavelet_loss import weighted_wavelet_loss_from_config, sigma_from_timesteps
 import torch.nn.functional as F
 from toolkit.unloader import unload_text_encoder
 from PIL import Image
@@ -667,6 +668,7 @@ class SDTrainer(BaseSDTrainProcess):
 
         prior_mask_multiplier = None
         target_mask_multiplier = None
+        mask_applied_in_loss = False  # set by losses that fold mask_multiplier in themselves (weighted_wavelet)
         dtype = get_torch_dtype(self.train_config.dtype)
 
         # joint audio models return a DTO: video pred as the tensor, the audio
@@ -1045,6 +1047,11 @@ class SDTrainer(BaseSDTrainProcess):
                 loss = torch.nn.functional.l1_loss(pred.float(), target.float(), reduction="none")
             elif self.train_config.loss_type == "wavelet":
                 loss = wavelet_loss(pred, batch.latents, noise)
+            elif self.train_config.loss_type == "weighted_wavelet":
+                # multi-level orthonormal Haar subband weights on pred - target (any prediction type), elementwise in
+                # pred's shape. With wavelet_mask_pre_dwt the subject mask enters as sqrt(mask) before the transform so
+                # masked-out pixels add nothing to any band; the mask block below then skips its own multiply.
+                loss, mask_applied_in_loss = self._weighted_wavelet_loss(pred, target, timesteps, mask_multiplier)
             elif self.train_config.loss_type == "band":
                 # per-sample frequency-weighted MSE: bands the noise has buried at this t drop out
                 loss = band_loss(pred, target, batch.latents, noise, timesteps, self.sd.is_flow_matching, self.sd.noise_scheduler)
@@ -1118,7 +1125,8 @@ class SDTrainer(BaseSDTrainProcess):
                     mm = torch.nn.functional.interpolate(
                         mm.float(), size=loss.shape[-2:], mode='area'
                     ).to(dtype=loss.dtype, device=loss.device)
-            loss = loss * mm
+            if not mask_applied_in_loss:
+                loss = loss * mm
         except Exception as e:
             # todo handle mask with video models
             print("Could not apply mask multiplier to loss")
@@ -1225,6 +1233,26 @@ class SDTrainer(BaseSDTrainProcess):
 
     def preprocess_batch(self, batch: 'DataLoaderBatchDTO'):
         return batch
+
+    def _weighted_wavelet_loss(self, pred, target, timesteps, mask_multiplier):
+        """loss_type weighted_wavelet (toolkit/util/wavelet_loss.py). Returns the elementwise loss in pred's shape and
+        whether mask_multiplier has already been folded into it (sqrt(mask) before the transform), in which case the
+        caller must not multiply the mask again. train_turbo reshapes the mask itself, so it keeps the post-multiply."""
+        cfg = self.train_config
+        mask = mask_multiplier if isinstance(mask_multiplier, torch.Tensor) else None
+        pre_dwt = bool(cfg.wavelet_mask_pre_dwt) and mask is not None and not cfg.train_turbo
+        sigma = None
+        if cfg.wavelet_hf_sigma_gate_power is not None:
+            sigma = sigma_from_timesteps(timesteps, bool(getattr(self.sd, 'is_flow_matching', False)),
+                                         getattr(self.sd, 'noise_scheduler', None)).to(pred.device)
+        loss, stats = weighted_wavelet_loss_from_config(
+            pred, target, cfg, mask=mask if pre_dwt else None, sigma=sigma, mask_pre_dwt=True, return_stats=True)
+        # per-band residual RMS of the (masked) residual before weighting: is the HF boost acting on anything?
+        self.additional_logs['loss/wavelet_ll'] = stats['ll_rms']
+        self.additional_logs['loss/wavelet_hf'] = stats['hf_rms']
+        if 'temporal_hf_rms' in stats:
+            self.additional_logs['loss/wavelet_temporal_hf'] = stats['temporal_hf_rms']
+        return loss, pre_dwt
 
     def get_guided_loss(
             self,
