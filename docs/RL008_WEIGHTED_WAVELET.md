@@ -141,3 +141,35 @@ sizes on real latents are what the shootout pack is for.
 * The temporal transform is one level. Longer temporal structure (slow drift over many frames) stays in the low-pass half.
 * Mask values above 1 are allowed (the trainer's normalised multipliers); negative values are clamped to 0 before the
   square root.
+
+## Results of the committed CPU run (2026-12-07)
+
+`docs/rl008/rl008_wavelet_cpu_report.html` (self-contained) and `docs/rl008/rl008_wavelet_cpu_results.json`.
+3 seeds x 4 arms x 500 LoRA steps (rank 8), base pretrained 300 steps on smooth images, 64x64x4 images, batch 8,
+32 held-out images, 277 s on a 20-thread desktop CPU, PyTorch 2.13, no CUDA device visible.
+
+Held-out PSNR change against the MSE arm (dB, mean +- std of the per-seed difference), averaged over sigma 0.2 / 0.5 / 0.8:
+
+| arm | low band (LL2) | detail bands (HF) | edge band | all pixels |
+|---|---|---|---|---|
+| Parseval control `1/1/1/1` | 0.00 +- 0.00 | 0.00 +- 0.00 | 0.00 +- 0.00 | 0.00 +- 0.00 |
+| HF boost `1/1.5/1.5/2.0` | -0.13 +- 0.03 | +0.21 +- 0.04 | +0.05 +- 0.06 | +0.12 +- 0.04 |
+| HF boost, sigma-gated `p = 1` | -0.10 +- 0.03 | +0.12 +- 0.06 | +0.03 +- 0.02 | +0.07 +- 0.05 |
+
+Per noise level, HF boost: sigma 0.2 detail +0.31 +- 0.13 / low -0.20 +- 0.15; sigma 0.5 detail +0.27 +- 0.10, edge
++0.21 +- 0.14, low -0.00 +- 0.03; sigma 0.8 detail +0.04 +- 0.01, all -0.06 +- 0.03. The gated arm at sigma 0.8 sits at
+-0.01 +- 0.03 overall: the gate removes most of the high-noise cost and, in this toy, most of the gain with it.
+Absolute PSNR of the MSE arm: low 22.76 / detail 20.91 / edge 26.37 / all 28.21 dB; the frozen base without an adapter:
+18.76 / 17.84 / 22.10 / 24.68.
+
+* The control arm matched the MSE arm to the last digit in every seed and band: the objective is bit-identical, so on
+  an identical data stream the whole optimisation trajectory is too. That is the parity the shootout relies on.
+* The boost trades about 0.1 dB in the low band for about 0.2 dB in the detail bands, consistently across the three
+  seeds (std 0.03-0.06 dB). Small, synthetic, and no statement about real latents; the pack is the real test.
+* Transform verification: 36 shape/level/dtype cases; worst Parseval relative error 2.2e-7; roundtrip max abs error
+  7.2e-7 (float32) / 1.8e-15 (float64); neutral weights through the transform vs MSE 3.8e-7 relative (float32) /
+  1.7e-15 (float64); the neutral fast path bit-identical in all 36.
+* Leakage with +-1e4 spikes on 10 % of background pixels: sqrt-mask before the DWT, background share of loss 0,
+  of gradient norm 0, foreground gradient change 0. Mask after the DWT: background share of loss 1.0, of gradient norm
+  8.4e-2, foreground gradient 270x off its clean value. Legacy half-res loss with an area-downsampled mask: background
+  share of loss 1.0, of gradient norm 1.0, max |grad| on a background pixel 4.8e4.
