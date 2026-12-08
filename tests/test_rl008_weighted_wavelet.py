@@ -623,6 +623,14 @@ def test_boosted_wavelet_masks_dopsd_bleed_with_nonzero_primary_loss():
     assert loss.item() > 0 and pred.grad[..., 0, 0].item() > 0
     assert torch.count_nonzero(pred.grad[mask == 0]).item() == 0
 
+    # Excluded pixel spike (0 -> 10000) must not perturb bleed_scale or foreground gradient
+    p0 = torch.tensor([[[[1.0, 0.0], [0.0, 0.0]]]], requires_grad=True)
+    p1 = torch.tensor([[[[1.0, 10000.0], [0.0, 0.0]]]], requires_grad=True)
+    g0, = torch.autograd.grad(_calculate_loss(trainer, p0, mask, torch.zeros_like(p0)), p0)
+    g1, = torch.autograd.grad(_calculate_loss(trainer, p1, mask, torch.zeros_like(p1)), p1)
+    assert g0[..., 0, 0].item() == pytest.approx(g1[..., 0, 0].item(), rel=1e-6, abs=1e-6)
+    assert g1[..., 0, 1].item() == 0.0
+
 
 @pytest.mark.parametrize("model_name", ["wan", "ltx"])
 def test_weighted_wavelet_combines_subject_and_model_masks_before_temporal_haar(model_name):
@@ -644,18 +652,35 @@ def test_weighted_wavelet_combines_subject_and_model_masks_before_temporal_haar(
         assert torch.count_nonzero(pred.grad).item() == 0
         assert trainer.sd._i2v_loss_mask is None
 
+    # Inverted mask prior must also respect the consumed model mask on conditioned frames
+    trainer_prior = _make_trainer("weighted_wavelet", wavelet_temporal_weight=4.0, inverted_mask_prior=True)
+    trainer_prior.sd.take_loss_mask = model.take_loss_mask.__get__(trainer_prior.sd)
+    trainer_prior.sd.scale_loss = model.scale_loss.__get__(trainer_prior.sd)
+    trainer_prior.sd._i2v_loss_mask = model_mask
+    pred_prior = torch.tensor([1.0, 0.0]).view_as(model_mask).requires_grad_()
+    zero_prior = torch.zeros_like(model_mask)
+    loss_prior = trainer_prior.calculate_loss(
+        noise_pred=pred_prior, noise=zero_prior, noisy_latents=zero_prior, timesteps=torch.tensor([500.0]),
+        batch=_make_batch(zero_prior), mask_multiplier=zero_prior,
+        prior_pred=zero_prior, prior_mask_multiplier=torch.ones_like(model_mask),
+    )
+    assert loss_prior.item() == 0.0
+    loss_prior.backward()
+    assert torch.count_nonzero(pred_prior.grad).item() == 0
+
     trainer.sd._i2v_loss_mask = model_mask
     pred = torch.tensor([0.0, 1.0]).view_as(model_mask)
     # Normalized so a retained unit residual in one of two frames has unit loss.
     assert _calculate_loss(trainer, pred).item() == pytest.approx(1.0)
 
 
-def test_weighted_wavelet_turbo_masks_before_spatial_haar():
+@pytest.mark.parametrize("latent_channels", [4, 16])
+def test_weighted_wavelet_turbo_masks_before_spatial_haar(latent_channels):
     trainer = _make_trainer("weighted_wavelet", train_turbo=True)
     trainer.process_output_for_turbo = lambda pred, *_: (pred[:, :3], torch.zeros_like(pred[:, :3]))
-    pred = torch.tensor([0.0, 2.0]).view(1, 1, 1, 2).repeat(1, 4, 1, 1).requires_grad_()
+    pred = torch.tensor([0.0, 2.0]).view(1, 1, 1, 2).repeat(1, latent_channels, 1, 1).requires_grad_()
     latent_mask = torch.zeros_like(pred)
-    latent_mask[:, 3, :, 0] = 1.0
+    latent_mask[:, 3:, :, 0] = 1.0
     loss = _calculate_loss(trainer, pred, latent_mask)
     assert loss.item() == 0.0
     loss.backward()

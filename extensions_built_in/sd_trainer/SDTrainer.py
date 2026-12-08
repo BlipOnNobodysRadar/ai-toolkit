@@ -678,6 +678,7 @@ class SDTrainer(BaseSDTrainProcess):
         prior_mask_multiplier = None
         target_mask_multiplier = None
         mask_applied_in_loss = False  # set by losses that fold mask_multiplier in themselves (weighted_wavelet)
+        wavelet_model_mask = None
         dtype = get_torch_dtype(self.train_config.dtype)
 
         # joint audio models return a DTO: video pred as the tensor, the audio
@@ -1057,7 +1058,7 @@ class SDTrainer(BaseSDTrainProcess):
             elif self.train_config.loss_type == "wavelet":
                 loss = wavelet_loss(pred, batch.latents, noise)
             elif weighted_wavelet:
-                mm = self._prepare_wavelet_mask(pred, mask_multiplier)
+                mm, wavelet_model_mask = self._prepare_wavelet_mask(pred, mask_multiplier)
                 cfg = self.train_config
                 mask_applied_in_loss = cfg.wavelet_mask_pre_dwt
                 if dopsd_normal_target is not None and wavelet_weights_are_neutral(
@@ -1111,12 +1112,12 @@ class SDTrainer(BaseSDTrainProcess):
                 bleed_loss = torch.nn.functional.l1_loss(pred.float(), dopsd_normal_target.float(), reduction="none")
             else:
                 bleed_loss = torch.nn.functional.mse_loss(pred.float(), dopsd_normal_target.float(), reduction="none")
+            if mask_applied_in_loss:
+                bleed_loss = bleed_loss * mm
             # scale normal loss to the dopsd loss magnitude, then apply bleed strength
             with torch.no_grad():
                 bleed_scale = loss.detach().mean() / bleed_loss.detach().mean().clamp(min=1e-8)
             bleed_strength = float(getattr(self.sd, 'dopsd_bleed_strength', 1.0))
-            if mask_applied_in_loss:
-                bleed_loss = bleed_loss * mm
             loss = loss + bleed_loss * bleed_scale * bleed_strength
 
         if self.train_config.do_prior_divergence and prior_pred is not None:
@@ -1166,6 +1167,8 @@ class SDTrainer(BaseSDTrainProcess):
                 prior_loss = torch.nn.functional.mse_loss(pred.float(), prior_pred.float(), reduction="none")
 
             prior_loss = prior_loss * prior_mask_multiplier * self.train_config.inverted_mask_prior_multiplier
+            if wavelet_model_mask is not None:
+                prior_loss = prior_loss * wavelet_model_mask
             if not torch.isfinite(prior_loss).all():
                 print_acc("Prior loss is nan")
                 prior_loss = None
@@ -1263,6 +1266,8 @@ class SDTrainer(BaseSDTrainProcess):
             if self.train_config.train_turbo:
                 if mask_multiplier.shape[1] not in (1, pred.shape[1]):
                     mask_multiplier = mask_multiplier[:, 3:, :, :]
+                    if mask_multiplier.shape[1] not in (1, pred.shape[1]):
+                        mask_multiplier = mask_multiplier.mean(dim=1, keepdim=True)
                 mask_multiplier = torch.nn.functional.interpolate(
                     mask_multiplier, size=pred.shape[-2:], mode='nearest')
             mask = align_wavelet_mask(mask_multiplier, pred)
@@ -1271,13 +1276,15 @@ class SDTrainer(BaseSDTrainProcess):
 
         # Consume the model mask before scale_loss so it is applied once. Normalize it the same
         # way the model does for elementwise losses, before combining it with the subject mask.
+        norm_model_mask = None
         take_loss_mask = getattr(self.sd, 'take_loss_mask', None)
         if self.train_config.wavelet_mask_pre_dwt and take_loss_mask is not None:
             model_mask = take_loss_mask()
             if model_mask is not None:
                 model_mask = align_wavelet_mask(model_mask, pred)
-                mask = mask * (model_mask / model_mask.mean().clamp_min(1e-8))
-        return mask
+                norm_model_mask = model_mask / model_mask.mean().clamp_min(1e-8)
+                mask = mask * norm_model_mask
+        return mask, norm_model_mask
 
     def _weighted_wavelet_loss(self, pred, target, timesteps, mask):
         """Elementwise weighted Haar loss, with the optional mask folded in before the transform."""
