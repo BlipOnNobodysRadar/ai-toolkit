@@ -1,0 +1,251 @@
+{
+  "steps": 1200,
+  "batch_size": 4,
+  "seed": 101,
+  "styles": [
+    "rl10_animecel",
+    "rl10_inkcomic",
+    "rl10_isocut",
+    "rl10_miniature",
+    "rl10_oilpaint",
+    "rl10_watercolor"
+  ],
+  "flat_num_repeats": {
+    "rl10_animecel": 1,
+    "rl10_inkcomic": 1,
+    "rl10_isocut": 1,
+    "rl10_miniature": 1,
+    "rl10_oilpaint": 1,
+    "rl10_watercolor": 1
+  },
+  "arms": [
+    {
+      "index": "0",
+      "arm": "flat_uniform",
+      "config": "arm0_flat_uniform.yaml",
+      "curriculum": null
+    },
+    {
+      "index": "1",
+      "arm": "easy_to_hard",
+      "config": "arm1_easy_to_hard.yaml",
+      "curriculum": {
+        "enabled": true,
+        "renormalize_weights": true,
+        "log_every": 25,
+        "seed": 101,
+        "mode": "step_weights",
+        "transition": "step",
+        "stages": [
+          {
+            "label": "clean_anchor",
+            "until_fraction": 0.25,
+            "weights": {
+              "rl10_animecel": 1.0,
+              "rl10_inkcomic": 1.0
+            }
+          },
+          {
+            "label": "full_mix",
+            "until_fraction": 1.0,
+            "weights": {
+              "rl10_animecel": 1.0,
+              "rl10_inkcomic": 1.0,
+              "rl10_isocut": 1.0,
+              "rl10_miniature": 1.0,
+              "rl10_oilpaint": 1.0,
+              "rl10_watercolor": 1.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "index": "2",
+      "arm": "broad_to_hero",
+      "config": "arm2_broad_to_hero.yaml",
+      "curriculum": {
+        "enabled": true,
+        "renormalize_weights": true,
+        "log_every": 25,
+        "seed": 101,
+        "mode": "step_weights",
+        "transition": "cosine",
+        "stages": [
+          {
+            "label": "broad",
+            "until_fraction": 0.5,
+            "weights": {
+              "rl10_animecel": 1.0,
+              "rl10_inkcomic": 1.0,
+              "rl10_isocut": 1.0,
+              "rl10_miniature": 1.0,
+              "rl10_oilpaint": 1.0,
+              "rl10_watercolor": 1.0
+            }
+          },
+          {
+            "label": "anneal",
+            "until_fraction": 0.9,
+            "weights": {
+              "rl10_animecel": 1.0,
+              "rl10_inkcomic": 1.0,
+              "rl10_isocut": 1.0,
+              "rl10_miniature": 1.0,
+              "rl10_oilpaint": 1.0,
+              "rl10_watercolor": 1.0
+            }
+          },
+          {
+            "label": "hero_polish",
+            "until_fraction": 1.0,
+            "weights": {
+              "rl10_animecel": 0.08,
+              "rl10_inkcomic": 0.08,
+              "rl10_miniature": 0.08,
+              "rl10_oilpaint": 0.08,
+              "rl10_watercolor": 0.08,
+              "rl10_isocut": 0.6
+            }
+          }
+        ]
+      }
+    },
+    {
+      "index": "3",
+      "arm": "staged_replay_00",
+      "config": "arm3_staged_replay_00.yaml",
+      "curriculum": {
+        "enabled": true,
+        "renormalize_weights": true,
+        "log_every": 25,
+        "seed": 101,
+        "mode": "staged_replay",
+        "transition": "step",
+        "stages": [
+          {
+            "label": "wave1",
+            "until_fraction": 0.5,
+            "active_datasets": [
+              "rl10_animecel",
+              "rl10_inkcomic",
+              "rl10_oilpaint"
+            ]
+          },
+          {
+            "label": "wave2_replay00",
+            "until_fraction": 1.0,
+            "active_datasets": [
+              "rl10_isocut",
+              "rl10_miniature",
+              "rl10_watercolor"
+            ],
+            "replay_ratio": 0.0
+          }
+        ]
+      }
+    },
+    {
+      "index": "4",
+      "arm": "staged_replay_10",
+      "config": "arm4_staged_replay_10.yaml",
+      "curriculum": {
+        "enabled": true,
+        "renormalize_weights": true,
+        "log_every": 25,
+        "seed": 101,
+        "mode": "staged_replay",
+        "transition": "step",
+        "stages": [
+          {
+            "label": "wave1",
+            "until_fraction": 0.5,
+            "active_datasets": [
+              "rl10_animecel",
+              "rl10_inkcomic",
+              "rl10_oilpaint"
+            ]
+          },
+          {
+            "label": "wave2_replay10",
+            "until_fraction": 1.0,
+            "active_datasets": [
+              "rl10_isocut",
+              "rl10_miniature",
+              "rl10_watercolor"
+            ],
+            "replay_ratio": 0.1
+          }
+        ]
+      }
+    },
+    {
+      "index": "5",
+      "arm": "staged_replay_25",
+      "config": "arm5_staged_replay_25.yaml",
+      "curriculum": {
+        "enabled": true,
+        "renormalize_weights": true,
+        "log_every": 25,
+        "seed": 101,
+        "mode": "staged_replay",
+        "transition": "step",
+        "stages": [
+          {
+            "label": "wave1",
+            "until_fraction": 0.5,
+            "active_datasets": [
+              "rl10_animecel",
+              "rl10_inkcomic",
+              "rl10_oilpaint"
+            ]
+          },
+          {
+            "label": "wave2_replay25",
+            "until_fraction": 1.0,
+            "active_datasets": [
+              "rl10_isocut",
+              "rl10_miniature",
+              "rl10_watercolor"
+            ],
+            "replay_ratio": 0.25
+          }
+        ]
+      }
+    },
+    {
+      "index": "6",
+      "arm": "staged_replay_50",
+      "config": "arm6_staged_replay_50.yaml",
+      "curriculum": {
+        "enabled": true,
+        "renormalize_weights": true,
+        "log_every": 25,
+        "seed": 101,
+        "mode": "staged_replay",
+        "transition": "step",
+        "stages": [
+          {
+            "label": "wave1",
+            "until_fraction": 0.5,
+            "active_datasets": [
+              "rl10_animecel",
+              "rl10_inkcomic",
+              "rl10_oilpaint"
+            ]
+          },
+          {
+            "label": "wave2_replay50",
+            "until_fraction": 1.0,
+            "active_datasets": [
+              "rl10_isocut",
+              "rl10_miniature",
+              "rl10_watercolor"
+            ],
+            "replay_ratio": 0.5
+          }
+        ]
+      }
+    }
+  ]
+}
