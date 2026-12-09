@@ -23,6 +23,7 @@ from toolkit.ip_adapter import IPAdapter
 from toolkit.custom_adapter import CustomAdapter
 from toolkit.memory_management import sync_grad_transfers
 from toolkit.optimizers import pending_grads
+from toolkit import grad_consensus as grad_consensus_mod
 from toolkit.print import print_acc
 from toolkit.prompt_utils import PromptEmbeds, concat_prompt_embeds
 from toolkit.reference_adapter import ReferenceAdapter
@@ -1239,6 +1240,11 @@ class SDTrainer(BaseSDTrainProcess):
             unconditional_embeds: Optional[PromptEmbeds] = None,
             **kwargs
     ):
+        if getattr(self, 'grad_consensus', None) is not None:
+            raise ValueError(
+                "grad_consensus_mode soft_and does not support guided or unconditional-latent loss paths, "
+                "which run their own internal backward calls outside the standard microbatch objective."
+            )
         loss = get_guidance_loss(
             noisy_latents=noisy_latents,
             conditional_embeds=conditional_embeds,
@@ -2326,6 +2332,11 @@ class SDTrainer(BaseSDTrainProcess):
                             timesteps = stepped_timesteps
                 # do a prior pred if we have an unconditional image, we will swap out the giadance later
                 if batch.unconditional_latents is not None or self.do_guided_loss:
+                    if getattr(self, 'grad_consensus', None) is not None:
+                        raise ValueError(
+                            "grad_consensus_mode soft_and does not support guided or unconditional-latent loss paths, "
+                            "which run their own internal backward calls outside the standard microbatch objective."
+                        )
                     # do guided loss
                     loss = self.get_guided_loss(
                         noisy_latents=noisy_latents,
@@ -2446,7 +2457,11 @@ class SDTrainer(BaseSDTrainProcess):
                 # Preserve the historical zero contribution for an invalid raw loss.
                 print_acc("Non-finite training loss; using zero for this microbatch")
                 weighted = torch.zeros_like(weighted).requires_grad_(True)
-            self.accelerator.backward(weighted * accum_scale if accum_scale != 1.0 else weighted)
+            # RL-010 counts exactly this backward as the microbatch's vote: torch.autograd.grad diagnostics run before
+            # it (GradNorm loss weighting) fire the same parameter hooks and must not. The RL-003 penalty gradient is
+            # added once per optimizer step in hook_train_loop, after the window's data backward.
+            with grad_consensus_mod.capture_scope(getattr(self, 'grad_consensus', None)):
+                self.accelerator.backward(weighted * accum_scale if accum_scale != 1.0 else weighted)
         return weighted
 
     def hook_train_loop(self, batch: Union[DataLoaderBatchDTO, List[DataLoaderBatchDTO]]):
@@ -2493,8 +2508,25 @@ class SDTrainer(BaseSDTrainProcess):
             dpo_window = getattr(self, '_dpo_metric_totals', None) is not None
             label = 'DPO gradient' if dpo_window else 'training gradient'
             pending_grads.materialize(self.optimizer)
+            consensus = getattr(self, 'grad_consensus', None)
+            if consensus is not None:
+                # RL-010 soft AND-mask on the window's accumulated gradient. Multiplicative, so before unscale_ equals
+                # after it, and an overflowed (inf/nan) window stays non-finite for the scaler to skip below.
+                mean_agreement = consensus.apply()
+                if mean_agreement is not None:
+                    self.additional_logs['grad/consensus_mean'] = mean_agreement
             scaler = getattr(self.optimizer, 'scaler', None)
             amp = scaler is not None and scaler.is_enabled()
+            geometry = getattr(self, 'lora_ortho', None)
+            if geometry is not None:
+                # RL-003: the weight-only penalty gradient enters here, once per optimizer step whatever the window
+                # shape (fixed K, whole-epoch -1, single_item_batching), after the window's data backward has finished
+                # and its offloaded copies have landed (sync_grad_transfers above: no second leaf contribution while a
+                # D2H copy is in flight), after the RL-010 mask (a deterministic regulariser casts no microbatch vote
+                # and is not attenuated by data disagreement) and before unscale_ (scaled like the data gradient).
+                with self.timer('ortho_penalty'):
+                    self.additional_logs.update(geometry.apply_gradient(
+                        getattr(self, 'device_torch', None), scaler.get_scale() if amp else 1.0))
             clip = self.train_config.optimizer != 'adafactor' and self.train_config.max_grad_norm > 0
             if amp:
                 # Unscale once, including hidden stochastic accumulators and all parameter groups.

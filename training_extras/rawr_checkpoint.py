@@ -1,5 +1,6 @@
 """RAWR-only checkpoint continuation helpers; no trainer or model imports."""
 import copy
+import math
 import os
 import tempfile
 import warnings
@@ -16,6 +17,41 @@ def completed_step(trainer_step, completed_update_step, config):
     if config is not None and completed_update_step is not None:
         return int(completed_update_step)
     return int(trainer_step)
+
+
+def grad_scale(optimizer):
+    """The AMP GradScaler scale the pending gradients carry (1.0 without AMP)."""
+    scaler = getattr(optimizer, 'scaler', None)
+    if scaler is not None and scaler.is_enabled():
+        return float(scaler.get_scale())
+    return 1.0
+
+
+def pending_grad_rescale(optimizer, state, warn=True):
+    """current / saved AMP scale of a partial window. Under enabled AMP, a partial window requires full saved
+    ``grad_scaler`` state (restored by ``restore_training_state`` so continuation runs at the exact saved scale,
+    ratio 1.0); partial windows missing ``grad_scaler`` under enabled AMP are refused because a fresh scaler can
+    overflow the next backward or mismatch wide consensus sums. Without AMP, ratio is 1.0 (legacy pairs warn)."""
+    pending = any(g is not None for group in (state.get('gradients') or []) for g in group)
+    if not pending:
+        return 1.0
+    scaler = getattr(optimizer, 'scaler', None)
+    amp_enabled = scaler is not None and scaler.is_enabled()
+    if amp_enabled and not isinstance(state.get('grad_scaler'), dict):
+        raise ValueError('RAWR partial checkpoint is missing saved AMP GradScaler state and cannot safely '
+                         'resume under enabled AMP; resume from an optimizer boundary or without AMP')
+    saved = state.get('grad_scale')
+    if saved is None:
+        if amp_enabled:
+            raise ValueError('RAWR partial checkpoint predates saved AMP gradient scale/scaler state and cannot '
+                             'safely resume under enabled AMP; resume from an optimizer boundary or without AMP')
+        if warn:
+            warnings.warn('RAWR checkpoint predates the saved AMP gradient scale; its partial window is assumed to '
+                          'have been saved at the current scale', RuntimeWarning, stacklevel=2)
+        return 1.0
+    if isinstance(saved, bool) or not isinstance(saved, (int, float)) or not math.isfinite(saved) or saved <= 0:
+        raise ValueError('Invalid RAWR gradient scale')
+    return grad_scale(optimizer) / float(saved)
 
 
 def is_rawr_name(name):
@@ -186,7 +222,16 @@ def training_state(trainer, checkpoint_step):
         'next_accumulation_step': counter,
         'gradients': gradients,
         'gradient_locations': locations,
+        # the AMP scale (and full GradScaler state when AMP is enabled) for exact post-resume continuation
+        'grad_scale': grad_scale(trainer.optimizer),
     }
+    scaler = getattr(trainer.optimizer, 'scaler', None)
+    if scaler is not None and scaler.is_enabled():
+        result['grad_scaler'] = scaler.state_dict()
+    consensus = getattr(trainer, 'grad_consensus', None)
+    if consensus is not None:
+        # RL-010 soft AND-mask: the window's |g_k| sums and vote counts, laid out like the gradients above
+        result['grad_consensus'] = consensus.state_dict(trainer.optimizer)
     stochastic = getattr(trainer, '_rawr_stochastic', None)
     if stochastic is not None:
         result['stochastic'] = stochastic.state_dict()
@@ -219,6 +264,31 @@ def restore_auxiliary_state(trainer, captured):
     if saved is not None and saved != loader_identities(trainer):
         warnings.warn('Training images, captions or dataset configuration changed since this checkpoint; '
                       'the continuation cannot match an uninterrupted run', RuntimeWarning)
+
+
+def restore_consensus_state(trainer, captured):
+    """Put the RL-010 soft AND-mask accumulators (toolkit/grad_consensus.py) back beside the restored pending
+    gradients. Call after restore_training_state. A pair saved mid-window without them cannot resume with consensus
+    on: the window's |g_k| sums are gone, so the mask would be undefined for that update."""
+    consensus = getattr(trainer, 'grad_consensus', None)
+    if consensus is None:
+        return
+    payload = captured['payload'] if captured is not None else None
+    state = payload.get('training_state') if isinstance(payload, dict) else None
+    if not isinstance(state, dict):
+        consensus.reset()
+        return
+    saved = state.get('grad_consensus')
+    if saved is None:
+        counter = state.get('next_accumulation_step', 1)
+        pending = any(g is not None for group in (state.get('gradients') or []) for g in group)
+        if pending or (type(counter) is int and counter > 1):
+            raise ValueError('RAWR checkpoint holds a partial accumulation window without grad consensus accumulators; '
+                             'resume with grad_consensus_mode off or from an optimizer boundary')
+        consensus.reset()
+        return
+    consensus.load_state_dict(saved, trainer.optimizer)
+    consensus.rescale(pending_grad_rescale(trainer.optimizer, state, warn=False))  # restore_training_state warned
 
 
 def restore_training_state(optimizer, captured, config, trainer_step):
@@ -267,13 +337,28 @@ def restore_training_state(optimizer, captured, config, trainer_step):
         for p, grad in zip(group['params'], saved):
             if grad is not None and (not torch.is_tensor(grad) or grad.shape != p.shape or grad.dtype != p.dtype):
                 raise ValueError('Invalid RAWR gradient shape or dtype')
+    saved_scaler = state.get('grad_scaler')
+    if saved_scaler is not None and not isinstance(saved_scaler, dict):
+        raise ValueError('Invalid RAWR gradient scaler state')
+    scaler = getattr(optimizer, 'scaler', None)
+    # Validate AMP scale/scaler state before mutating scaler or gradients.
+    amp_enabled = scaler is not None and scaler.is_enabled()
+    pending_grad_rescale(optimizer, state, warn=False)
+    # Restore the saved GradScaler state so the next microbatch runs at the exact saved scale (preventing
+    # post-resume FP16 overflow when a fresh scaler starts higher than the saved scale).
+    if saved_scaler is not None and amp_enabled:
+        scaler.load_state_dict(copy.deepcopy(saved_scaler))
     # A hidden buffer only means something to an optimizer that consumes it; anything else gets p.grad.
     hidden_ok = isinstance(getattr(optimizer, 'optimizer', optimizer), pending_grads.PendingGradZeroGradMixin)
+    ratio = pending_grad_rescale(optimizer, state)
     for group, saved, where in zip(groups, gradients, locations):
         for p, grad, location in zip(group['params'], saved, where):
             if location == pending_grads.HIDDEN and not hidden_ok:
                 location = pending_grads.GRAD
-            pending_grads.restore(p, None if grad is None else grad.to(device=p.device).clone(), location)
+            restored = None if grad is None else grad.to(device=p.device).clone()
+            if restored is not None and ratio != 1.0:
+                restored.mul_(ratio)  # saved under another AMP scale: bring it to the resumed scale
+            pending_grads.restore(p, restored, location)
     return counter
 
 

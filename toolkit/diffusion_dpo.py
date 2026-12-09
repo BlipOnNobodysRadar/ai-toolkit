@@ -5,6 +5,7 @@ from copy import copy
 import torch
 import torch.nn.functional as F
 
+from toolkit.grad_consensus import capture_scope
 from toolkit.prompt_utils import concat_prompt_embeds
 
 
@@ -199,7 +200,10 @@ def train_dpo_accumulation(trainer, batch, accum_scale):
                 if not torch.isfinite(loss.detach()).item():
                     raise FloatingPointError('Non-finite DPO loss')
             with trainer.timer('backward'):
-                trainer.accelerator.backward(loss if accum_scale == 1.0 else loss * accum_scale)
+                # one backward per pair = one RL-010 vote, captured exactly here (as SDTrainer.backward_weighted_loss
+                # does); the RL-003 penalty gradient is added once per optimizer step in SDTrainer.hook_train_loop
+                with capture_scope(getattr(trainer, 'grad_consensus', None)):
+                    trainer.accelerator.backward(loss if accum_scale == 1.0 else loss * accum_scale)
     finally:
         network.is_active = previous_active
         network.multiplier = previous_multiplier

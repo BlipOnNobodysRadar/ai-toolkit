@@ -77,7 +77,7 @@ Full guide: **[`training_extras/README.md`](training_extras/README.md)** (opt-in
 | `AITK_HF_DOWNLOADER` | `aria2` | Resumable 16-connection HF downloads (`hf` to fall back to `huggingface_hub`) |
 | `AITK_STRICT_CONFIG` | `0` (warn) | Set `1` to turn unknown YAML config key warnings into hard errors |
 
-**Deep-dive fork guides:** [`docs/MOSS_DPO.md`](docs/MOSS_DPO.md) · [`docs/RAWR_RESUME.md`](docs/RAWR_RESUME.md) · [`docs/clean_share_curriculum.md`](docs/clean_share_curriculum.md) · [`training_extras/README.md`](training_extras/README.md) · [`docs/STATE_MACHINES.md`](docs/STATE_MACHINES.md)
+**Deep-dive fork guides:** [`docs/MOSS_DPO.md`](docs/MOSS_DPO.md) · [`docs/RAWR_RESUME.md`](docs/RAWR_RESUME.md) · [`docs/clean_share_curriculum.md`](docs/clean_share_curriculum.md) · [`training_extras/README.md`](training_extras/README.md) · [`docs/STATE_MACHINES.md`](docs/STATE_MACHINES.md) · [`docs/LORA_GEOMETRY.md`](docs/LORA_GEOMETRY.md) (RL-003 orthogonal LoRA penalty + RL-010 microbatch soft AND-mask, both default off)
 
 ---
 
