@@ -29,8 +29,8 @@ from toolkit import lora_ortho as lo
 from training_extras import rawr_checkpoint as rc
 from training_extras.optim import create_scheduler
 
-REAL_BANK = r"E:\ai_training\rl010\loras\ms_02_s202.safetensors"
-REAL_SOFT_EXPORT = r"E:\ai_training\rl010\loras_pruned\soup_all10_snr_r32_prune_soft.safetensors"
+REAL_BANK = os.environ.get("AITK_RL010_REAL_BANK", "")
+REAL_SOFT_EXPORT = os.environ.get("AITK_RL010_REAL_SOFT_EXPORT", "")
 
 
 # ---------------------------------------------------------------- fixtures: fake LoRA modules and networks
