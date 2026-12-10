@@ -1847,16 +1847,15 @@ def test_model_config_guard_and_defaults():
     assert TrainConfig(compile_blocks=True).compile_blocks is True
 
 
-PORTFOLIO_CONFIGS = [
-    "E:/ai_training/portfolio-2026-12/configs/03a_fpv_flythrough_wan22_i2v_local24gb.yaml",
-    "E:/ai_training/portfolio-2026-12/configs/01c_mara_vance_wan22_t2v_local24gb.yaml",
-]
+# local Wan 2.2 14B (t2v + i2v) job YAMLs to re-parse with the new options; set AITK_RL005_PORTFOLIO_CONFIGS to an
+# os.pathsep-separated list of paths to run that test
+PORTFOLIO_CONFIGS = [p for p in os.environ.get("AITK_RL005_PORTFOLIO_CONFIGS", "").split(os.pathsep) if p]
 
 
-@pytest.mark.parametrize("path", PORTFOLIO_CONFIGS)
+@pytest.mark.parametrize("path", PORTFOLIO_CONFIGS or [""])
 def test_portfolio_wan22_configs_parse_with_new_options(path):
-    if not os.path.exists(path):
-        pytest.skip(f"portfolio config not on this machine: {path}")
+    if not path or not os.path.exists(path):
+        pytest.skip("AITK_RL005_PORTFOLIO_CONFIGS not set to local Wan 2.2 job configs")
     import yaml
     from toolkit.config_modules import ModelConfig, TrainConfig
 
