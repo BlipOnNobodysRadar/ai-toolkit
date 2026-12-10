@@ -474,7 +474,7 @@ class BucketsMixin:
                     per_source: Dict[str, int] = {}
                     for src_idx in np.flatnonzero(source_counts).tolist():
                         src_config = file_list.sources[src_idx]['dataset_config']
-                        name = src_config.folder_path or src_config.dataset_path
+                        name = src_config.folder_path or src_config.dataset_path or src_config.dpo_pairs_path
                         per_source[name] = per_source.get(name, 0) + int(source_counts[src_idx])
                     breakdown = ', '.join(f'{os.path.basename(os.path.normpath(k))}={v}' for k, v in per_source.items())
                     print_acc(f'{key}: {len(bucket.file_list_idx)} files ({breakdown})')
@@ -651,6 +651,127 @@ class CaptionProcessingDTOMixin:
             pass
         return caption
 
+def pair_label(file_item) -> str:
+    """'chosen=..., rejected=...' for messages about a preference pair, 'item=...' for a lone item."""
+    pair = getattr(file_item, 'dpo_pair_paths', None)
+    if pair:
+        return f'chosen={pair[0]}, rejected={pair[1]}'
+    path = getattr(file_item, 'path', None)
+    mate = getattr(file_item, 'rejected_path', None)
+    if mate:
+        return f'chosen={path}, rejected={mate}'
+    return f'item={path}'
+
+
+def load_control_image_tensors(control_paths, device, dtype, owner: str = None) -> List[torch.Tensor]:
+    """Decode declared control images to (1, 3, H, W) tensors in [0, 1], EXIF-oriented.
+
+    A control image that cannot be opened or decoded is an error for the item
+    that declared it (and for its preference pair), never a silent fall-back to
+    plain-text conditioning that would then be published under the control key.
+    """
+    if control_paths is None:
+        return []
+    if isinstance(control_paths, (str, os.PathLike)):
+        control_paths = [control_paths]
+    tensors = []
+    for control_path in control_paths:
+        try:
+            img = Image.open(control_path).convert("RGB")
+            img = exif_transpose(img)
+            tensors.append(TF.to_tensor(img).unsqueeze(0).to(device, dtype=dtype))
+        except Exception as e:
+            where = f' declared by {owner}' if owner else ''
+            raise ValueError(f"Cannot decode control image {control_path}{where}: {e}") from e
+    return tensors
+
+
+def encode_first_frame_latents(sd, first_frames: torch.Tensor) -> torch.Tensor:
+    """Latents of i2v keyframes (B, C, H, W) in [-1, 1].
+
+    A model with its own keyframe recipe (MiniMax-H3 ``encode_keyframe_latents``:
+    fixed-seed posterior sample, fp16 rounding before normalization, the same
+    path its training fallback and sampler use) gets (B, C, 1, H, W); other
+    models encode the frames like ordinary images.
+    """
+    encoder = getattr(sd, 'encode_keyframe_latents', None)
+    if callable(encoder):
+        return encoder(first_frames.unsqueeze(2))
+    return sd.encode_images(first_frames)
+
+
+def encode_first_frame_latents_per_item(sd, first_frames: torch.Tensor) -> torch.Tensor:
+    """``encode_first_frame_latents`` one keyframe at a time, concatenated along the batch.
+
+    The latent cacher encodes every item on its own (B=1), and the MiniMax-H3
+    recipe reseeds its posterior draw per call, so a keyframe's latent depends
+    on its batch position when several are encoded together: row 2 of a B=2
+    call draws the seed-42 stream's second block, not the first. Held-out
+    setup uses this so every held keyframe is bit-identical to the latent the
+    training cache would hold for it.
+    """
+    if first_frames.shape[0] <= 1:
+        return encode_first_frame_latents(sd, first_frames)
+    return torch.cat([encode_first_frame_latents(sd, first_frames[index:index + 1])
+                      for index in range(first_frames.shape[0])])
+
+
+VIDEO_FRAME_RATE_TOLERANCE = 1e-4
+
+
+def same_frame_rate(a, b) -> bool:
+    """Do two reported frame rates name one timebase?
+
+    Tight enough to tell NTSC rates from their integer neighbours (24000/1001
+    vs 24 and 30000/1001 vs 30 differ by about 1e-3 relative, so they are
+    refused), loose enough for two float representations of one rate (float32
+    storage vs float64 probe, 23.976023976 vs 24000/1001).
+    """
+    return math.isclose(float(a), float(b), rel_tol=VIDEO_FRAME_RATE_TOLERANCE, abs_tol=VIDEO_FRAME_RATE_TOLERANCE)
+
+
+def video_frame_plan(total_frames: int, video_fps: float, num_frames: int, dataset_config: 'DatasetConfig') -> List[int]:
+    """The source frame indices a clip with ``total_frames`` at ``video_fps`` contributes for ``num_frames``.
+
+    Preference pairs call this once per pair with the chosen clip's admitted
+    metadata so both arms decode the same indices.
+    """
+    max_frame_index = total_frames - 1
+    if dataset_config.auto_frame_count and dataset_config.trim_auto_frame_count_tail:
+        # preserve real time: pull frames at the dataset fps from the start of the
+        # video and trim the tail that didn't fit the snapped frame count, instead of
+        # shrinking the whole video to fit (which speeds up motion / chipmunks audio).
+        # Critical for audio models (e.g. minimax_h3) where audio must stay in sync.
+        fps_ratio = video_fps / dataset_config.fps if video_fps and video_fps > 0 else 1.0
+        frames_to_extract = [min(round(i * fps_ratio), max_frame_index) for i in range(num_frames)]
+    elif dataset_config.shrink_video_to_frames or total_frames < num_frames:
+        # Distribute frames evenly across the entire video
+        interval = max_frame_index / (num_frames - 1) if num_frames > 1 else 0
+        frames_to_extract = [min(int(round(i * interval)), max_frame_index) for i in range(num_frames)]
+    else:
+        # Calculate frame interval based on FPS ratio
+        fps_ratio = video_fps / dataset_config.fps
+        frame_interval = max(1, int(round(fps_ratio)))
+
+        # Calculate max consecutive frames we can extract at desired FPS
+        max_consecutive_frames = (total_frames // frame_interval)
+
+        if max_consecutive_frames < num_frames:
+            # Not enough frames at desired FPS, so stretch instead
+            interval = max_frame_index / (num_frames - 1) if num_frames > 1 else 0
+            frames_to_extract = [min(int(round(i * interval)), max_frame_index) for i in range(num_frames)]
+        else:
+            # Calculate max start frame to ensure we can get all num_frames
+            max_start_frame = max_frame_index - ((num_frames - 1) * frame_interval)
+            start_frame = random.randint(0, max(0, max_start_frame))
+
+            # Generate list of frames to extract
+            frames_to_extract = [start_frame + (i * frame_interval) for i in range(num_frames)]
+
+    # Final safety check - ensure no frame exceeds max valid index
+    return [min(frame_idx, max_frame_index) for frame_idx in frames_to_extract]
+
+
 def compute_auto_frame_count(total_frames: int, video_fps: float, dataset_config: 'DatasetConfig', frame_count_snapper, temporal_compression: int) -> int:
     # allow for any length video here but make sure it is temporally compressable.
     vid_length_seconds = total_frames / video_fps
@@ -736,6 +857,21 @@ class ImageProcessingDTOMixin:
             total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
             video_fps = cap.get(cv2.CAP_PROP_FPS)
             
+            # Preference pairs plan their frames from the chosen clip's admitted
+            # frame count and rate, shared by both arms, so chosen and rejected
+            # decode the same source indices. A clip whose metadata moved since
+            # admission is refused rather than resampled on one arm.
+            strict_pair = getattr(self, 'dpo_pair_signature', None) is not None
+            pair_source = getattr(self, 'dpo_frame_source', None)
+            if pair_source is not None:
+                source_frames, source_fps = int(pair_source[0]), float(pair_source[1])
+                if total_frames != source_frames or not same_frame_rate(float(video_fps or 0.0), source_fps):
+                    raise ValueError(
+                        f"Video metadata differs from the admitted pair plan ({source_frames} frames at "
+                        f"{source_fps:g} fps): {self.path} has {total_frames} frames at {float(video_fps or 0.0):g} "
+                        f"fps; {pair_label(self)}")
+                total_frames, video_fps = source_frames, source_fps
+
             # Calculate the max valid frame index (accounting for zero-indexing)
             max_frame_index = total_frames - 1
             
@@ -746,46 +882,14 @@ class ImageProcessingDTOMixin:
                 print_acc(f"  Max valid frame index: {max_frame_index}")
                 print_acc(f"  FPS: {video_fps}")
             
-            frames_to_extract = []
             
             if self.dataset_config.auto_frame_count:
                 self.num_frames = self.get_auto_frame_count(total_frames, video_fps)
 
 
             # Always stretch/shrink to the requested number of frames if needed
-            if self.dataset_config.auto_frame_count and self.dataset_config.trim_auto_frame_count_tail:
-                # preserve real time: pull frames at the dataset fps from the start of the
-                # video and trim the tail that didn't fit the snapped frame count, instead of
-                # shrinking the whole video to fit (which speeds up motion / chipmunks audio).
-                # Critical for audio models (e.g. minimax_h3) where audio must stay in sync.
-                fps_ratio = video_fps / self.dataset_config.fps if video_fps and video_fps > 0 else 1.0
-                frames_to_extract = [min(round(i * fps_ratio), max_frame_index) for i in range(self.num_frames)]
-            elif self.dataset_config.shrink_video_to_frames or total_frames < self.num_frames:
-                # Distribute frames evenly across the entire video
-                interval = max_frame_index / (self.num_frames - 1) if self.num_frames > 1 else 0
-                frames_to_extract = [min(int(round(i * interval)), max_frame_index) for i in range(self.num_frames)]
-            else:
-                # Calculate frame interval based on FPS ratio
-                fps_ratio = video_fps / self.dataset_config.fps
-                frame_interval = max(1, int(round(fps_ratio)))
-                
-                # Calculate max consecutive frames we can extract at desired FPS
-                max_consecutive_frames = (total_frames // frame_interval)
-                
-                if max_consecutive_frames < self.num_frames:
-                    # Not enough frames at desired FPS, so stretch instead
-                    interval = max_frame_index / (self.num_frames - 1) if self.num_frames > 1 else 0
-                    frames_to_extract = [min(int(round(i * interval)), max_frame_index) for i in range(self.num_frames)]
-                else:
-                    # Calculate max start frame to ensure we can get all num_frames
-                    max_start_frame = max_frame_index - ((self.num_frames - 1) * frame_interval)
-                    start_frame = random.randint(0, max(0, max_start_frame))
-                    
-                    # Generate list of frames to extract
-                    frames_to_extract = [start_frame + (i * frame_interval) for i in range(self.num_frames)]
-                    
-            # Final safety check - ensure no frame exceeds max valid index
-            frames_to_extract = [min(frame_idx, max_frame_index) for frame_idx in frames_to_extract]
+            frames_to_extract = video_frame_plan(total_frames, video_fps, self.num_frames, self.dataset_config)
+            self.frame_plan = list(frames_to_extract)
             
             # Only log frames to extract if in debug mode
             if hasattr(self.dataset_config, 'debug') and self.dataset_config.debug:
@@ -826,27 +930,45 @@ class ImageProcessingDTOMixin:
 
                 return img
 
-            decode_with_pyav = False
+            # Strict preference-pair arms always decode sequentially through PyAV so every frame index
+            # is validated against presentation timestamps (OpenCV can silently shift past missing frames).
+            decode_with_pyav = bool(strict_pair)
 
             # Set frame position
             pos = unique_frame_idxs[0]
-            if pos > 0:
+            if not decode_with_pyav and pos > 0:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, pos)
 
-                # Silently verify position was set correctly (no warnings unless debug mode)
-                if hasattr(self.dataset_config, 'debug') and self.dataset_config.debug:
-                    actual_pos = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
-                    if actual_pos != pos:
+                actual_pos = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
+                if actual_pos != pos:
+                    # Silently verify position was set correctly (no warnings unless debug mode)
+                    if hasattr(self.dataset_config, 'debug') and self.dataset_config.debug:
                         print_acc(f"Warning: Failed to set exact frame position. Requested: {pos}, Actual: {actual_pos}")
 
             for frame_idx in unique_frame_idxs:
+                if decode_with_pyav:
+                    break
                 # skip past frames between targets without decoding them to images
                 while pos < frame_idx and cap.grab():
                     pos += 1
+                if pos != frame_idx:
+                    # grab() fell short: the next read() would return frame `pos` and it must not be stored under
+                    # `frame_idx`. A preference arm retries the exact indices with PyAV; an ordinary item re-seeks
+                    # to the index (its read below keeps the nearby-frame recovery when that fails too).
+                    if strict_pair:
+                        decode_with_pyav = True
+                        break
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+                    pos = frame_idx
 
                 ret, frame = cap.read()
                 if ret:
                     pos += 1
+                elif strict_pair:
+                    # a preference arm never substitutes a nearby frame: retry the exact
+                    # indices with PyAV below and fail the pair if they cannot be decoded
+                    decode_with_pyav = True
+                    break
                 else:
                     # Try to read the next available frame as a fallback
                     fallback_success = False
@@ -884,9 +1006,24 @@ class ImageProcessingDTOMixin:
                 needed = {i for i in unique_frame_idxs if i not in processed_frames}
                 last_av_frame = None
                 with av.open(self.path) as container:
-                    decoded_idx = -1
-                    for av_frame in container.decode(video=0):
-                        decoded_idx += 1
+                    start_time = None
+                    stream_time_base = None
+                    if strict_pair:
+                        stream = container.streams.video[0]
+                        stream_time_base = stream.time_base
+                    for decoded_idx, av_frame in enumerate(container.decode(video=0)):
+                        if strict_pair:
+                            ts_val = av_frame.pts if av_frame.pts is not None else av_frame.dts
+                            tb = av_frame.time_base if av_frame.time_base is not None else stream_time_base
+                            if ts_val is not None and tb is not None:
+                                timestamp = ts_val * tb
+                                if start_time is None:
+                                    # Anchor to the first presented frame so valid B-frame PTS offsets (e.g. 1..N with stream start 0) pass.
+                                    start_time = timestamp - decoded_idx / video_fps
+                                pts_idx = round((timestamp - start_time) * video_fps)
+                                if pts_idx != decoded_idx:
+                                    raise ValueError(f"PyAV frame index {decoded_idx} has presentation timestamp "
+                                                     f"for frame {pts_idx} in {self.path}; preference pair {pair_label(self)}")
                         last_av_frame = av_frame
                         if decoded_idx in needed:
                             processed_frames[decoded_idx] = process_frame(av_frame.to_ndarray(format='rgb24'))
@@ -895,8 +1032,10 @@ class ImageProcessingDTOMixin:
                                 break
 
                 if needed:
-                    if last_av_frame is None:
+                    if last_av_frame is None or strict_pair:
                         video_info = f"Video: {self.path}, Total frames: {total_frames}, FPS: {video_fps}"
+                        if strict_pair:
+                            video_info += f"; preference pair {pair_label(self)} (no frame substitution on one arm)"
                         raise Exception(f"Failed to read frames {sorted(needed)} from video with both cv2 and PyAV. {video_info}")
                     # metadata frame count overshot the real stream; reuse the last decoded frame
                     tail_frame = process_frame(last_av_frame.to_ndarray(format='rgb24'))
@@ -1288,6 +1427,37 @@ class InpaintControlFileItemDTOMixin:
         self.inpaint_tensor = None
                 
 
+def find_control_media(control_paths, media_path: str, allow_video_controls: bool = False):
+    """The control files a dataset-level ``control_path`` folder (or folders) holds for ``media_path``.
+
+    One match per folder, by file stem: an image first (``img_ext_list`` order),
+    else a video when the model takes video controls. Returns ``(images, videos)``.
+    This is the item's effective control conditioning when no manifest row
+    overrides it, so RAWR's dataset identity and the held-out cache revision
+    resolve controls through the same function as the item itself.
+    """
+    if control_paths is None:
+        return [], []
+    if not isinstance(control_paths, (list, tuple)):
+        control_paths = [control_paths]
+    file_name_no_ext = os.path.splitext(os.path.basename(media_path))[0]
+    images, videos = [], []
+    for control_path in control_paths:
+        for ext in img_ext_list:
+            candidate = os.path.join(control_path, file_name_no_ext + ext)
+            if os.path.exists(candidate):
+                images.append(candidate)
+                break
+        else:
+            if allow_video_controls:
+                for ext in video_ext_list:
+                    candidate = os.path.join(control_path, file_name_no_ext + ext)
+                    if os.path.exists(candidate):
+                        videos.append(candidate)
+                        break
+    return images, videos
+
+
 class ControlFileItemDTOMixin:
     def __init__(self: 'FileItemDTO', *args, **kwargs):
         if hasattr(super(), '__init__'):
@@ -1301,32 +1471,13 @@ class ControlFileItemDTOMixin:
         dataset_config: 'DatasetConfig' = kwargs.get('dataset_config', None)
         self.full_size_control_images = False
         if dataset_config.control_path is not None:
-            # find the control image path
-            control_path_list = dataset_config.control_path
-            if not isinstance(control_path_list, list):
-                control_path_list = [control_path_list]
             self.full_size_control_images = dataset_config.full_size_control_images
-            # we are using control images
-            img_path = kwargs.get('path', None)
-            file_name_no_ext = os.path.splitext(os.path.basename(img_path))[0]
-            
-            found_control_images = []
-            found_control_videos = []
+            # we are using control images: find them by file stem in the control folder(s)
             allow_video_controls = sd is not None and getattr(
                 sd, 'supports_video_control_images', False)
-            for control_path in control_path_list:
-                for ext in img_ext_list:
-                    if os.path.exists(os.path.join(control_path, file_name_no_ext + ext)):
-                        found_control_images.append(os.path.join(control_path, file_name_no_ext + ext))
-                        self.has_control_image = True
-                        break
-                else:
-                    if allow_video_controls:
-                        for ext in video_ext_list:
-                            if os.path.exists(os.path.join(control_path, file_name_no_ext + ext)):
-                                found_control_videos.append(os.path.join(control_path, file_name_no_ext + ext))
-                                self.has_control_image = True
-                                break
+            found_control_images, found_control_videos = find_control_media(
+                dataset_config.control_path, kwargs.get('path', None), allow_video_controls)
+            self.has_control_image = bool(found_control_images or found_control_videos)
             # control VIDEO paths ride on the item; the model encodes and
             # disk-caches them on first use (see minimax_h3 ref2va)
             self.control_video_paths = found_control_videos or None
@@ -2080,6 +2231,9 @@ class LatentCachingFileItemDTOMixin:
         # Built once per dataset from the effective VAE/encoding stack. The
         # model-specific latent_space_version above remains authoritative.
         self.latent_cache_encoder_identity = kwargs.get('latent_cache_encoder_identity', None)
+        # the model's own i2v keyframe recipe (None = generic encode_images); part
+        # of i2v cache keys so keyframes cached through the generic path rebuild
+        self.keyframe_encoder_identity = kwargs.get('keyframe_encoder_identity', None)
 
     def get_latent_info_dict(self: 'FileItemDTO', force_source_identity=False):
         item = OrderedDict([
@@ -2120,6 +2274,8 @@ class LatentCachingFileItemDTOMixin:
             item["fps"] = self.dataset_config.fps
         if is_video and self.dataset_config.do_i2v:
                 item["do_i2v"] = True
+                if getattr(self, 'keyframe_encoder_identity', None):
+                    item["keyframe_encoder"] = self.keyframe_encoder_identity
         if is_video and self.dataset_config.do_audio:
             item["do_audio"] = True
             if self.dataset_config.audio_normalize:
@@ -2458,7 +2614,9 @@ class LatentCachingMixin:
                 raise e
             # do first frame
             is_video = file_item.is_video
-            if is_video and file_item.dataset_config.do_i2v:
+            # DPO: the keyframe comes from the chosen clip only, so the rejected
+            # arm does not spend a VAE pass on a first frame nothing reads
+            if is_video and file_item.dataset_config.do_i2v and getattr(file_item, 'latent_cache_role', 'chosen') != 'rejected':
                 frames = file_item.tensor.unsqueeze(0).to(device, dtype=dtype)
                 if len(frames.shape) == 4:
                     first_frames = frames
@@ -2466,7 +2624,7 @@ class LatentCachingMixin:
                     first_frames = frames[:, 0]
                 else:
                     raise ValueError(f"Unknown frame shape {frames.shape}")
-                first_frame_latent = self.sd.encode_images(first_frames).squeeze(0)
+                first_frame_latent = encode_first_frame_latents(self.sd, first_frames).squeeze(0)
                 if to_disk:
                     if cache_uint8:
                         state_dict['first_frame_latent'] = _latent_to_uint8(first_frame_latent).cpu()
@@ -2932,20 +3090,11 @@ class TextEmbeddingCachingMixin:
                             control_path_list = []
                         elif not isinstance(control_path_list, list):
                             control_path_list = [control_path_list]
-                        for i in range(len(control_path_list)):
-                            try:
-                                img = Image.open(control_path_list[i]).convert("RGB")
-                                img = exif_transpose(img)
-                                # convert to 0 to 1 tensor
-                                img = (
-                                    TF.to_tensor(img)
-                                    .unsqueeze(0)
-                                    .to(self.sd.device_torch, dtype=self.sd.torch_dtype)
-                                )
-                                ctrl_img_list.append(img)
-                            except Exception as e:
-                                print_acc(f"Error: {e}")
-                                print_acc(f"Error loading control image: {control_path_list[i]}")
+                        # a declared control that cannot be decoded fails the item (and its
+                        # pair) here; nothing is published under its control-conditioned key
+                        ctrl_img_list.extend(load_control_image_tensors(
+                            control_path_list, self.sd.device_torch, self.sd.torch_dtype,
+                            owner=pair_label(file_item)))
                         # control VIDEOS ride into the presentation by path (models
                         # with supports_video_control_images turn them into
                         # timestamped vision blocks); images first, then videos.

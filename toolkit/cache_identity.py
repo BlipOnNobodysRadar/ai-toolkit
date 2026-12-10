@@ -218,9 +218,14 @@ def build_text_encoder_identity(sd: Any) -> dict:
 
 
 def ordered_reference_identity(paths: Iterable[os.PathLike | str] | None) -> list:
-    """Ordered reference paths without hashing file contents on disk."""
+    """Ordered reference (control) file generations without hashing file contents on disk.
+
+    Each entry is the file's ``file_generation()`` record (canonical path, size,
+    mtime_ns, ...), so a control image replaced in place under the same name
+    changes every cache key that conditions on it.
+    """
     if not paths:
         return []
     if isinstance(paths, (str, os.PathLike)):
         paths = [paths]
-    return [os.path.realpath(os.fspath(path)) for path in paths]
+    return [file_generation(path) for path in paths]

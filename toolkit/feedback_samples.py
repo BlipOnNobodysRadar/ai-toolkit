@@ -216,6 +216,21 @@ def _publish_pair(
     return pair_stage
 
 
+def assert_image_feedback_supported(trainer: Any) -> None:
+    """Refuse feedback capture on a model whose samples are not still images.
+
+    ``_encode_archived_image`` needs one [1, C, H, W] latent per archived PNG;
+    MiniMax-H3 returns (B, C, T, H, W) even for a single frame, so its jobs are
+    offline preference pairs only. Raised, not swallowed: the config gate in
+    ``validate_dpo_config`` uses the same predicate, so a job that reaches this
+    point on such a model was built around the trainer's validation.
+    """
+    from toolkit.diffusion_dpo import image_feedback_message, image_feedback_supported
+
+    if not image_feedback_supported(trainer):
+        raise ValueError(image_feedback_message(getattr(trainer.model_config, "arch", None)))
+
+
 def capture_feedback_samples(
     trainer: Any,
     sample_config: Any,
@@ -230,6 +245,7 @@ def capture_feedback_samples(
     cleanup path keep their original behavior.
     """
 
+    assert_image_feedback_supported(trainer)
     if not trainer.accelerator.is_main_process or not image_configs:
         return []
     sd = trainer.sd

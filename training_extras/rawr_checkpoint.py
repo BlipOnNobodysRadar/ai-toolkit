@@ -224,6 +224,9 @@ def training_state(trainer, checkpoint_step):
         'gradient_locations': locations,
         # the AMP scale (and full GradScaler state when AMP is enabled) for exact post-resume continuation
         'grad_scale': grad_scale(trainer.optimizer),
+        # the pair count of the unfinished preference window's first iteration (None outside a window), so the
+        # continuation keeps refusing an iteration with another count
+        'dpo_window_pair_count': getattr(trainer, '_dpo_window_pair_count', None),
     }
     scaler = getattr(trainer.optimizer, 'scaler', None)
     if scaler is not None and scaler.is_enabled():
@@ -252,6 +255,9 @@ def restore_auxiliary_state(trainer, captured):
     state = payload.get('training_state') if isinstance(payload, dict) else None
     if not isinstance(state, dict):
         return
+    # the unfinished preference window's pair count travels with its pending gradients (both paths)
+    count = state.get('dpo_window_pair_count')
+    trainer._dpo_window_pair_count = int(count) if isinstance(count, int) and not isinstance(count, bool) else None
     stochastic = state.get('stochastic')
     if isinstance(stochastic, dict) and stochastic.get('supported'):
         return  # StochasticResume restored SNR and validated the datasets itself
@@ -337,6 +343,11 @@ def restore_training_state(optimizer, captured, config, trainer_step):
         for p, grad in zip(group['params'], saved):
             if grad is not None and (not torch.is_tensor(grad) or grad.shape != p.shape or grad.dtype != p.dtype):
                 raise ValueError('Invalid RAWR gradient shape or dtype')
+    count = state.get('dpo_window_pair_count')
+    if (getattr(config, 'loss_type', None) == 'dpo' and (type(count) is not int or count < 1)
+            and any(grad is not None for group in gradients for grad in group)):
+        raise ValueError('RAWR partial DPO resume has pending gradients but no saved DPO pair count; '
+                         'resume from a completed accumulation window')
     saved_scaler = state.get('grad_scaler')
     if saved_scaler is not None and not isinstance(saved_scaler, dict):
         raise ValueError('Invalid RAWR gradient scaler state')

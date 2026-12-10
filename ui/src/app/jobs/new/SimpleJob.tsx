@@ -43,7 +43,10 @@ import {
   clearDpoConfig,
   handleModelArchChange,
   datasetPreset,
-  isImageDpoEligible,
+  isDpoEligible,
+  isImageFeedbackEligible,
+  isVideoDpoEligible,
+  isSequentialDpoPassesOn,
   isValidDpoBeta,
 } from './utils';
 import { IoFlaskSharp } from 'react-icons/io5';
@@ -82,12 +85,16 @@ export default function SimpleJob({
   const model = jobConfig.config.process[0].model;
   const hasAssistantAdapter =
     typeof model.assistant_lora_path === 'string' && model.assistant_lora_path.trim() !== '';
+  const isVideoDpoArch = isVideoDpoEligible(model.arch);
   const dpoEligible =
-    isImageDpoEligible(model.arch) && !model.model_kwargs?.edit && (model.arch !== 'krea2' || !hasAssistantAdapter);
-  const dpoReferenceName = model.arch === 'krea2' ? 'Krea 2 Raw' : 'MOSS';
+    isDpoEligible(model.arch) && !model.model_kwargs?.edit && (model.arch !== 'krea2' || !hasAssistantAdapter);
+  const dpoReferenceName = model.arch === 'krea2' ? 'Krea 2 Raw' : isVideoDpoArch ? 'MiniMax-H3' : 'MOSS';
   const isDpoActive = dpoEligible && jobConfig.config.process[0].train.loss_type === 'dpo';
+  const sequentialDpoPasses = isSequentialDpoPassesOn(jobConfig.config.process[0].train.dpo_sequential_video_passes);
   const dpoFeedback = jobConfig.config.process[0].train.dpo_feedback;
-  const isDpoFeedbackActive = dpoEligible && isDpoFeedbackEnabled(dpoFeedback);
+  // ranked-sample feedback captures still images; a video DPO arch (MiniMax-H3) is offline pairs only
+  const feedbackEligible = dpoEligible && isImageFeedbackEligible(model.arch);
+  const isDpoFeedbackActive = feedbackEligible && isDpoFeedbackEnabled(dpoFeedback);
   const showDpoBeta = isDpoActive || isDpoFeedbackActive;
   const feedbackEvery = isValidDpoFeedbackEvery(dpoFeedback?.every)
     ? dpoFeedback.every
@@ -103,10 +110,13 @@ export default function SimpleJob({
       { value: 'stepped', label: 'Stepped Recovery' },
     ];
     if (dpoEligible) {
-      options.push({ value: 'dpo', label: 'DPO (offline rejected-image pairs)' });
+      options.push({
+        value: 'dpo',
+        label: isVideoDpoArch ? 'DPO (offline chosen/rejected video pairs)' : 'DPO (offline rejected-image pairs)',
+      });
     }
     return options;
-  }, [dpoEligible]);
+  }, [dpoEligible, isVideoDpoArch]);
 
   const jobType = useMemo(() => {
     return jobTypeOptions.find(j => j.value === jobConfig.config.process[0].type);
@@ -848,7 +858,7 @@ export default function SimpleJob({
                         label="Periodic ranked sample feedback (online DPO)"
                         docKey="train.dpo_feedback"
                         checked={isDpoFeedbackActive}
-                        disabled={isDpoActive}
+                        disabled={isDpoActive || !feedbackEligible}
                         onChange={checked => {
                           if (checked) {
                             applyDpoFeedbackMode(jobConfig, setJobConfig);
@@ -863,7 +873,13 @@ export default function SimpleJob({
                         subsequent feedback updates. This is separate from offline DPO, keeps the ordinary target
                         folder, and does not change Loss Type.
                       </p>
-                      {isDpoActive && (
+                      {!feedbackEligible && (
+                        <p className="mt-2 text-xs text-amber-300">
+                          Ranked sample feedback captures still images. {dpoReferenceName} renders video latents even
+                          for a single frame, so this architecture trains on offline chosen/rejected pairs only.
+                        </p>
+                      )}
+                      {isDpoActive && feedbackEligible && (
                         <p className="mt-2 text-xs text-amber-300">
                           Periodic sample feedback uses an ordinary loss. Switch Loss Type away from offline DPO to
                           enable it; choosing offline DPO clears this online mode.
@@ -950,6 +966,26 @@ export default function SimpleJob({
                             ? `Offline DPO compares the trainable LoRA with the frozen ${dpoReferenceName} checkpoint using rejected dataset pairs.`
                             : 'Scales the online preference margin. The frozen reference is fixed by checkpoint content and configuration identity, not by the current trainable LoRA.'}
                       </p>
+                      {isDpoActive && isVideoDpoArch && (
+                        <>
+                          <Checkbox
+                            label="Sequential chosen/rejected passes (24 GB video DPO)"
+                            className="pt-2"
+                            docKey="train.dpo_sequential_video_passes"
+                            checked={sequentialDpoPasses}
+                            onChange={checked =>
+                              setJobConfig(
+                                checked ? undefined : false,
+                                'config.process[0].train.dpo_sequential_video_passes',
+                              )
+                            }
+                          />
+                          <p className="pt-2 text-xs text-gray-400">
+                            Each arm of a pair runs as its own forward so only one policy graph is alive at a time.
+                            Same loss and gradients as the doubled batch; one extra no-grad forward per pair.
+                          </p>
+                        </>
+                      )}
                     </>
                   )}
                   {modelArch?.additionalSections?.includes('train.audio_loss_multiplier') && (
@@ -1383,6 +1419,27 @@ export default function SimpleJob({
                           <p className="pt-2 text-xs text-gray-400">
                             Keep the same relative filename in the chosen and rejected folders.
                           </p>
+                          {isVideoDpoArch && (
+                            <>
+                              <TextInput
+                                label="DPO Pair Manifest (JSONL, alternative to the rejected folder)"
+                                docKey="datasets.dpo_pairs_path"
+                                className="pt-2"
+                                value={dataset.dpo_pairs_path ?? ''}
+                                onChange={value =>
+                                  setJobConfig(
+                                    value === '' ? undefined : value,
+                                    `config.process[0].datasets[${i}].dpo_pairs_path`,
+                                  )
+                                }
+                                placeholder="C:\path\to\dpo_candidates.jsonl"
+                              />
+                              <p className="pt-2 text-xs text-gray-400">
+                                One pair per line with prompt, chosen_video, rejected_video (optional control_path and
+                                weight). Set either this or the rejected folder, not both.
+                              </p>
+                            </>
+                          )}
                         </>
                       )}
                       {modelArch?.additionalSections?.includes('datasets.control_path') && (

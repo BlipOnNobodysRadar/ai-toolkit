@@ -14,6 +14,21 @@ export const isMossImageDpoEligible = (archName: string | undefined): boolean =>
 export const isImageDpoEligible = (archName: string | undefined): boolean =>
   isMossImageDpoEligible(archName) || archName === 'krea2';
 
+/** MiniMax-H3 fl2va (text-to-video and first-frame i2v) and its UI presets
+ * (`minimax_h3:e3`...). The ref2va / vsa / omni / image variants are not DPO targets. */
+export const isVideoDpoEligible = (archName: string | undefined): boolean =>
+  archName === 'minimax_h3' || (typeof archName === 'string' && archName.startsWith('minimax_h3:'));
+
+export const isDpoEligible = (archName: string | undefined): boolean =>
+  isImageDpoEligible(archName) || isVideoDpoEligible(archName);
+
+/** Periodic ranked-sample feedback archives still images and encodes each to one 4D latent. A video DPO
+ * architecture renders video latents even for a single frame, so it never qualifies (offline pairs only). */
+export const isImageFeedbackEligible = (archName: string | undefined): boolean => !isVideoDpoEligible(archName);
+
+/** Sequential chosen/rejected micro-passes: omitted = automatic (on for video latents). */
+export const isSequentialDpoPassesOn = (value: unknown): boolean => value !== false;
+
 export const isValidDpoBeta = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0;
 
@@ -114,6 +129,11 @@ export const applyDpoFeedbackMode = (
   if (process.train.loss_type === 'dpo') {
     return false;
   }
+  // Feedback captures still images (one 4D latent per sample). A video architecture (MiniMax-H3) renders video
+  // latents even for a still, so the trainer refuses train.dpo_feedback there: offline pairs only.
+  if (!isImageFeedbackEligible(process.model.arch)) {
+    return false;
+  }
   const current = isDpoFeedbackEnabled(process.train.dpo_feedback)
     ? process.train.dpo_feedback
     : null;
@@ -139,6 +159,11 @@ const clearDpoObjective = (setJobConfig: (value: any, key: string) => void) => {
   for (const field of ['dpo_beta', 'dpo_anchor_weight', 'dpo_sft_weight']) {
     setJobConfig(undefined, `config.process[0].train.${field}`);
   }
+};
+
+/** Offline-only pass layout switch; it has no consumer outside loss_type: dpo. */
+const clearDpoPassLayout = (setJobConfig: (value: any, key: string) => void) => {
+  setJobConfig(undefined, 'config.process[0].train.dpo_sequential_video_passes');
 };
 
 /** Turn off only interleaved feedback. Offline DPO keeps its beta; a standard
@@ -183,8 +208,14 @@ export const clearDpoConfig = (
   if (!isDpoFeedbackEnabled(process.train.dpo_feedback)) {
     clearDpoObjective(setJobConfig);
   }
-  jobConfig.config.process[0].datasets.forEach((_, i) => {
+  if (process.train.dpo_sequential_video_passes !== undefined) {
+    clearDpoPassLayout(setJobConfig);
+  }
+  jobConfig.config.process[0].datasets.forEach((dataset, i) => {
     setJobConfig(undefined, `config.process[0].datasets[${i}].rejected_path`);
+    if (dataset.dpo_pairs_path !== undefined) {
+      setJobConfig(undefined, `config.process[0].datasets[${i}].dpo_pairs_path`);
+    }
   });
 };
 
@@ -231,16 +262,27 @@ export const handleModelArchChange = (
   // update the defaults when a model is selected
   const newArch = modelArchs.find(model => model.name === newArchName);
 
-  const newArchSupportsDpo = isImageDpoEligible(newArchName);
-
-  // DPO fields are only valid on an eligible non-edit image text-to-image arch.
-  // This covers both offline DPO and periodic ranked-sample feedback.
-  if (!newArchSupportsDpo) {
-    if (jobConfig.config.process[0].train.loss_type === 'dpo') {
+  const currentTrain = jobConfig.config.process[0].train;
+  // Offline preference pairs are valid on the image DPO archs and on MiniMax-H3 fl2va (video pairs, every
+  // preset); periodic ranked-sample feedback stays image-only.
+  const keepsOfflineDpo = isDpoEligible(newArchName);
+  const keepsFeedback = isImageDpoEligible(newArchName);
+  if (!keepsOfflineDpo) {
+    if (currentTrain.loss_type === 'dpo') {
       setJobConfig('mse', 'config.process[0].train.loss_type');
     }
-    clearDpoObjective(setJobConfig);
+    if (currentTrain.dpo_sequential_video_passes !== undefined) {
+      clearDpoPassLayout(setJobConfig);
+    }
+  }
+  if (!keepsFeedback) {
     setJobConfig(undefined, 'config.process[0].train.dpo_feedback');
+  }
+  const objectiveStillUsed =
+    (keepsOfflineDpo && currentTrain.loss_type === 'dpo') ||
+    (keepsFeedback && isDpoFeedbackEnabled(currentTrain.dpo_feedback));
+  if (!keepsOfflineDpo || (!keepsFeedback && !objectiveStillUsed)) {
+    clearDpoObjective(setJobConfig);
   }
 
   // update vram setting
@@ -283,8 +325,10 @@ export const handleModelArchChange = (
   const datasets = jobConfig.config.process[0].datasets.map(dataset => {
     const newDataset = objectCopy(dataset);
     newDataset.controls = controls;
-    if (!newArchSupportsDpo) {
+    if (!keepsOfflineDpo) {
+      // both pair sources go: a stale dpo_pairs_path next to loss_type mse is a config the trainer rejects
       delete newDataset.rejected_path;
+      delete newDataset.dpo_pairs_path;
     }
     if (hasMultiControlPaths) {
       // make sure the config has the multi control paths

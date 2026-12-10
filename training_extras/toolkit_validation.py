@@ -3,6 +3,7 @@ import copy
 import json
 import os
 import random
+from copy import copy as shallow_copy
 from time import perf_counter
 import warnings
 from contextlib import contextmanager, nullcontext
@@ -40,9 +41,33 @@ def _raw_value(raw, key, default=None):
     return getattr(raw, key, default)
 
 
+def _is_preference_dataset(raw):
+    return bool(_raw_value(raw, 'rejected_path') or _raw_value(raw, 'dpo_pairs_path'))
+
+
+def _manifest_rows(manifest_path):
+    if not manifest_path or not os.path.isfile(str(manifest_path)):
+        return []
+    try:
+        from toolkit.data_loader import read_dpo_pairs_manifest
+        return read_dpo_pairs_manifest(str(manifest_path), default_caption='(revision probe)')
+    except Exception:
+        return []
+
+
+def _manifest_media_paths(manifest_path):
+    """Chosen/rejected/control files named by a JSONL pair manifest (for overlap checks)."""
+    paths = []
+    for row in _manifest_rows(manifest_path):
+        for key in ('chosen', 'rejected', 'control_path'):
+            if row.get(key):
+                paths.append(row[key])
+    return paths
+
+
 def _is_paired_validation(cfg):
     datasets = list(getattr(cfg, 'datasets', None) or [])
-    return any(bool(_raw_value(d, 'rejected_path')) for d in datasets)
+    return any(_is_preference_dataset(d) for d in datasets)
 
 
 def _normalized_root(path):
@@ -75,6 +100,7 @@ def _training_roots(trainer):
             getattr(dataset, 'folder_path', None) or getattr(dataset, 'dataset_path', None),
             getattr(dataset, 'rejected_path', None),
         ])
+        roots.extend(_manifest_media_paths(getattr(dataset, 'dpo_pairs_path', None)))
     return [root for root in roots if root]
 
 
@@ -87,11 +113,11 @@ def _validate_paired_validation_config(trainer, cfg):
     conditioning/control branch that exists on only one arm.
     """
     datasets = list(getattr(cfg, 'datasets', None) or [])
-    flags = [bool(_raw_value(raw, 'rejected_path')) for raw in datasets]
+    flags = [_is_preference_dataset(raw) for raw in datasets]
     if any(flags) and not all(flags):
         raise ValueError(
             'Cannot mix paired and unpaired validation datasets: either every '
-            'validation dataset has rejected_path or none do'
+            'validation dataset has rejected_path / dpo_pairs_path or none do'
         )
     if not any(flags):
         return False
@@ -108,24 +134,32 @@ def _validate_paired_validation_config(trainer, cfg):
     from toolkit.data_loader import validate_dpo_config_options, validate_dpo_roots
 
     train_arms = _training_roots(trainer)
+    allow_control = bool(getattr(getattr(trainer, 'sd', None), 'encode_control_in_text_embeddings', False))
     for raw in datasets:
         if isinstance(raw, DatasetConfig):
             probe = raw
             chosen = raw.folder_path or raw.dataset_path
             rejected = raw.rejected_path
+            manifest = raw.dpo_pairs_path
         else:
             probe = DatasetConfig(**raw)
             chosen = raw.get('folder_path') or raw.get('dataset_path')
             rejected = raw.get('rejected_path')
+            manifest = raw.get('dpo_pairs_path')
         if getattr(probe, 'is_reg', False):
             raise ValueError('Paired DPO validation cannot use regression datasets')
-        validate_dpo_config_options(probe)
-        validate_dpo_roots(chosen, rejected)
-
-        val_arms = (
-            ('chosen', chosen),
-            ('rejected', rejected),
-        )
+        validate_dpo_config_options(probe, allow_control=allow_control)
+        if manifest:
+            # manifest pairs: every named file is a validation arm
+            val_arms = tuple(('manifest', path) for path in _manifest_media_paths(manifest))
+            if not val_arms:
+                raise ValueError(f'Paired DPO validation manifest has no readable pairs: {manifest}')
+        else:
+            validate_dpo_roots(chosen, rejected)
+            val_arms = (
+                ('chosen', chosen),
+                ('rejected', rejected),
+            )
         for arm_name, arm_root in val_arms:
             for train_root in train_arms:
                 if _roots_overlap(arm_root, train_root):
@@ -495,16 +529,34 @@ def _config_revision(config):
     return json.dumps(config, sort_keys=True, default=lambda obj: vars(obj) if hasattr(obj, '__dict__') else str(obj))
 
 
-def _setup_revision(cfg):
+def _setup_revision(cfg, sd=None):
     # setup() freezes a loader draw. Rebuild it if either arm, its captions, or
     # a JSON dataset index changes on disk between validation passes.
+    from toolkit.config_modules import DatasetConfig, preprocess_dataset_raw_config
+    from toolkit.data_loader import _list_image_files, image_extensions, video_extensions
+    from .rawr_stochastic import effective_pair_controls
+
+    options = [d if isinstance(d, dict) else vars(d) for d in cfg.datasets]
+    datasets = [DatasetConfig(**d) for d in preprocess_dataset_raw_config(options)]
+    extensions = image_extensions + (video_extensions if getattr(sd, 'is_video', True) else [])
     files = set()
-    for dataset in cfg.datasets:
-        for root in (_config_path(dataset), _raw_value(dataset, 'rejected_path')):
+    for dataset in datasets:
+        pairs_path = dataset.dpo_pairs_path
+        if pairs_path:
+            files.add(os.fspath(pairs_path))
+            for row in _manifest_rows(pairs_path):
+                files.update((row['chosen'], row['rejected']))
+                files.update(effective_pair_controls(dataset, row['chosen'], row['control_path'], sd))
+            continue
+        chosen_root = _config_path(dataset)
+        for root in (chosen_root, dataset.rejected_path):
             if root:
                 files.update(_collect_files_from_root(root))
                 if os.path.isfile(root):
                     files.add(os.fspath(root))
+        if dataset.control_path and chosen_root:
+            for path in _list_image_files(chosen_root, extensions):
+                files.update(effective_pair_controls(dataset, path, None, sd))
     manifest = []
     for path in sorted(files):
         try:
@@ -512,7 +564,7 @@ def _setup_revision(cfg):
         except FileNotFoundError:
             continue
         manifest.append((path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
-    return (_config_revision(cfg.datasets), cfg.seed, cfg.max_batches,
+    return (_config_revision(datasets), cfg.seed, cfg.max_batches,
             getattr(cfg, 'resolution', None), tuple(manifest))
 
 
@@ -524,8 +576,15 @@ def setup(trainer):
     paired_validation = _is_paired_validation(cfg)
     if paired_validation:
         _validate_paired_validation_config(trainer, cfg)
+    # Paired video validation may condition on the chosen clip's first frame
+    # (i2v keyframe); it is cached below like the latents. Control images are
+    # admitted for paired validation when the model folds them into its text
+    # embedding (per item, as the training cache pass does); otherwise out.
+    controls_in_te = paired_validation and bool(getattr(trainer.sd, 'encode_control_in_text_embeddings', False))
     if trainer.train_config.train_text_encoder or getattr(trainer.sd, 'is_edit', False) or any(
-            _raw_value(d, 'do_i2v', False) or _raw_value(d, 'control_path') for d in cfg.datasets):
+            (_raw_value(d, 'do_i2v', False) and not paired_validation)
+            or (_raw_value(d, 'control_path') and not controls_in_te)
+            for d in cfg.datasets):
         raise ValueError(
             'Cached held-out validation requires a frozen text encoder and '
             'plain image/video conditioning'
@@ -558,37 +617,16 @@ def setup(trainer):
 
     cache = []
     device, dtype = trainer.device_torch, trainer.sd.torch_dtype
-    trainer.sd.set_device_state_preset('cache_latents')
-    try:
-        with torch.no_grad(), fixed_rng(cfg.seed, device), disable_noise_augmentation(trainer):
-            loader = get_dataloader_from_datasets(configs, 1, trainer.sd)
-            for batch in islice(loader, cfg.max_batches):
-                # Validation uses explicit fixed sigmas below, never advances curriculum.
-                batch._clean_share_validation = True
-                if paired_validation:
-                    from toolkit.diffusion_dpo import paired_batch
-
-                    paired = paired_batch(batch)
-                    _, noise, timesteps, prompts, _ = trainer.process_general_training_batch(
-                        paired, shared_pair_noise=True
-                    )
-                    _validate_paired_batch_cache(batch, paired, prompts, noise, timesteps)
-                    trainer.sd.text_encoder_to(device)
-                    embeds = trainer.sd.encode_prompt(prompts).detach().to(
-                        'cpu', dtype=torch.float32
-                    )
-                    pair_count = len(batch.file_items)
-                    _embedding_batch_size(embeds, pair_count)
-                    cache.append({
-                        'latents': paired.latents.detach().to('cpu', dtype=torch.float32),
-                        'noise': noise[:pair_count].detach().to('cpu', dtype=torch.float32),
-                        'embeds': embeds,
-                        'loss_multipliers': list(batch.loss_multiplier_list),
-                        'chosen_image_ids': [
-                            _relative_chosen_image_id(item) for item in batch.file_items
-                        ],
-                    })
-                else:
+    if paired_validation:
+        cache = _setup_paired(trainer, cfg, configs, device, dtype)
+    else:
+        trainer.sd.set_device_state_preset('cache_latents')
+        try:
+            with torch.no_grad(), fixed_rng(cfg.seed, device), disable_noise_augmentation(trainer):
+                loader = get_dataloader_from_datasets(configs, 1, trainer.sd)
+                for batch in islice(loader, cfg.max_batches):
+                    # Validation uses explicit fixed sigmas below, never advances curriculum.
+                    batch._clean_share_validation = True
                     _, noise, _, prompts, _ = trainer.process_general_training_batch(batch)
                     trainer.sd.text_encoder_to(device)
                     embeds = trainer.sd.encode_prompt(prompts).detach().to(
@@ -597,14 +635,129 @@ def setup(trainer):
                     batch.latents = batch.latents.detach().to('cpu', dtype=torch.float32)
                     noise = noise.detach().to('cpu', dtype=torch.float32)
                     cache.append((batch, noise, embeds))
-    finally:
-        trainer.sd.restore_device_state()
+        finally:
+            trainer.sd.restore_device_state()
     if not cache:
         raise ValueError('Validation dataset has no usable batches')
     trainer._validation_cache = {'native_batches': cache}
     if paired_validation:
         trainer._validation_cache['paired'] = True
-        trainer._validation_cache['setup_revision'] = _setup_revision(cfg)
+        trainer._validation_cache['setup_revision'] = _setup_revision(cfg, trainer.sd)
+
+
+def _conditioning_item(item):
+    """What the text-encoder stage needs from a pair's chosen item, without its pixels."""
+    return SimpleNamespace(
+        path=getattr(item, 'path', None),
+        rejected_path=getattr(item, 'rejected_path', None),
+        dpo_pair_paths=getattr(item, 'dpo_pair_paths', None),
+        control_path=getattr(item, 'control_path', None),
+        crop_width=getattr(item, 'crop_width', None),
+        crop_height=getattr(item, 'crop_height', None),
+    )
+
+
+def _encode_paired_arms(trainer, batch, device, dtype):
+    """VAE stage for one held pair batch whose arms arrived as pixels.
+
+    Each arm goes through the trainer's own preprocessing and VAE on its own,
+    and its raw pixels are released before the other arm is encoded, so at most
+    one arm's raw video is alive next to the VAE. The chosen clips' first frames
+    (i2v) go through the model's keyframe recipe. Cached latents pass through.
+    """
+    if getattr(batch, 'latents', None) is not None:
+        return
+    dataset_config = getattr(batch, 'dataset_config', None)
+    num_frames = int(getattr(batch, 'num_frames', 1) or 1)
+    do_i2v = bool(getattr(dataset_config, 'do_i2v', False)) and num_frames > 1
+    for arm in ('chosen', 'rejected'):
+        pixels = batch.tensor if arm == 'chosen' else batch.rejected_tensor
+        if pixels is None:
+            raise ValueError(f'DPO validation batch has neither latents nor pixels for its {arm} arm')
+        if arm == 'chosen' and do_i2v and getattr(batch, 'first_frame_latents', None) is None:
+            if pixels.ndim != 5:
+                raise ValueError('i2v paired validation needs the chosen clips\' first frames')
+            # one keyframe per call, as the latent cacher does: the H3 recipe reseeds its
+            # posterior draw per call, so a B>1 call would give row 2 another latent than
+            # the one cached for that clip during training
+            from toolkit.dataloader_mixins import encode_first_frame_latents_per_item
+            batch.first_frame_latents = encode_first_frame_latents_per_item(
+                trainer.sd, pixels[:, 0].to(device, dtype=dtype)).detach()
+        view = shallow_copy(batch)
+        view.tensor = pixels
+        view.latents = None
+        view.rejected_tensor = None
+        view.rejected_latents = None
+        trainer.process_general_training_batch(view)
+        latents = view.latents.detach()
+        if arm == 'chosen':
+            batch.latents, batch.tensor = latents, None
+        else:
+            batch.rejected_latents, batch.rejected_tensor = latents, None
+        del view, pixels, latents
+
+
+def _setup_paired(trainer, cfg, configs, device, dtype):
+    """Two device stages: VAE (arms one at a time) for every held batch, then the text encoder."""
+    from toolkit.data_loader import get_dataloader_from_datasets
+    from toolkit.diffusion_dpo import encode_pair_prompts, paired_batch
+
+    cache, pending = [], []
+    with torch.no_grad(), fixed_rng(cfg.seed, device), disable_noise_augmentation(trainer):
+        # stage 1: the VAE is the only active module; the text encoder stays parked
+        trainer.sd.set_device_state_preset('cache_latents')
+        try:
+            loader = get_dataloader_from_datasets(configs, 1, trainer.sd)
+            for batch in islice(loader, cfg.max_batches):
+                # Validation uses explicit fixed sigmas below, never advances curriculum.
+                batch._clean_share_validation = True
+                _encode_paired_arms(trainer, batch, device, dtype)
+                paired = paired_batch(batch)
+                _, noise, timesteps, prompts, _ = trainer.process_general_training_batch(
+                    paired, shared_pair_noise=True
+                )
+                _validate_paired_batch_cache(batch, paired, prompts, noise, timesteps)
+                pair_count = len(batch.file_items)
+                entry = {
+                    'latents': paired.latents.detach().to('cpu', dtype=torch.float32),
+                    'noise': noise[:pair_count].detach().to('cpu', dtype=torch.float32),
+                    'loss_multipliers': list(batch.loss_multiplier_list),
+                    'chosen_image_ids': [
+                        _relative_chosen_image_id(item) for item in batch.file_items
+                    ],
+                }
+                dataset_config = getattr(batch, 'dataset_config', None)
+                if paired.latents.ndim == 5:
+                    # video pairs: the model needs the frame count and, for
+                    # i2v, the chosen clip's keyframe latent on both arms
+                    entry['num_frames'] = int(getattr(batch, 'num_frames', 1) or 1)
+                    entry['do_i2v'] = bool(getattr(dataset_config, 'do_i2v', False)) and entry['num_frames'] > 1
+                    if entry['do_i2v']:
+                        first_frames = getattr(batch, 'first_frame_latents', None)
+                        if first_frames is None:
+                            raise ValueError('i2v paired validation needs the chosen clips\' first frames')
+                        entry['first_frame_latents'] = first_frames.detach().to('cpu')
+                # the batch (and its items' pixels) is released here; the text stage
+                # keeps only captions, control paths and the pair geometry
+                pending.append((entry, list(prompts), [_conditioning_item(item) for item in batch.file_items]))
+                del paired, batch
+        finally:
+            trainer.sd.restore_device_state()
+        if not pending:
+            return cache
+        # stage 2: the text encoder is the only active module, after the VAE is parked
+        trainer.sd.set_device_state_preset('cache_text_encoder')
+        try:
+            restore_encoder = getattr(trainer.sd, 'validation_text_encoder', nullcontext)
+            with restore_encoder():
+                for entry, prompts, items in pending:
+                    embeds = encode_pair_prompts(trainer.sd, items, prompts).detach().to('cpu', dtype=torch.float32)
+                    _embedding_batch_size(embeds, len(items))
+                    entry['embeds'] = embeds
+                    cache.append(entry)
+        finally:
+            trainer.sd.restore_device_state()
+    return cache
 
 
 def _tensor_revision(tensor):
@@ -710,13 +863,30 @@ def _validate_paired(trainer, cfg, phase, device, dtype):
                 elif noise_cpu.shape[0] != pair_count:
                     raise ValueError('Cached DPO validation noise is not one value per pair')
 
+                # Video pairs run each arm as its own pass (one graph-free
+                # forward per arm) with the chosen clip's keyframe on both.
+                sequential = pair_latents_cpu.ndim == 5
+                first_frames_cpu = cached.get('first_frame_latents')
+                arm_condition = None
+                if sequential:
+                    arm_condition = SimpleNamespace(
+                        num_frames=cached.get('num_frames', 1),
+                        dataset_config=SimpleNamespace(do_i2v=bool(cached.get('do_i2v', False)), do_audio=False),
+                        first_frame_latents=None,
+                        tensor=None,
+                        audio_latents=None,
+                        audio_data=None,
+                    )
+
                 # Each cache entry belongs to this dataset batch, including both arms and its prompt.
                 reference_by_sigma = {}
                 if use_cache:
                     data_key = (tuple(chosen_ids), _tensor_revision(pair_latents_cpu),
                                 _tensor_revision(cached['noise']), _conditioning_revision(embeds_cpu),
                                 getattr(cfg, 'seed', 42) + batch_index, dtype, device,
-                                torch.is_autocast_enabled(device.type), torch.get_autocast_dtype(device.type))
+                                torch.is_autocast_enabled(device.type), torch.get_autocast_dtype(device.type),
+                                None if first_frames_cpu is None else _tensor_revision(first_frames_cpu),
+                                cached.get('num_frames'), cached.get('do_i2v'))
                     if cached.get("reference_inputs") != data_key:
                         cached["reference_inputs"] = data_key
                         cached.pop("reference_errors", None)
@@ -740,17 +910,44 @@ def _validate_paired(trainer, cfg, phase, device, dtype):
                         embeds = embeds_cpu.clone().to(device, dtype=dtype)
                         conditioning = concat_prompt_embeds([embeds, embeds])
 
+                        if sequential:
+                            # one aux-noise store per (batch, sigma): the reference
+                            # and policy passes of both arms share the same draw
+                            arm_condition.aux_noise = {}
+                            arm_condition.aux_noise_rows = pair_count
+                            arm_condition.latents = latents[:pair_count]
+                            if first_frames_cpu is not None:
+                                arm_condition.first_frame_latents = first_frames_cpu.to(device)
+                            arm_slices = (slice(0, pair_count), slice(pair_count, 2 * pair_count))
+
                         reference = reference_by_sigma.get(float(sigma))
                         cache_miss = reference is None
                         if cache_miss:
                             # Isolate reference RNG so a hit and a miss leave the same policy draw.
                             with fixed_rng(getattr(cfg, 'seed', 42) + batch_index, device):
-                                reference = reference_errors(trainer, noisy, timesteps, conditioning, target)
+                                if sequential:
+                                    parts = []
+                                    for arm, s in zip(('chosen', 'rejected'), arm_slices):
+                                        arm_condition.dpo_arm = arm
+                                        parts.append(reference_errors(
+                                            trainer, noisy[s], timesteps[s], embeds, target[s], batch=arm_condition))
+                                    reference = torch.cat(parts)
+                                else:
+                                    reference = reference_errors(trainer, noisy, timesteps, conditioning, target)
                         else:
                             cache_hits += 1
                             reference = reference.to(device)
-                        policy_pred = trainer.predict_noise(noisy, timesteps, conditioning)
-                        policy = prediction_errors(policy_pred, target)
+                        if sequential:
+                            parts = []
+                            for arm, s in zip(('chosen', 'rejected'), arm_slices):
+                                arm_condition.dpo_arm = arm
+                                parts.append(prediction_errors(
+                                    trainer.predict_noise(noisy[s], timesteps[s], embeds, batch=arm_condition),
+                                    target[s]))
+                            policy = torch.cat(parts)
+                        else:
+                            policy_pred = trainer.predict_noise(noisy, timesteps, conditioning)
+                            policy = prediction_errors(policy_pred, target)
                         margins = preference_logits(
                             policy, reference, trainer.train_config.dpo_beta
                         )
@@ -834,7 +1031,7 @@ def validate(trainer, phase='periodic'):
     cfg = trainer.train_config.validation_config
     cache = getattr(trainer, '_validation_cache', None) or {}
     if isinstance(cache, dict) and (
-        ('setup_revision' in cache and cache['setup_revision'] != _setup_revision(cfg))
+        ('setup_revision' in cache and cache['setup_revision'] != _setup_revision(cfg, trainer.sd))
         or (cache.get('native_batches') and not cache.get('paired') and _is_paired_validation(cfg))
     ):
         setup(trainer)

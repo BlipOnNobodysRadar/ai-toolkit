@@ -160,7 +160,32 @@ const docs: { [key: string]: ConfigDoc } = {
         DPO preference training pairs each chosen image in the target dataset with a rejected image in this folder. The
         rejected folder must contain the same relative filenames (and matching image extensions) as the chosen folder.
         Prefer ordinary image pairs with a shared caption next to the chosen image. MOSS-Image edit training is not
-        supported for DPO.
+        supported for DPO. MiniMax-H3 video pairs work the same way with clips (same relative filename in both
+        folders, both arms decoded with identical frame selection) and need cached latents.
+      </>
+    ),
+  },
+  'datasets.dpo_pairs_path': {
+    title: 'DPO Pair Manifest (JSONL)',
+    description: (
+      <>
+        An alternative to the rejected folder: a JSONL file with one preference pair per line, as written by the
+        video-temporal-qa <code>dpo_bridge</code>. Each row names <code>chosen_video</code> (or <code>chosen</code>) and{' '}
+        <code>rejected_video</code> (or <code>rejected</code>), the shared <code>prompt</code>, and optionally a shared{' '}
+        <code>control_path</code> image and a per-pair <code>weight</code>. Placeholder prompts are refused unless the
+        dataset has a default caption. Metadata such as <code>margin</code> or CPU metrics is ignored by the loss.
+      </>
+    ),
+  },
+  'train.dpo_sequential_video_passes': {
+    title: 'Sequential chosen/rejected passes',
+    description: (
+      <>
+        Runs the chosen and rejected arms of every preference pair as separate forward passes so only one policy
+        graph is alive at a time, instead of one doubled batch. The loss and gradients are mathematically identical;
+        the sequential layout costs one extra no-grad forward per pair and roughly halves activation memory, which
+        is what keeps 90 to 124 frame MiniMax-H3 pairs inside 24 GB. Leave it on (the default for video latents);
+        turn it off only for small image pairs where the doubled batch is faster.
       </>
     ),
   },

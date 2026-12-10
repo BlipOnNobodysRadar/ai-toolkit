@@ -36,8 +36,15 @@ const MOSS_UI_ARCH = {
   disableSections: [],
   additionalSections: [],
 };
+const H3_UI_ARCH = {
+  name: 'minimax_h3',
+  group: 'video',
+  defaults: {},
+  disableSections: [],
+  additionalSections: ['datasets.num_frames'],
+};
 ts.mock('@/extensions/modelArchs', {
-  useModelArchs: () => ({ archs: [MOSS_UI_ARCH], groupedModelOptions: [] }),
+  useModelArchs: () => ({ archs: [MOSS_UI_ARCH, H3_UI_ARCH], groupedModelOptions: [] }),
 });
 
 const { setNestedValue } = require(ts.uiPath('src/utils/hooks.tsx'));
@@ -317,6 +324,51 @@ test('SimpleJob disables online feedback while offline DPO is selected and its s
   assert.equal(h.state.config.process[0].train.disable_sampling, false);
   assert.deepEqual(h.state.config.process[0].sample.samples, [{ prompt: DPO_FEEDBACK_PROMPT_FALLBACK }]);
   r.unmount();
+});
+
+// Astra re-audit: image-only feedback is gated off on MiniMax-H3 (video latents even for a still)
+test('SimpleJob disables ranked feedback on MiniMax-H3, explains why, and its toggle writes nothing', () => {
+  const job = freshJob();
+  job.config.process[0].model.arch = 'minimax_h3';
+  job.config.process[0].train.loss_type = 'mse';
+  job.config.process[0].datasets[0].num_frames = 124;
+  const h = stateHarness(job);
+  const r = renderHook(props => SimpleJob(props), uiProps(h.state, h.setJobConfig));
+  const toggle = findNode(r.result.current, node => node.props?.label === 'Periodic ranked sample feedback (online DPO)');
+  assert.ok(toggle, 'the switch is shown (disabled) so the reason can be read');
+  assert.equal(toggle.props.disabled, true);
+  assert.equal(toggle.props.checked, false);
+  assert.ok(findText(r.result.current, 'renders video latents even'), 'the video-latent reason is rendered');
+  assert.equal(findText(r.result.current, 'Switch Loss Type away from offline DPO'), null);
+  toggle.props.onChange(true);
+  assert.deepEqual(h.calls, [], 'the refused action persists nothing');
+  assert.equal('dpo_feedback' in h.state.config.process[0].train, false);
+  r.unmount();
+
+  // a hand-edited H3 config carrying a stale dpo_feedback object renders as inactive: no cadence controls
+  const stale = freshJob();
+  stale.config.process[0].model.arch = 'minimax_h3';
+  stale.config.process[0].train.loss_type = 'mse';
+  stale.config.process[0].train.dpo_feedback = { every: 12, start_after: 3 };
+  stale.config.process[0].train.dpo_beta = 100;
+  const s = renderHook(props => SimpleJob(props), uiProps(stale));
+  const tree = s.result.current;
+  const staleToggle = findNode(tree, node => node.props?.label === 'Periodic ranked sample feedback (online DPO)');
+  assert.equal(staleToggle.props.checked, false);
+  assert.equal(staleToggle.props.disabled, true);
+  assert.equal(findNode(tree, node => node.props?.label === 'Feedback Every (successful optimizer updates)'), null);
+  assert.equal(findNode(tree, node => node.props?.label === 'Feedback DPO Beta'), null);
+  s.unmount();
+
+  // MOSS keeps the switch enabled with no video-latent note
+  const moss = freshJob();
+  moss.config.process[0].model.arch = 'moss_image';
+  moss.config.process[0].train.loss_type = 'mse';
+  const m = renderHook(props => SimpleJob(props), uiProps(moss));
+  const mossToggle = findNode(m.result.current, node => node.props?.label === 'Periodic ranked sample feedback (online DPO)');
+  assert.equal(mossToggle.props.disabled, false);
+  assert.equal(findText(m.result.current, 'renders video latents even'), null);
+  m.unmount();
 });
 
 test('only the Krea Raw T2I preset adds eligibility alongside the existing MOSS presets', () => {

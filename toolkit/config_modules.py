@@ -619,6 +619,14 @@ class TrainConfig:
         self.dpo_beta = kwargs.get('dpo_beta', 100.0)
         self.dpo_anchor_weight = kwargs.get('dpo_anchor_weight', 0.0)
         self.dpo_sft_weight = kwargs.get('dpo_sft_weight', 0.0)
+        # Run the chosen and rejected arms of a preference pair as separate
+        # micro-passes (one policy graph alive at a time) instead of one 2B
+        # concatenated forward. None = automatic: on for video latents
+        # (B, C, T, H, W), off for images. The loss and gradients are
+        # mathematically identical either way (see toolkit/diffusion_dpo.py).
+        self.dpo_sequential_video_passes = kwargs.get('dpo_sequential_video_passes', None)
+        if self.dpo_sequential_video_passes is not None and not isinstance(self.dpo_sequential_video_passes, bool):
+            raise ValueError('dpo_sequential_video_passes must be true, false or omitted (automatic)')
         if self.loss_type == 'dpo' or self.dpo_feedback is not None:
             if (isinstance(self.dpo_beta, bool) or not isinstance(self.dpo_beta, (int, float))
                     or not math.isfinite(self.dpo_beta) or self.dpo_beta <= 0):
@@ -1100,6 +1108,14 @@ class SliderConfig:
 
 ControlTypes = Literal['depth', 'line', 'pose', 'inpaint', 'mask', 'sapiens2_mask']
 
+
+def dataset_is_preference(config) -> bool:
+    """True when a dataset config (or raw dict) carries DPO preference pairs,
+    either as a rejected folder tree or as a JSONL pair manifest."""
+    if isinstance(config, dict):
+        return bool(config.get('rejected_path') or config.get('dpo_pairs_path'))
+    return bool(getattr(config, 'rejected_path', None) or getattr(config, 'dpo_pairs_path', None))
+
 class DatasetConfig:
     """
     Dataset config for sd-datasets
@@ -1121,6 +1137,16 @@ class DatasetConfig:
         self.rejected_path: Union[str, None] = kwargs.get('rejected_path', None)
         if self.rejected_path == '':
             self.rejected_path = None
+        # Alternative to rejected_path: a JSONL manifest of preference pairs, one
+        # object per line with prompt, chosen (or chosen_video/chosen_image) and
+        # rejected (or rejected_video/rejected_image) paths, and optional
+        # control_path (shared conditioning image) and weight/margin (per-pair
+        # loss multiplier). Built for video pairs (RL-011 dpo_bridge output).
+        self.dpo_pairs_path: Union[str, None] = kwargs.get('dpo_pairs_path', None)
+        if self.dpo_pairs_path == '':
+            self.dpo_pairs_path = None
+        if self.dpo_pairs_path is not None and self.rejected_path is not None:
+            raise ValueError('dataset.dpo_pairs_path and dataset.rejected_path are alternatives; set one')
 
         self.default_caption: str = kwargs.get('default_caption', None)
         # trigger word for just this dataset

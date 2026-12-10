@@ -37,6 +37,7 @@ Conventions bridged to ai-toolkit:
 """
 
 import os
+from contextlib import contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, List, Optional
 
@@ -59,6 +60,7 @@ from toolkit.models.v2.resolver import (
     resolve_comfy_file,
 )
 from toolkit.paths import MODELS_PATH
+from toolkit.unloader import FakeTextEncoder, unload_text_encoder
 from toolkit.util.comfy_quant_import import import_comfy_quantized_layers
 from toolkit.util.ostris_quant import OstrisLinear
 from toolkit.samplers.custom_flowmatch_sampler import (
@@ -571,6 +573,27 @@ class MinimaxH3Model(BaseModel):
         flush()
         return tokenizer, processor, text_encoder
 
+    def _load_and_prepare_text_encoder(self):
+        tokenizer, processor, text_encoder = self._load_text_encoder()
+        if any(isinstance(m, OstrisLinear) for m in text_encoder.modules()):
+            # Already nvfp4/int8 quantized; aitk_post_load skips quantize_te.
+            text_encoder.aitk_is_quantized = True
+        text_encoder.aitk_post_load(**self.component_load_kwargs("te"))
+        flush()
+        return tokenizer, processor, text_encoder
+
+    @contextmanager
+    def validation_text_encoder(self):
+        """Make the frozen encoder available for the held-cache text stage."""
+        if not isinstance(self.text_encoder, FakeTextEncoder):
+            yield
+            return
+        _, _, self.text_encoder = self._load_and_prepare_text_encoder()
+        try:
+            yield
+        finally:
+            unload_text_encoder(self)
+
     def _load_vaes(self) -> MiniMaxH3VaeBundle:
         self.print_and_status_update("Loading video VAE")
         video_vae = MiniMaxH3VideoVAE.load_model(self._resolve_comfy_file("video_vae"))
@@ -594,13 +617,7 @@ class MinimaxH3Model(BaseModel):
         )
         flush()
 
-        tokenizer, processor, text_encoder = self._load_text_encoder()
-        if any(isinstance(m, OstrisLinear) for m in text_encoder.modules()):
-            # already nvfp4/int8 quantized; aitk_post_load skips quantize_te
-            text_encoder.aitk_is_quantized = True
-        # quantize + offload + placement, all driven by model_config
-        text_encoder.aitk_post_load(**self.component_load_kwargs("te"))
-        flush()
+        tokenizer, processor, text_encoder = self._load_and_prepare_text_encoder()
 
         vae_bundle = self._load_vaes()
         # low_vram: the VAE comes up only around encode / decode
@@ -818,6 +835,35 @@ class MinimaxH3Model(BaseModel):
     # ------------------------------------------------------------------
     # Training forward
     # ------------------------------------------------------------------
+    @staticmethod
+    def _aux_noise(batch, key, shape, device, dtype):
+        """Noise drawn inside the forward (keyframe conditioning augmentation,
+        silent-audio rows). Ordinary training draws fresh noise on every call.
+        A batch carrying ``aux_noise`` (a dict) shares one draw across every
+        forward that sees that batch: DPO uses this so the reference and
+        policy passes, and the chosen and rejected arms, are conditioned
+        identically and their error difference measures only the LoRA.
+        ``aux_noise_rows`` (the pair count) makes a 2B concatenated pass tile
+        one B-row draw over both halves, matching per-arm passes exactly."""
+        store = getattr(batch, "aux_noise", None) if batch is not None else None
+        if not isinstance(store, dict):
+            return torch.randn(tuple(shape), device=device, dtype=dtype)
+        rows = int(shape[0])
+        noise = store.get(key)
+        if noise is None:
+            draw_rows = int(getattr(batch, "aux_noise_rows", 0) or 0)
+            if draw_rows <= 0 or rows % draw_rows != 0:
+                draw_rows = rows
+            noise = torch.randn((draw_rows, *shape[1:]), device=device, dtype=dtype)
+            store[key] = noise
+        if tuple(noise.shape[1:]) != tuple(shape[1:]) or rows % noise.shape[0] != 0:
+            raise ValueError(
+                f"shared aux noise {key!r} has shape {tuple(noise.shape)}; this forward needs {tuple(shape)}"
+            )
+        if noise.shape[0] != rows:
+            noise = noise.repeat(rows // noise.shape[0], *([1] * (noise.ndim - 1)))
+        return noise.to(device=device, dtype=dtype)
+
     def _build_condition(
         self, batch: "DataLoaderBatchDTO", latent_shape, device, dtype
     ):
@@ -852,7 +898,9 @@ class MinimaxH3Model(BaseModel):
             )
         if first_latents.ndim == 4:
             first_latents = first_latents.unsqueeze(2)
-        cond_noise = torch.randn_like(first_latents)
+        cond_noise = self._aux_noise(
+            batch, "keyframe_noise", first_latents.shape, first_latents.device, first_latents.dtype
+        )
         first_latents = (
             KEYFRAME_NOISE_AUG_T * first_latents
             + (1.0 - KEYFRAME_NOISE_AUG_T) * cond_noise
@@ -930,8 +978,8 @@ class MinimaxH3Model(BaseModel):
                     )
             # no soundtrack: silence (zeros) noised at the audio sigma rides
             # along without contributing to the loss
-            silence_rows = sa * torch.randn(
-                batch_size, expected_rows, 32, device=device, dtype=torch.float32
+            silence_rows = sa * self._aux_noise(
+                batch, "audio_silence", (batch_size, expected_rows, 32), device, torch.float32
             )
             # audio_target follows ai-toolkit's noise - clean convention (the
             # model's clean - noise audio pred is negated on return); audio_noisy

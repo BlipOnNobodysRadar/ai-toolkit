@@ -111,6 +111,10 @@ export interface DatasetConfig {
   batch_size?: number;
   folder_path: string;
   rejected_path?: string | null;
+  /** JSONL preference-pair manifest (prompt, chosen/rejected media, optional
+   * control_path and weight); an alternative to rejected_path, built for
+   * MiniMax-H3 video pairs. */
+  dpo_pairs_path?: string | null;
   mask_path: string | null;
   mask_min_value: number;
   default_caption: string;
@@ -204,6 +208,9 @@ export interface TrainConfig {
   dpo_anchor_weight?: number;
   /** Chosen denoising loss coefficient. Defaults to zero. */
   dpo_sft_weight?: number;
+  /** Run the chosen and rejected arms as separate micro-passes (one policy
+   * graph alive at a time). Omitted/null = automatic: on for video latents. */
+  dpo_sequential_video_passes?: boolean | null;
   /** Inline MOSS preference feedback from ranked gallery samples. This is
    * independent of offline DPO, which uses loss_type='dpo' and rejected
    * dataset folders. */
