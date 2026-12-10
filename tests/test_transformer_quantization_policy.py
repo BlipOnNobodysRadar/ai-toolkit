@@ -52,6 +52,8 @@ def test_h3_training_assistant_survives_real_linear_replacement(tmp_path, monkey
         load_model = MinimaxH3Model.load_model
         load_training_adapter = MinimaxH3Model.load_training_adapter
         convert_lora_weights_before_load = MinimaxH3Model.convert_lora_weights_before_load
+        # RL-001 moved the TE load + aitk_post_load into this helper; the _load_text_encoder stub still stops inside it
+        _load_and_prepare_text_encoder = MinimaxH3Model._load_and_prepare_text_encoder
         lora_keys_use_comfy_prefix = True
         target_lora_modules = ["MiniMaxH3Transformer"]
         model_config = SimpleNamespace(assistant_lora_path=str(path))
