@@ -1,0 +1,174 @@
+{
+  "pack": "rl008_wavelet_shootout",
+  "arms": [
+    "arm0_mse",
+    "arm1_wavelet_parseval_control",
+    "arm2_wavelet_hf_boost",
+    "arm3_wavelet_hf_sigma_gated"
+  ],
+  "families": {
+    "moss": "moss_base_1024",
+    "sdxl": "sdxl_1024"
+  },
+  "steps": 900,
+  "seed": 20261207,
+  "verification": "get_config + AITK_STRICT_CONFIG=1 check_train_process + TrainConfig/ModelConfig/SaveConfig/DatasetConfig/NetworkConfig/SampleConfig + validate_configs + disjoint dataset/mask roots + serial loader parity lock",
+  "results": [
+    {
+      "file": "moss_base_1024_arm0_mse.yaml",
+      "name": "rl008_moss_base_1024_arm0_mse",
+      "arch": "moss_image",
+      "loss_type": "mse",
+      "wavelet": null,
+      "unknown_keys": [],
+      "steps": 900,
+      "seed": 20261207,
+      "strict_ok": true
+    },
+    {
+      "file": "moss_base_1024_arm1_wavelet_parseval_control.yaml",
+      "name": "rl008_moss_base_1024_arm1_wavelet_parseval_control",
+      "arch": "moss_image",
+      "loss_type": "weighted_wavelet",
+      "wavelet": {
+        "wavelet_hf_sigma_gate_power": null,
+        "wavelet_hh_weight": 1.0,
+        "wavelet_hl_weight": 1.0,
+        "wavelet_level_decay": 1.0,
+        "wavelet_levels": 2,
+        "wavelet_lh_weight": 1.0,
+        "wavelet_ll_weight": 1.0,
+        "wavelet_mask_pre_dwt": true,
+        "wavelet_normalize_energy": true,
+        "wavelet_temporal_weight": null
+      },
+      "unknown_keys": [],
+      "steps": 900,
+      "seed": 20261207,
+      "strict_ok": true
+    },
+    {
+      "file": "moss_base_1024_arm2_wavelet_hf_boost.yaml",
+      "name": "rl008_moss_base_1024_arm2_wavelet_hf_boost",
+      "arch": "moss_image",
+      "loss_type": "weighted_wavelet",
+      "wavelet": {
+        "wavelet_hf_sigma_gate_power": null,
+        "wavelet_hh_weight": 2.0,
+        "wavelet_hl_weight": 1.5,
+        "wavelet_level_decay": 1.0,
+        "wavelet_levels": 2,
+        "wavelet_lh_weight": 1.5,
+        "wavelet_ll_weight": 1.0,
+        "wavelet_mask_pre_dwt": true,
+        "wavelet_normalize_energy": true,
+        "wavelet_temporal_weight": null
+      },
+      "unknown_keys": [],
+      "steps": 900,
+      "seed": 20261207,
+      "strict_ok": true
+    },
+    {
+      "file": "moss_base_1024_arm3_wavelet_hf_sigma_gated.yaml",
+      "name": "rl008_moss_base_1024_arm3_wavelet_hf_sigma_gated",
+      "arch": "moss_image",
+      "loss_type": "weighted_wavelet",
+      "wavelet": {
+        "wavelet_hf_sigma_gate_power": 1.0,
+        "wavelet_hh_weight": 2.0,
+        "wavelet_hl_weight": 1.5,
+        "wavelet_level_decay": 1.0,
+        "wavelet_levels": 2,
+        "wavelet_lh_weight": 1.5,
+        "wavelet_ll_weight": 1.0,
+        "wavelet_mask_pre_dwt": true,
+        "wavelet_normalize_energy": true,
+        "wavelet_temporal_weight": null
+      },
+      "unknown_keys": [],
+      "steps": 900,
+      "seed": 20261207,
+      "strict_ok": true
+    },
+    {
+      "file": "sdxl_1024_arm0_mse.yaml",
+      "name": "rl008_sdxl_1024_arm0_mse",
+      "arch": "sdxl",
+      "loss_type": "mse",
+      "wavelet": null,
+      "unknown_keys": [],
+      "steps": 900,
+      "seed": 20261207,
+      "strict_ok": true
+    },
+    {
+      "file": "sdxl_1024_arm1_wavelet_parseval_control.yaml",
+      "name": "rl008_sdxl_1024_arm1_wavelet_parseval_control",
+      "arch": "sdxl",
+      "loss_type": "weighted_wavelet",
+      "wavelet": {
+        "wavelet_hf_sigma_gate_power": null,
+        "wavelet_hh_weight": 1.0,
+        "wavelet_hl_weight": 1.0,
+        "wavelet_level_decay": 1.0,
+        "wavelet_levels": 2,
+        "wavelet_lh_weight": 1.0,
+        "wavelet_ll_weight": 1.0,
+        "wavelet_mask_pre_dwt": true,
+        "wavelet_normalize_energy": true,
+        "wavelet_temporal_weight": null
+      },
+      "unknown_keys": [],
+      "steps": 900,
+      "seed": 20261207,
+      "strict_ok": true
+    },
+    {
+      "file": "sdxl_1024_arm2_wavelet_hf_boost.yaml",
+      "name": "rl008_sdxl_1024_arm2_wavelet_hf_boost",
+      "arch": "sdxl",
+      "loss_type": "weighted_wavelet",
+      "wavelet": {
+        "wavelet_hf_sigma_gate_power": null,
+        "wavelet_hh_weight": 2.0,
+        "wavelet_hl_weight": 1.5,
+        "wavelet_level_decay": 1.0,
+        "wavelet_levels": 2,
+        "wavelet_lh_weight": 1.5,
+        "wavelet_ll_weight": 1.0,
+        "wavelet_mask_pre_dwt": true,
+        "wavelet_normalize_energy": true,
+        "wavelet_temporal_weight": null
+      },
+      "unknown_keys": [],
+      "steps": 900,
+      "seed": 20261207,
+      "strict_ok": true
+    },
+    {
+      "file": "sdxl_1024_arm3_wavelet_hf_sigma_gated.yaml",
+      "name": "rl008_sdxl_1024_arm3_wavelet_hf_sigma_gated",
+      "arch": "sdxl",
+      "loss_type": "weighted_wavelet",
+      "wavelet": {
+        "wavelet_hf_sigma_gate_power": 1.0,
+        "wavelet_hh_weight": 2.0,
+        "wavelet_hl_weight": 1.5,
+        "wavelet_level_decay": 1.0,
+        "wavelet_levels": 2,
+        "wavelet_lh_weight": 1.5,
+        "wavelet_ll_weight": 1.0,
+        "wavelet_mask_pre_dwt": true,
+        "wavelet_normalize_energy": true,
+        "wavelet_temporal_weight": null
+      },
+      "unknown_keys": [],
+      "steps": 900,
+      "seed": 20261207,
+      "strict_ok": true
+    }
+  ],
+  "parity_lock_problems": [],
+  "all_passed": true
+}

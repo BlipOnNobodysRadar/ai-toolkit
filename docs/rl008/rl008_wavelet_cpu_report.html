@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>RL-008 weighted Haar wavelet loss: CPU diagnostic report</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"><style>
+:root { color-scheme: light; --surface:#fcfcfb; --page:#f9f9f7; --ink:#0b0b0b; --ink2:#52514e; --muted:#898781;
+  --grid:#e1e0d9; --axis:#c3c2b7; --border:rgba(11,11,11,0.10);
+  --s1:#2a78d6; --s2:#eb6834; --s3:#1baf7a; --s4:#eda100; --good:#006300; }
+@media (prefers-color-scheme: dark) { :root { color-scheme: dark; --surface:#1a1a19; --page:#0d0d0d; --ink:#f0efec;
+  --ink2:#c3c2b7; --muted:#898781; --grid:#2c2c2a; --axis:#383835; --border:rgba(255,255,255,0.10);
+  --s1:#3987e5; --s2:#d95926; --s3:#199e70; --s4:#c98500; --good:#0ca30c; } }
+body { margin:0; background:var(--page); color:var(--ink); font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif; }
+main { max-width:1100px; margin:0 auto; padding:28px 20px 60px; }
+h1 { font-size:22px; margin:0 0 4px; } h2 { font-size:17px; margin:34px 0 10px; } h3 { font-size:14px; margin:18px 0 6px; }
+p, li { color:var(--ink2); } .sub { color:var(--muted); margin-bottom:18px; }
+.card { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:16px 18px; margin:12px 0; }
+.tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px; }
+.tile .label { color:var(--ink2); font-size:13px; } .tile .value { font-size:26px; font-weight:600; margin-top:2px; }
+.tile .note { color:var(--muted); font-size:12px; }
+table { border-collapse:collapse; width:100%; font-size:13px; } th, td { text-align:left; padding:6px 8px;
+  border-bottom:1px solid var(--grid); } th { color:var(--ink2); font-weight:600; }
+td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
+.ok { color:var(--good); font-weight:600; } .bad { color:#d03b3b; font-weight:600; }
+svg text { font:12px system-ui,-apple-system,"Segoe UI",sans-serif; fill:var(--ink2); }
+svg .grid { stroke:var(--grid); stroke-width:1; } svg .axis { stroke:var(--axis); stroke-width:1; }
+svg .s1 { fill:var(--s1); stroke:var(--s1); } svg .s2 { fill:var(--s2); stroke:var(--s2); }
+svg .s3 { fill:var(--s3); stroke:var(--s3); } svg .s4 { fill:var(--s4); stroke:var(--s4); }
+svg .line { fill:none; stroke-width:2; stroke-linejoin:round; stroke-linecap:round; }
+svg .err { stroke:var(--ink2); stroke-width:1; }
+svg .hit { fill:transparent; cursor:default; }
+.legend { display:flex; gap:16px; flex-wrap:wrap; margin:6px 0 2px; font-size:13px; color:var(--ink2); }
+.legend span.sw { display:inline-block; width:12px; height:12px; border-radius:3px; margin-right:6px; vertical-align:-2px; }
+#tip { position:fixed; pointer-events:none; background:var(--surface); color:var(--ink); border:1px solid var(--border);
+  border-radius:6px; padding:6px 9px; font-size:12px; box-shadow:0 2px 10px rgba(0,0,0,.12); display:none; z-index:9; }
+details summary { cursor:pointer; color:var(--ink2); }
+code { font-size:12.5px; }
+</style></head>
+<body><div id="tip"></div><main>
+<h1>RL-008 weighted Haar wavelet loss: CPU diagnostic report</h1>
+<div class="sub">Generated 2026-12-07 21:42 by <code>scripts/rl008_wavelet_cpu_bench.py</code>. PyTorch 2.13.0+cu130 on Intel64 Family 6 Model 183 Stepping 1, GenuineIntel, 20 threads, CUDA visible: False. Restoration bench: 3 seeds x 4 arms x 500 LoRA steps (rank 8), base pretrained 300 steps on smooth images, 64x64x4 images, batch 8, 32 held-out images, 278 s.</div>
+
+<div class="tiles">
+ <div class="card tile"><div class="label">Parseval, worst relative error</div><div class="value">2.2e-07</div>
+  <div class="note">36 shape/level/dtype cases, odd sizes and 5D included</div></div>
+ <div class="card tile"><div class="label">Roundtrip IDWT(DWT(x)) - x, float64</div><div class="value">1.8e-15</div>
+  <div class="note">max abs error over all cases</div></div>
+ <div class="card tile"><div class="label">Neutral weights vs MSE</div><div class="value">bit-identical</div>
+  <div class="note">fast path; through the transform: rel 3.8e-07 (float32)</div></div>
+ <div class="card tile"><div class="label">Background leakage, sqrt(mask) pre-DWT</div><div class="value">0</div>
+  <div class="note">share of gradient norm on masked-out pixels with 1e4 spikes there</div></div>
+</div>
+
+<h2>1. Transform identities</h2>
+<div class="card"><p>Orthonormal multi-level Haar on the last two axes with an orthogonal passthrough of the trailing row/column
+for odd sizes. Every case: roundtrip to float roundoff, Parseval to roundoff, and with all weights 1.0 the loss <em>is</em>
+the masked MSE (the neutral fast path returns it bit-for-bit; the transform path agrees to roundoff). Levels shown as
+taken/requested (a 1x1 low band stops the recursion).</p>
+<details><summary>36 cases</summary><table><tr><th>shape</th><th>levels</th><th>dtype</th><th class=num>roundtrip max |err|</th><th class=num>Parseval rel err</th><th>neutral fast = MSE</th><th class=num>neutral via DWT rel err</th></tr><tr><td>2x4x16x16</td><td>1/1</td><td>float32</td><td class=num>4.8e-07</td><td class=num>1.3e-07</td><td class=ok>bit-identical</td><td class=num>3.3e-07</td></tr><tr><td>2x4x16x16</td><td>1/1</td><td>float64</td><td class=num>1.3e-15</td><td class=num>2.2e-16</td><td class=ok>bit-identical</td><td class=num>7.0e-16</td></tr><tr><td>2x4x16x16</td><td>2/2</td><td>float32</td><td class=num>4.8e-07</td><td class=num>1.2e-07</td><td class=ok>bit-identical</td><td class=num>3.1e-07</td></tr><tr><td>2x4x16x16</td><td>2/2</td><td>float64</td><td class=num>1.8e-15</td><td class=num>4.4e-16</td><td class=ok>bit-identical</td><td class=num>5.7e-16</td></tr><tr><td>2x4x16x16</td><td>3/3</td><td>float32</td><td class=num>7.2e-07</td><td class=num>0</td><td class=ok>bit-identical</td><td class=num>2.0e-07</td></tr><tr><td>2x4x16x16</td><td>3/3</td><td>float64</td><td class=num>1.6e-15</td><td class=num>4.4e-16</td><td class=ok>bit-identical</td><td class=num>9.8e-16</td></tr><tr><td>1x4x15x17</td><td>1/1</td><td>float32</td><td class=num>4.8e-07</td><td class=num>6.5e-08</td><td class=ok>bit-identical</td><td class=num>2.2e-07</td></tr><tr><td>1x4x15x17</td><td>1/1</td><td>float64</td><td class=num>8.9e-16</td><td class=num>2.2e-16</td><td class=ok>bit-identical</td><td class=num>6.5e-16</td></tr><tr><td>1x4x15x17</td><td>2/2</td><td>float32</td><td class=num>4.8e-07</td><td class=num>0</td><td class=ok>bit-identical</td><td class=num>2.2e-07</td></tr><tr><td>1x4x15x17</td><td>2/2</td><td>float64</td><td class=num>1.3e-15</td><td class=num>6.7e-16</td><td class=ok>bit-identical</td><td class=num>8.0e-16</td></tr><tr><td>1x4x15x17</td><td>3/3</td><td>float32</td><td class=num>4.8e-07</td><td class=num>1.3e-07</td><td class=ok>bit-identical</td><td class=num>3.5e-07</td></tr><tr><td>1x4x15x17</td><td>3/3</td><td>float64</td><td class=num>1.3e-15</td><td class=num>2.2e-16</td><td class=ok>bit-identical</td><td class=num>1.2e-15</td></tr><tr><td>2x3x9x6</td><td>1/1</td><td>float32</td><td class=num>2.4e-07</td><td class=num>2.2e-07</td><td class=ok>bit-identical</td><td class=num>3.1e-07</td></tr><tr><td>2x3x9x6</td><td>1/1</td><td>float64</td><td class=num>1.3e-15</td><td class=num>2.2e-16</td><td class=ok>bit-identical</td><td class=num>5.8e-16</td></tr><tr><td>2x3x9x6</td><td>2/2</td><td>float32</td><td class=num>4.8e-07</td><td class=num>9.1e-08</td><td class=ok>bit-identical</td><td class=num>2.8e-07</td></tr><tr><td>2x3x9x6</td><td>2/2</td><td>float64</td><td class=num>1.3e-15</td><td class=num>4.4e-16</td><td class=ok>bit-identical</td><td class=num>6.5e-16</td></tr><tr><td>2x3x9x6</td><td>3/3</td><td>float32</td><td class=num>4.8e-07</td><td class=num>1.1e-07</td><td class=ok>bit-identical</td><td class=num>2.5e-07</td></tr><tr><td>2x3x9x6</td><td>3/3</td><td>float64</td><td class=num>1.3e-15</td><td class=num>4.4e-16</td><td class=ok>bit-identical</td><td class=num>8.5e-16</td></tr><tr><td>1x2x3x10x11</td><td>1/1</td><td>float32</td><td class=num>4.8e-07</td><td class=num>9.7e-08</td><td class=ok>bit-identical</td><td class=num>3.7e-07</td></tr><tr><td>1x2x3x10x11</td><td>1/1</td><td>float64</td><td class=num>8.9e-16</td><td class=num>4.4e-16</td><td class=ok>bit-identical</td><td class=num>5.5e-16</td></tr><tr><td>1x2x3x10x11</td><td>2/2</td><td>float32</td><td class=num>4.8e-07</td><td class=num>1.9e-07</td><td class=ok>bit-identical</td><td class=num>2.7e-07</td></tr><tr><td>1x2x3x10x11</td><td>2/2</td><td>float64</td><td class=num>1.3e-15</td><td class=num>4.4e-16</td><td class=ok>bit-identical</td><td class=num>1.0e-15</td></tr><tr><td>1x2x3x10x11</td><td>3/3</td><td>float32</td><td class=num>4.8e-07</td><td class=num>9.4e-08</td><td class=ok>bit-identical</td><td class=num>2.5e-07</td></tr><tr><td>1x2x3x10x11</td><td>3/3</td><td>float64</td><td class=num>1.3e-15</td><td class=num>2.2e-16</td><td class=ok>bit-identical</td><td class=num>6.7e-16</td></tr><tr><td>2x1x4x8x8</td><td>1/1</td><td>float32</td><td class=num>2.4e-07</td><td class=num>1.3e-07</td><td class=ok>bit-identical</td><td class=num>2.8e-07</td></tr><tr><td>2x1x4x8x8</td><td>1/1</td><td>float64</td><td class=num>8.9e-16</td><td class=num>4.4e-16</td><td class=ok>bit-identical</td><td class=num>7.4e-16</td></tr><tr><td>2x1x4x8x8</td><td>2/2</td><td>float32</td><td class=num>4.8e-07</td><td class=num>6.1e-08</td><td class=ok>bit-identical</td><td class=num>2.6e-07</td></tr><tr><td>2x1x4x8x8</td><td>2/2</td><td>float64</td><td class=num>1.8e-15</td><td class=num>4.4e-16</td><td class=ok>bit-identical</td><td class=num>1.3e-15</td></tr><tr><td>2x1x4x8x8</td><td>3/3</td><td>float32</td><td class=num>4.8e-07</td><td class=num>0</td><td class=ok>bit-identical</td><td class=num>3.8e-07</td></tr><tr><td>2x1x4x8x8</td><td>3/3</td><td>float64</td><td class=num>1.3e-15</td><td class=num>2.2e-16</td><td class=ok>bit-identical</td><td class=num>1.7e-15</td></tr><tr><td>1x1x1x7</td><td>1/1</td><td>float32</td><td class=num>6.0e-08</td><td class=num>0</td><td class=ok>bit-identical</td><td class=num>1.6e-07</td></tr><tr><td>1x1x1x7</td><td>1/1</td><td>float64</td><td class=num>4.4e-16</td><td class=num>2.2e-16</td><td class=ok>bit-identical</td><td class=num>2.0e-16</td></tr><tr><td>1x1x1x7</td><td>2/2</td><td>float32</td><td class=num>6.0e-08</td><td class=num>0</td><td class=ok>bit-identical</td><td class=num>4.5e-08</td></tr><tr><td>1x1x1x7</td><td>2/2</td><td>float64</td><td class=num>2.2e-16</td><td class=num>2.2e-16</td><td class=ok>bit-identical</td><td class=num>6.7e-16</td></tr><tr><td>1x1x1x7</td><td>3/3</td><td>float32</td><td class=num>2.4e-07</td><td class=num>9.6e-08</td><td class=ok>bit-identical</td><td class=num>3.4e-07</td></tr><tr><td>1x1x1x7</td><td>3/3</td><td>float64</td><td class=num>4.4e-16</td><td class=num>2.2e-16</td><td class=ok>bit-identical</td><td class=num>1.6e-16</td></tr></table></details></div>
+
+<h2>2. Synthetic restoration bench: what the adapter learns under each loss</h2>
+<div class="card">
+<p>Held-out PSNR inside the subject mask, averaged over noise levels 0.2, 0.5, 0.8 and
+3 seeds, shown as the change against the MSE arm trained on the identical stream of images, noise and
+sigmas. Error bars show the standard deviation of the per-seed difference. For low and high PSNR, the denominator counts
+level-2 LL and detail coefficients, respectively, whose Haar support intersects the subject. Edge PSNR uses pixels
+within 1 px of a strong clean-image gradient. Overall PSNR uses every subject pixel.</p>
+<div class="legend"><span><span class="sw" style="background:var(--s1)"></span>Wavelet 1/1/1/1 (control)</span><span><span class="sw" style="background:var(--s2)"></span>Wavelet HF boost 1/1.5/1.5/2</span><span><span class="sw" style="background:var(--s3)"></span>HF boost, sigma-gated</span></div>
+<svg viewBox="0 0 760 300" width="100%" role="img" aria-label="PSNR change vs MSE arm (dB)">
+<line class="grid" x1="56" x2="744" y1="212.4" y2="212.4"/>
+<text x="48" y="216.4" text-anchor="end">-0.1</text>
+<line class="grid" x1="56" x2="744" y1="160.2" y2="160.2"/>
+<text x="48" y="164.2" text-anchor="end">0</text>
+<line class="grid" x1="56" x2="744" y1="108.1" y2="108.1"/>
+<text x="48" y="112.1" text-anchor="end">0.1</text>
+<line class="grid" x1="56" x2="744" y1="55.9" y2="55.9"/>
+<text x="48" y="59.9" text-anchor="end">0.2</text>
+<line class="axis" x1="56" x2="744" y1="160.2" y2="160.2"/>
+<text x="142.0" y="286" text-anchor="middle">Low band (LL2)</text>
+<path class="s1" d="M104.0,160.2 V160.7 Q104.0,160.2 104.5,160.2 H127.5 Q128.0,160.2 128.0,160.7 V160.2 Z" data-tip="Wavelet 1/1/1/1 (control) / Low band (LL2): +0.00 dB (±0.00 across seeds)"/>
+<rect class="hit" x="103.0" y="14" width="26.0" height="242" data-tip="Wavelet 1/1/1/1 (control) / Low band (LL2): +0.00 dB (±0.00 across seeds)"/>
+<path class="s2" d="M130.0,160.2 V222.2 Q130.0,226.2 134.0,226.2 H150.0 Q154.0,226.2 154.0,222.2 V160.2 Z" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Low band (LL2): -0.13 dB (±0.03 across seeds)"/>
+<line class="err" x1="142.0" x2="142.0" y1="239.3" y2="213.0"/>
+<rect class="hit" x="129.0" y="14" width="26.0" height="242" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Low band (LL2): -0.13 dB (±0.03 across seeds)"/>
+<path class="s3" d="M156.0,160.2 V208.9 Q156.0,212.9 160.0,212.9 H176.0 Q180.0,212.9 180.0,208.9 V160.2 Z" data-tip="HF boost, sigma-gated / Low band (LL2): -0.10 dB (±0.03 across seeds)"/>
+<line class="err" x1="168.0" x2="168.0" y1="225.9" y2="199.8"/>
+<rect class="hit" x="155.0" y="14" width="26.0" height="242" data-tip="HF boost, sigma-gated / Low band (LL2): -0.10 dB (±0.03 across seeds)"/>
+<text x="314.0" y="286" text-anchor="middle">Detail bands (HF)</text>
+<path class="s1" d="M276.0,160.2 V160.7 Q276.0,160.2 276.5,160.2 H299.5 Q300.0,160.2 300.0,160.7 V160.2 Z" data-tip="Wavelet 1/1/1/1 (control) / Detail bands (HF): +0.00 dB (±0.00 across seeds)"/>
+<rect class="hit" x="275.0" y="14" width="26.0" height="242" data-tip="Wavelet 1/1/1/1 (control) / Detail bands (HF): +0.00 dB (±0.00 across seeds)"/>
+<path class="s2" d="M302.0,160.2 V55.6 Q302.0,51.6 306.0,51.6 H322.0 Q326.0,51.6 326.0,55.6 V160.2 Z" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Detail bands (HF): +0.21 dB (±0.04 across seeds)"/>
+<line class="err" x1="314.0" x2="314.0" y1="72.6" y2="30.7"/>
+<rect class="hit" x="301.0" y="14" width="26.0" height="242" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Detail bands (HF): +0.21 dB (±0.04 across seeds)"/>
+<path class="s3" d="M328.0,160.2 V102.2 Q328.0,98.2 332.0,98.2 H348.0 Q352.0,98.2 352.0,102.2 V160.2 Z" data-tip="HF boost, sigma-gated / Detail bands (HF): +0.12 dB (±0.06 across seeds)"/>
+<line class="err" x1="340.0" x2="340.0" y1="127.3" y2="69.1"/>
+<rect class="hit" x="327.0" y="14" width="26.0" height="242" data-tip="HF boost, sigma-gated / Detail bands (HF): +0.12 dB (±0.06 across seeds)"/>
+<text x="486.0" y="286" text-anchor="middle">Edge band</text>
+<path class="s1" d="M448.0,160.2 V160.7 Q448.0,160.2 448.5,160.2 H471.5 Q472.0,160.2 472.0,160.7 V160.2 Z" data-tip="Wavelet 1/1/1/1 (control) / Edge band: +0.00 dB (±0.00 across seeds)"/>
+<rect class="hit" x="447.0" y="14" width="26.0" height="242" data-tip="Wavelet 1/1/1/1 (control) / Edge band: +0.00 dB (±0.00 across seeds)"/>
+<path class="s2" d="M474.0,160.2 V137.3 Q474.0,133.3 478.0,133.3 H494.0 Q498.0,133.3 498.0,137.3 V160.2 Z" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Edge band: +0.05 dB (±0.06 across seeds)"/>
+<line class="err" x1="486.0" x2="486.0" y1="162.9" y2="103.8"/>
+<rect class="hit" x="473.0" y="14" width="26.0" height="242" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Edge band: +0.05 dB (±0.06 across seeds)"/>
+<path class="s3" d="M500.0,160.2 V150.9 Q500.0,146.9 504.0,146.9 H520.0 Q524.0,146.9 524.0,150.9 V160.2 Z" data-tip="HF boost, sigma-gated / Edge band: +0.03 dB (±0.02 across seeds)"/>
+<line class="err" x1="512.0" x2="512.0" y1="159.9" y2="133.8"/>
+<rect class="hit" x="499.0" y="14" width="26.0" height="242" data-tip="HF boost, sigma-gated / Edge band: +0.03 dB (±0.02 across seeds)"/>
+<text x="658.0" y="286" text-anchor="middle">All pixels</text>
+<path class="s1" d="M620.0,160.2 V160.7 Q620.0,160.2 620.5,160.2 H643.5 Q644.0,160.2 644.0,160.7 V160.2 Z" data-tip="Wavelet 1/1/1/1 (control) / All pixels: +0.00 dB (±0.00 across seeds)"/>
+<rect class="hit" x="619.0" y="14" width="26.0" height="242" data-tip="Wavelet 1/1/1/1 (control) / All pixels: +0.00 dB (±0.00 across seeds)"/>
+<path class="s2" d="M646.0,160.2 V99.9 Q646.0,95.9 650.0,95.9 H666.0 Q670.0,95.9 670.0,99.9 V160.2 Z" data-tip="Wavelet HF boost 1/1.5/1.5/2 / All pixels: +0.12 dB (±0.04 across seeds)"/>
+<line class="err" x1="658.0" x2="658.0" y1="116.9" y2="74.9"/>
+<rect class="hit" x="645.0" y="14" width="26.0" height="242" data-tip="Wavelet HF boost 1/1.5/1.5/2 / All pixels: +0.12 dB (±0.04 across seeds)"/>
+<path class="s3" d="M672.0,160.2 V126.0 Q672.0,122.0 676.0,122.0 H692.0 Q696.0,122.0 696.0,126.0 V160.2 Z" data-tip="HF boost, sigma-gated / All pixels: +0.07 dB (±0.05 across seeds)"/>
+<line class="err" x1="684.0" x2="684.0" y1="148.0" y2="96.0"/>
+<rect class="hit" x="671.0" y="14" width="26.0" height="242" data-tip="HF boost, sigma-gated / All pixels: +0.07 dB (±0.05 across seeds)"/>
+<text x="12" y="135.0" transform="rotate(-90 12 135.0)" text-anchor="middle">PSNR change vs MSE arm (dB)</text>
+</svg>
+<p>Read it plainly: the Parseval control should sit at zero on every band (it is the same objective as MSE, so any
+offset is optimizer noise on an identical stream and bounds what the chart can resolve: here +0.00 dB overall).
+The HF boost moved the detail band by +0.21 dB and the low band by -0.13 dB in this synthetic
+setting; whether that trade is worth it on real latents is what the GPU shootout pack is for.</p>
+<details><summary>Absolute PSNR per arm (mean ± std over seeds; delta vs MSE in parentheses) and per noise level</summary>
+<table><tr><th>Arm</th><th class="num">Low band (LL2)</th><th class="num">Detail bands (HF)</th><th class="num">Edge band</th><th class="num">All pixels</th></tr><tr><td>MSE</td><td class="num">22.76 ± 0.57</td><td class="num">29.91 ± 0.63</td><td class="num">26.37 ± 0.61</td><td class="num">28.21 ± 0.62</td></tr><tr><td>Wavelet 1/1/1/1 (control)</td><td class="num">22.76 ± 0.57 <span style="color:var(--muted)">(+0.00)</span></td><td class="num">29.91 ± 0.63 <span style="color:var(--muted)">(+0.00)</span></td><td class="num">26.37 ± 0.61 <span style="color:var(--muted)">(+0.00)</span></td><td class="num">28.21 ± 0.62 <span style="color:var(--muted)">(+0.00)</span></td></tr><tr><td>Wavelet HF boost 1/1.5/1.5/2</td><td class="num">22.64 ± 0.55 <span style="color:var(--muted)">(-0.13)</span></td><td class="num">30.11 ± 0.59 <span style="color:var(--muted)">(+0.21)</span></td><td class="num">26.42 ± 0.56 <span style="color:var(--muted)">(+0.05)</span></td><td class="num">28.33 ± 0.58 <span style="color:var(--muted)">(+0.12)</span></td></tr><tr><td>HF boost, sigma-gated</td><td class="num">22.66 ± 0.55 <span style="color:var(--muted)">(-0.10)</span></td><td class="num">30.03 ± 0.61 <span style="color:var(--muted)">(+0.12)</span></td><td class="num">26.40 ± 0.59 <span style="color:var(--muted)">(+0.03)</span></td><td class="num">28.28 ± 0.59 <span style="color:var(--muted)">(+0.07)</span></td></tr><tr><td style="color:var(--muted)">frozen base, no adapter</td><td class="num">18.76</td><td class="num">26.84</td><td class="num">22.10</td><td class="num">24.68</td></tr></table>
+<h3>Noise level sigma = 0.2</h3><svg viewBox="0 0 760 240" width="100%" role="img" aria-label="PSNR change vs MSE (dB)">
+<line class="grid" x1="56" x2="744" y1="191.1" y2="191.1"/>
+<text x="48" y="195.1" text-anchor="end">-0.4</text>
+<line class="grid" x1="56" x2="744" y1="151.9" y2="151.9"/>
+<text x="48" y="155.9" text-anchor="end">-0.2</text>
+<line class="grid" x1="56" x2="744" y1="112.7" y2="112.7"/>
+<text x="48" y="116.7" text-anchor="end">0</text>
+<line class="grid" x1="56" x2="744" y1="73.4" y2="73.4"/>
+<text x="48" y="77.4" text-anchor="end">0.2</text>
+<line class="grid" x1="56" x2="744" y1="34.2" y2="34.2"/>
+<text x="48" y="38.2" text-anchor="end">0.4</text>
+<line class="axis" x1="56" x2="744" y1="112.7" y2="112.7"/>
+<text x="142.0" y="226" text-anchor="middle">Low band (LL2)</text>
+<path class="s1" d="M104.0,112.7 V113.2 Q104.0,112.7 104.5,112.7 H127.5 Q128.0,112.7 128.0,113.2 V112.7 Z" data-tip="Wavelet 1/1/1/1 (control) / Low band (LL2): +0.00 dB (±0.00 across seeds)"/>
+<rect class="hit" x="103.0" y="14" width="26.0" height="182" data-tip="Wavelet 1/1/1/1 (control) / Low band (LL2): +0.00 dB (±0.00 across seeds)"/>
+<path class="s2" d="M130.0,112.7 V148.8 Q130.0,152.8 134.0,152.8 H150.0 Q154.0,152.8 154.0,148.8 V112.7 Z" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Low band (LL2): -0.20 dB (±0.15 across seeds)"/>
+<line class="err" x1="142.0" x2="142.0" y1="182.2" y2="123.3"/>
+<rect class="hit" x="129.0" y="14" width="26.0" height="182" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Low band (LL2): -0.20 dB (±0.15 across seeds)"/>
+<path class="s3" d="M156.0,112.7 V159.6 Q156.0,163.6 160.0,163.6 H176.0 Q180.0,163.6 180.0,159.6 V112.7 Z" data-tip="HF boost, sigma-gated / Low band (LL2): -0.26 dB (±0.10 across seeds)"/>
+<line class="err" x1="168.0" x2="168.0" y1="183.4" y2="143.7"/>
+<rect class="hit" x="155.0" y="14" width="26.0" height="182" data-tip="HF boost, sigma-gated / Low band (LL2): -0.26 dB (±0.10 across seeds)"/>
+<text x="314.0" y="226" text-anchor="middle">Detail bands (HF)</text>
+<path class="s1" d="M276.0,112.7 V113.2 Q276.0,112.7 276.5,112.7 H299.5 Q300.0,112.7 300.0,113.2 V112.7 Z" data-tip="Wavelet 1/1/1/1 (control) / Detail bands (HF): +0.00 dB (±0.00 across seeds)"/>
+<rect class="hit" x="275.0" y="14" width="26.0" height="182" data-tip="Wavelet 1/1/1/1 (control) / Detail bands (HF): +0.00 dB (±0.00 across seeds)"/>
+<path class="s2" d="M302.0,112.7 V55.4 Q302.0,51.4 306.0,51.4 H322.0 Q326.0,51.4 326.0,55.4 V112.7 Z" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Detail bands (HF): +0.31 dB (±0.13 across seeds)"/>
+<line class="err" x1="314.0" x2="314.0" y1="76.2" y2="26.6"/>
+<rect class="hit" x="301.0" y="14" width="26.0" height="182" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Detail bands (HF): +0.31 dB (±0.13 across seeds)"/>
+<path class="s3" d="M328.0,112.7 V79.4 Q328.0,75.4 332.0,75.4 H348.0 Q352.0,75.4 352.0,79.4 V112.7 Z" data-tip="HF boost, sigma-gated / Detail bands (HF): +0.19 dB (±0.16 across seeds)"/>
+<line class="err" x1="340.0" x2="340.0" y1="106.3" y2="44.5"/>
+<rect class="hit" x="327.0" y="14" width="26.0" height="182" data-tip="HF boost, sigma-gated / Detail bands (HF): +0.19 dB (±0.16 across seeds)"/>
+<text x="486.0" y="226" text-anchor="middle">Edge band</text>
+<path class="s1" d="M448.0,112.7 V113.2 Q448.0,112.7 448.5,112.7 H471.5 Q472.0,112.7 472.0,113.2 V112.7 Z" data-tip="Wavelet 1/1/1/1 (control) / Edge band: +0.00 dB (±0.00 across seeds)"/>
+<rect class="hit" x="447.0" y="14" width="26.0" height="182" data-tip="Wavelet 1/1/1/1 (control) / Edge band: +0.00 dB (±0.00 across seeds)"/>
+<path class="s2" d="M474.0,112.7 V112.7 Q474.0,112.2 474.5,112.2 H497.5 Q498.0,112.2 498.0,112.7 V112.7 Z" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Edge band: +0.00 dB (±0.05 across seeds)"/>
+<line class="err" x1="486.0" x2="486.0" y1="121.5" y2="102.9"/>
+<rect class="hit" x="473.0" y="14" width="26.0" height="182" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Edge band: +0.00 dB (±0.05 across seeds)"/>
+<path class="s3" d="M500.0,112.7 V114.8 Q500.0,118.8 504.0,118.8 H520.0 Q524.0,118.8 524.0,114.8 V112.7 Z" data-tip="HF boost, sigma-gated / Edge band: -0.03 dB (±0.03 across seeds)"/>
+<line class="err" x1="512.0" x2="512.0" y1="124.6" y2="113.0"/>
+<rect class="hit" x="499.0" y="14" width="26.0" height="182" data-tip="HF boost, sigma-gated / Edge band: -0.03 dB (±0.03 across seeds)"/>
+<text x="658.0" y="226" text-anchor="middle">All pixels</text>
+<path class="s1" d="M620.0,112.7 V113.2 Q620.0,112.7 620.5,112.7 H643.5 Q644.0,112.7 644.0,113.2 V112.7 Z" data-tip="Wavelet 1/1/1/1 (control) / All pixels: +0.00 dB (±0.00 across seeds)"/>
+<rect class="hit" x="619.0" y="14" width="26.0" height="182" data-tip="Wavelet 1/1/1/1 (control) / All pixels: +0.00 dB (±0.00 across seeds)"/>
+<path class="s2" d="M646.0,112.7 V71.5 Q646.0,67.5 650.0,67.5 H666.0 Q670.0,67.5 670.0,71.5 V112.7 Z" data-tip="Wavelet HF boost 1/1.5/1.5/2 / All pixels: +0.23 dB (±0.09 across seeds)"/>
+<line class="err" x1="658.0" x2="658.0" y1="85.1" y2="50.0"/>
+<rect class="hit" x="645.0" y="14" width="26.0" height="182" data-tip="Wavelet HF boost 1/1.5/1.5/2 / All pixels: +0.23 dB (±0.09 across seeds)"/>
+<path class="s3" d="M672.0,112.7 V93.3 Q672.0,89.3 676.0,89.3 H692.0 Q696.0,89.3 696.0,93.3 V112.7 Z" data-tip="HF boost, sigma-gated / All pixels: +0.12 dB (±0.12 across seeds)"/>
+<line class="err" x1="684.0" x2="684.0" y1="113.0" y2="65.6"/>
+<rect class="hit" x="671.0" y="14" width="26.0" height="182" data-tip="HF boost, sigma-gated / All pixels: +0.12 dB (±0.12 across seeds)"/>
+<text x="12" y="105.0" transform="rotate(-90 12 105.0)" text-anchor="middle">PSNR change vs MSE (dB)</text>
+</svg><h3>Noise level sigma = 0.5</h3><svg viewBox="0 0 760 240" width="100%" role="img" aria-label="PSNR change vs MSE (dB)">
+<line class="grid" x1="56" x2="744" y1="170.2" y2="170.2"/>
+<text x="48" y="174.2" text-anchor="end">0</text>
+<line class="grid" x1="56" x2="744" y1="131.7" y2="131.7"/>
+<text x="48" y="135.7" text-anchor="end">0.1</text>
+<line class="grid" x1="56" x2="744" y1="93.2" y2="93.2"/>
+<text x="48" y="97.2" text-anchor="end">0.2</text>
+<line class="grid" x1="56" x2="744" y1="54.7" y2="54.7"/>
+<text x="48" y="58.7" text-anchor="end">0.3</text>
+<line class="grid" x1="56" x2="744" y1="16.1" y2="16.1"/>
+<text x="48" y="20.1" text-anchor="end">0.4</text>
+<line class="axis" x1="56" x2="744" y1="170.2" y2="170.2"/>
+<text x="142.0" y="226" text-anchor="middle">Low band (LL2)</text>
+<path class="s1" d="M104.0,170.2 V170.7 Q104.0,170.2 104.5,170.2 H127.5 Q128.0,170.2 128.0,170.7 V170.2 Z" data-tip="Wavelet 1/1/1/1 (control) / Low band (LL2): +0.00 dB (±0.00 across seeds)"/>
+<rect class="hit" x="103.0" y="14" width="26.0" height="182" data-tip="Wavelet 1/1/1/1 (control) / Low band (LL2): +0.00 dB (±0.00 across seeds)"/>
+<path class="s2" d="M130.0,170.2 V170.2 Q130.0,170.7 130.6,170.7 H153.4 Q154.0,170.7 154.0,170.2 V170.2 Z" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Low band (LL2): -0.00 dB (±0.03 across seeds)"/>
+<line class="err" x1="142.0" x2="142.0" y1="183.4" y2="158.0"/>
+<rect class="hit" x="129.0" y="14" width="26.0" height="182" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Low band (LL2): -0.00 dB (±0.03 across seeds)"/>
+<path class="s3" d="M156.0,170.2 V170.2 Q156.0,171.0 156.9,171.0 H179.1 Q180.0,171.0 180.0,170.2 V170.2 Z" data-tip="HF boost, sigma-gated / Low band (LL2): -0.00 dB (±0.03 across seeds)"/>
+<line class="err" x1="168.0" x2="168.0" y1="182.8" y2="159.3"/>
+<rect class="hit" x="155.0" y="14" width="26.0" height="182" data-tip="HF boost, sigma-gated / Low band (LL2): -0.00 dB (±0.03 across seeds)"/>
+<text x="314.0" y="226" text-anchor="middle">Detail bands (HF)</text>
+<path class="s1" d="M276.0,170.2 V170.7 Q276.0,170.2 276.5,170.2 H299.5 Q300.0,170.2 300.0,170.7 V170.2 Z" data-tip="Wavelet 1/1/1/1 (control) / Detail bands (HF): +0.00 dB (±0.00 across seeds)"/>
+<rect class="hit" x="275.0" y="14" width="26.0" height="182" data-tip="Wavelet 1/1/1/1 (control) / Detail bands (HF): +0.00 dB (±0.00 across seeds)"/>
+<path class="s2" d="M302.0,170.2 V70.2 Q302.0,66.2 306.0,66.2 H322.0 Q326.0,66.2 326.0,70.2 V170.2 Z" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Detail bands (HF): +0.27 dB (±0.10 across seeds)"/>
+<line class="err" x1="314.0" x2="314.0" y1="105.9" y2="26.6"/>
+<rect class="hit" x="301.0" y="14" width="26.0" height="182" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Detail bands (HF): +0.27 dB (±0.10 across seeds)"/>
+<path class="s3" d="M328.0,170.2 V118.2 Q328.0,114.2 332.0,114.2 H348.0 Q352.0,114.2 352.0,118.2 V170.2 Z" data-tip="HF boost, sigma-gated / Detail bands (HF): +0.15 dB (±0.02 across seeds)"/>
+<line class="err" x1="340.0" x2="340.0" y1="122.9" y2="105.5"/>
+<rect class="hit" x="327.0" y="14" width="26.0" height="182" data-tip="HF boost, sigma-gated / Detail bands (HF): +0.15 dB (±0.02 across seeds)"/>
+<text x="486.0" y="226" text-anchor="middle">Edge band</text>
+<path class="s1" d="M448.0,170.2 V170.7 Q448.0,170.2 448.5,170.2 H471.5 Q472.0,170.2 472.0,170.7 V170.2 Z" data-tip="Wavelet 1/1/1/1 (control) / Edge band: +0.00 dB (±0.00 across seeds)"/>
+<rect class="hit" x="447.0" y="14" width="26.0" height="182" data-tip="Wavelet 1/1/1/1 (control) / Edge band: +0.00 dB (±0.00 across seeds)"/>
+<path class="s2" d="M474.0,170.2 V94.5 Q474.0,90.5 478.0,90.5 H494.0 Q498.0,90.5 498.0,94.5 V170.2 Z" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Edge band: +0.21 dB (±0.14 across seeds)"/>
+<line class="err" x1="486.0" x2="486.0" y1="144.9" y2="36.0"/>
+<rect class="hit" x="473.0" y="14" width="26.0" height="182" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Edge band: +0.21 dB (±0.14 across seeds)"/>
+<path class="s3" d="M500.0,170.2 V129.7 Q500.0,125.7 504.0,125.7 H520.0 Q524.0,125.7 524.0,129.7 V170.2 Z" data-tip="HF boost, sigma-gated / Edge band: +0.12 dB (±0.06 across seeds)"/>
+<line class="err" x1="512.0" x2="512.0" y1="149.4" y2="101.9"/>
+<rect class="hit" x="499.0" y="14" width="26.0" height="182" data-tip="HF boost, sigma-gated / Edge band: +0.12 dB (±0.06 across seeds)"/>
+<text x="658.0" y="226" text-anchor="middle">All pixels</text>
+<path class="s1" d="M620.0,170.2 V170.7 Q620.0,170.2 620.5,170.2 H643.5 Q644.0,170.2 644.0,170.7 V170.2 Z" data-tip="Wavelet 1/1/1/1 (control) / All pixels: +0.00 dB (±0.00 across seeds)"/>
+<rect class="hit" x="619.0" y="14" width="26.0" height="182" data-tip="Wavelet 1/1/1/1 (control) / All pixels: +0.00 dB (±0.00 across seeds)"/>
+<path class="s2" d="M646.0,170.2 V95.5 Q646.0,91.5 650.0,91.5 H666.0 Q670.0,91.5 670.0,95.5 V170.2 Z" data-tip="Wavelet HF boost 1/1.5/1.5/2 / All pixels: +0.20 dB (±0.08 across seeds)"/>
+<line class="err" x1="658.0" x2="658.0" y1="121.1" y2="61.9"/>
+<rect class="hit" x="645.0" y="14" width="26.0" height="182" data-tip="Wavelet HF boost 1/1.5/1.5/2 / All pixels: +0.20 dB (±0.08 across seeds)"/>
+<path class="s3" d="M672.0,170.2 V131.8 Q672.0,127.8 676.0,127.8 H692.0 Q696.0,127.8 696.0,131.8 V170.2 Z" data-tip="HF boost, sigma-gated / All pixels: +0.11 dB (±0.02 across seeds)"/>
+<line class="err" x1="684.0" x2="684.0" y1="136.3" y2="119.2"/>
+<rect class="hit" x="671.0" y="14" width="26.0" height="182" data-tip="HF boost, sigma-gated / All pixels: +0.11 dB (±0.02 across seeds)"/>
+<text x="12" y="105.0" transform="rotate(-90 12 105.0)" text-anchor="middle">PSNR change vs MSE (dB)</text>
+</svg><h3>Noise level sigma = 0.8</h3><svg viewBox="0 0 760 240" width="100%" role="img" aria-label="PSNR change vs MSE (dB)">
+<line class="grid" x1="56" x2="744" y1="163.3" y2="163.3"/>
+<text x="48" y="167.3" text-anchor="end">-0.2</text>
+<line class="grid" x1="56" x2="744" y1="109.1" y2="109.1"/>
+<text x="48" y="113.1" text-anchor="end">-0.1</text>
+<line class="grid" x1="56" x2="744" y1="54.9" y2="54.9"/>
+<text x="48" y="58.9" text-anchor="end">0</text>
+<line class="axis" x1="56" x2="744" y1="54.9" y2="54.9"/>
+<text x="142.0" y="226" text-anchor="middle">Low band (LL2)</text>
+<path class="s1" d="M104.0,54.9 V55.4 Q104.0,54.9 104.5,54.9 H127.5 Q128.0,54.9 128.0,55.4 V54.9 Z" data-tip="Wavelet 1/1/1/1 (control) / Low band (LL2): +0.00 dB (±0.00 across seeds)"/>
+<rect class="hit" x="103.0" y="14" width="26.0" height="182" data-tip="Wavelet 1/1/1/1 (control) / Low band (LL2): +0.00 dB (±0.00 across seeds)"/>
+<path class="s2" d="M130.0,54.9 V144.9 Q130.0,148.9 134.0,148.9 H150.0 Q154.0,148.9 154.0,144.9 V54.9 Z" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Low band (LL2): -0.17 dB (±0.06 across seeds)"/>
+<line class="err" x1="142.0" x2="142.0" y1="183.4" y2="114.3"/>
+<rect class="hit" x="129.0" y="14" width="26.0" height="182" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Low band (LL2): -0.17 dB (±0.06 across seeds)"/>
+<path class="s3" d="M156.0,54.9 V73.2 Q156.0,77.2 160.0,77.2 H176.0 Q180.0,77.2 180.0,73.2 V54.9 Z" data-tip="HF boost, sigma-gated / Low band (LL2): -0.04 dB (±0.05 across seeds)"/>
+<line class="err" x1="168.0" x2="168.0" y1="103.3" y2="51.0"/>
+<rect class="hit" x="155.0" y="14" width="26.0" height="182" data-tip="HF boost, sigma-gated / Low band (LL2): -0.04 dB (±0.05 across seeds)"/>
+<text x="314.0" y="226" text-anchor="middle">Detail bands (HF)</text>
+<path class="s1" d="M276.0,54.9 V55.4 Q276.0,54.9 276.5,54.9 H299.5 Q300.0,54.9 300.0,55.4 V54.9 Z" data-tip="Wavelet 1/1/1/1 (control) / Detail bands (HF): +0.00 dB (±0.00 across seeds)"/>
+<rect class="hit" x="275.0" y="14" width="26.0" height="182" data-tip="Wavelet 1/1/1/1 (control) / Detail bands (HF): +0.00 dB (±0.00 across seeds)"/>
+<path class="s2" d="M302.0,54.9 V36.0 Q302.0,32.0 306.0,32.0 H322.0 Q326.0,32.0 326.0,36.0 V54.9 Z" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Detail bands (HF): +0.04 dB (±0.01 across seeds)"/>
+<line class="err" x1="314.0" x2="314.0" y1="37.4" y2="26.6"/>
+<rect class="hit" x="301.0" y="14" width="26.0" height="182" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Detail bands (HF): +0.04 dB (±0.01 across seeds)"/>
+<path class="s3" d="M328.0,54.9 V47.2 Q328.0,43.2 332.0,43.2 H348.0 Q352.0,43.2 352.0,47.2 V54.9 Z" data-tip="HF boost, sigma-gated / Detail bands (HF): +0.02 dB (±0.02 across seeds)"/>
+<line class="err" x1="340.0" x2="340.0" y1="53.1" y2="33.3"/>
+<rect class="hit" x="327.0" y="14" width="26.0" height="182" data-tip="HF boost, sigma-gated / Detail bands (HF): +0.02 dB (±0.02 across seeds)"/>
+<text x="486.0" y="226" text-anchor="middle">Edge band</text>
+<path class="s1" d="M448.0,54.9 V55.4 Q448.0,54.9 448.5,54.9 H471.5 Q472.0,54.9 472.0,55.4 V54.9 Z" data-tip="Wavelet 1/1/1/1 (control) / Edge band: +0.00 dB (±0.00 across seeds)"/>
+<rect class="hit" x="447.0" y="14" width="26.0" height="182" data-tip="Wavelet 1/1/1/1 (control) / Edge band: +0.00 dB (±0.00 across seeds)"/>
+<path class="s2" d="M474.0,54.9 V80.5 Q474.0,84.5 478.0,84.5 H494.0 Q498.0,84.5 498.0,80.5 V54.9 Z" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Edge band: -0.05 dB (±0.04 across seeds)"/>
+<line class="err" x1="486.0" x2="486.0" y1="103.6" y2="65.4"/>
+<rect class="hit" x="473.0" y="14" width="26.0" height="182" data-tip="Wavelet HF boost 1/1.5/1.5/2 / Edge band: -0.05 dB (±0.04 across seeds)"/>
+<path class="s3" d="M500.0,54.9 V54.9 Q500.0,58.9 504.0,58.9 H520.0 Q524.0,58.9 524.0,54.9 V54.9 Z" data-tip="HF boost, sigma-gated / Edge band: -0.01 dB (±0.02 across seeds)"/>
+<line class="err" x1="512.0" x2="512.0" y1="70.7" y2="47.2"/>
+<rect class="hit" x="499.0" y="14" width="26.0" height="182" data-tip="HF boost, sigma-gated / Edge band: -0.01 dB (±0.02 across seeds)"/>
+<text x="658.0" y="226" text-anchor="middle">All pixels</text>
+<path class="s1" d="M620.0,54.9 V55.4 Q620.0,54.9 620.5,54.9 H643.5 Q644.0,54.9 644.0,55.4 V54.9 Z" data-tip="Wavelet 1/1/1/1 (control) / All pixels: +0.00 dB (±0.00 across seeds)"/>
+<rect class="hit" x="619.0" y="14" width="26.0" height="182" data-tip="Wavelet 1/1/1/1 (control) / All pixels: +0.00 dB (±0.00 across seeds)"/>
+<path class="s2" d="M646.0,54.9 V85.8 Q646.0,89.8 650.0,89.8 H666.0 Q670.0,89.8 670.0,85.8 V54.9 Z" data-tip="Wavelet HF boost 1/1.5/1.5/2 / All pixels: -0.06 dB (±0.03 across seeds)"/>
+<line class="err" x1="658.0" x2="658.0" y1="107.9" y2="71.7"/>
+<rect class="hit" x="645.0" y="14" width="26.0" height="182" data-tip="Wavelet HF boost 1/1.5/1.5/2 / All pixels: -0.06 dB (±0.03 across seeds)"/>
+<path class="s3" d="M672.0,54.9 V55.9 Q672.0,59.9 676.0,59.9 H692.0 Q696.0,59.9 696.0,55.9 V54.9 Z" data-tip="HF boost, sigma-gated / All pixels: -0.01 dB (±0.03 across seeds)"/>
+<line class="err" x1="684.0" x2="684.0" y1="77.2" y2="42.5"/>
+<rect class="hit" x="671.0" y="14" width="26.0" height="182" data-tip="HF boost, sigma-gated / All pixels: -0.01 dB (±0.03 across seeds)"/>
+<text x="12" y="105.0" transform="rotate(-90 12 105.0)" text-anchor="middle">PSNR change vs MSE (dB)</text>
+</svg>
+</details></div>
+
+<h2>3. Background leakage with a bg=0 subject mask</h2>
+<div class="card"><p>The target carries ±1e4 spikes on 10 % of the masked-out background pixels and a small legitimate
+error inside the subject. A mask applied as sqrt(mask) <em>before</em> the transform contributes nothing from the
+background to any subband, so the foreground gradient is exactly the no-spike gradient. A mask applied after the
+transform (or the legacy half-resolution loss with an area-downsampled mask) lets 2x2 / 4x4 Haar blocks that straddle the
+mask edge carry background energy into kept pixels.</p><table><tr><th>Mask treatment</th><th class=num>bg share of loss</th><th class=num>bg share of grad norm</th><th class=num>fg grad change</th><th class=num>max |grad| on bg px</th></tr><tr><td>RL-008: sqrt(mask) before the DWT</td><td class=num>0</td><td class=num>0</td><td class=num>0</td><td class=num>0</td></tr><tr><td>mask after the DWT (full res)</td><td class=num>1.0e+00</td><td class=num>8.4e-02</td><td class=num>2.7e+02</td><td class=num>4.8e+02</td></tr><tr><td>legacy loss_type wavelet: half-res bands, area-downsampled mask</td><td class=num>1.0e+00</td><td class=num>1.0e+00</td><td class=num>9.2e-05</td><td class=num>4.8e+04</td></tr></table></div>
+
+<h2>4. The sigma gate</h2>
+<div class="card"><p>Effective HH weight for a configured boost of 2.0 as a function of the noise level. The gate is
+<code>w = 1 + (w - 1) * (1 - sigma)^p</code>; at pure noise every band is weighted 1.0 (plain MSE), at low noise the
+full boost applies. The LL weight is never gated.</p><div class="legend"><span><span class="sw" style="background:var(--s1)"></span>ungated (HH 2.0)</span><span><span class="sw" style="background:var(--s2)"></span>gate power 1</span><span><span class="sw" style="background:var(--s3)"></span>gate power 2</span></div><svg viewBox="0 0 760 260" width="100%" role="img" aria-label="effective HH weight">
+<line class="grid" x1="56" x2="744" y1="199.2" y2="199.2"/>
+<text x="48" y="203.2" text-anchor="end">1</text>
+<line class="grid" x1="56" x2="744" y1="115.0" y2="115.0"/>
+<text x="48" y="119.0" text-anchor="end">1.5</text>
+<line class="grid" x1="56" x2="744" y1="30.8" y2="30.8"/>
+<text x="48" y="34.8" text-anchor="end">2</text>
+<text x="56.0" y="246" text-anchor="middle">0</text>
+<text x="228.0" y="246" text-anchor="middle">0.25</text>
+<text x="400.0" y="246" text-anchor="middle">0.5</text>
+<text x="572.0" y="246" text-anchor="middle">0.75</text>
+<text x="744.0" y="246" text-anchor="middle">1</text>
+<line class="axis" x1="56" x2="744" y1="216" y2="216"/>
+<path class="line s1" d="M56.0,30.8 L73.2,30.8 L90.4,30.8 L107.6,30.8 L124.8,30.8 L142.0,30.8 L159.2,30.8 L176.4,30.8 L193.6,30.8 L210.8,30.8 L228.0,30.8 L245.2,30.8 L262.4,30.8 L279.6,30.8 L296.8,30.8 L314.0,30.8 L331.2,30.8 L348.4,30.8 L365.6,30.8 L382.8,30.8 L400.0,30.8 L417.2,30.8 L434.4,30.8 L451.6,30.8 L468.8,30.8 L486.0,30.8 L503.2,30.8 L520.4,30.8 L537.6,30.8 L554.8,30.8 L572.0,30.8 L589.2,30.8 L606.4,30.8 L623.6,30.8 L640.8,30.8 L658.0,30.8 L675.2,30.8 L692.4,30.8 L709.6,30.8 L726.8,30.8 L744.0,30.8" style="fill:none"/>
+<circle class="s1" cx="56.0" cy="30.8" r="4" stroke="var(--surface)" stroke-width="2" data-tip="ungated (HH 2.0): sigma 0.00 -&gt; HH weight 2.00"/>
+<circle class="s1" cx="193.6" cy="30.8" r="4" stroke="var(--surface)" stroke-width="2" data-tip="ungated (HH 2.0): sigma 0.20 -&gt; HH weight 2.00"/>
+<circle class="s1" cx="331.2" cy="30.8" r="4" stroke="var(--surface)" stroke-width="2" data-tip="ungated (HH 2.0): sigma 0.40 -&gt; HH weight 2.00"/>
+<circle class="s1" cx="468.8" cy="30.8" r="4" stroke="var(--surface)" stroke-width="2" data-tip="ungated (HH 2.0): sigma 0.60 -&gt; HH weight 2.00"/>
+<circle class="s1" cx="606.4" cy="30.8" r="4" stroke="var(--surface)" stroke-width="2" data-tip="ungated (HH 2.0): sigma 0.80 -&gt; HH weight 2.00"/>
+<circle class="s1" cx="744.0" cy="30.8" r="4" stroke="var(--surface)" stroke-width="2" data-tip="ungated (HH 2.0): sigma 1.00 -&gt; HH weight 2.00"/>
+<text x="738.0" y="22.8" text-anchor="end">ungated (HH 2.0)</text>
+<path class="line s2" d="M56.0,30.8 L73.2,35.0 L90.4,39.2 L107.6,43.5 L124.8,47.7 L142.0,51.9 L159.2,56.1 L176.4,60.3 L193.6,64.5 L210.8,68.7 L228.0,72.9 L245.2,77.1 L262.4,81.3 L279.6,85.5 L296.8,89.8 L314.0,94.0 L331.2,98.2 L348.4,102.4 L365.6,106.6 L382.8,110.8 L400.0,115.0 L417.2,119.2 L434.4,123.4 L451.6,127.6 L468.8,131.8 L486.0,136.0 L503.2,140.2 L520.4,144.5 L537.6,148.7 L554.8,152.9 L572.0,157.1 L589.2,161.3 L606.4,165.5 L623.6,169.7 L640.8,173.9 L658.0,178.1 L675.2,182.3 L692.4,186.5 L709.6,190.8 L726.8,195.0 L744.0,199.2" style="fill:none"/>
+<circle class="s2" cx="56.0" cy="30.8" r="4" stroke="var(--surface)" stroke-width="2" data-tip="gate power 1: sigma 0.00 -&gt; HH weight 2.00"/>
+<circle class="s2" cx="193.6" cy="64.5" r="4" stroke="var(--surface)" stroke-width="2" data-tip="gate power 1: sigma 0.20 -&gt; HH weight 1.80"/>
+<circle class="s2" cx="331.2" cy="98.2" r="4" stroke="var(--surface)" stroke-width="2" data-tip="gate power 1: sigma 0.40 -&gt; HH weight 1.60"/>
+<circle class="s2" cx="468.8" cy="131.8" r="4" stroke="var(--surface)" stroke-width="2" data-tip="gate power 1: sigma 0.60 -&gt; HH weight 1.40"/>
+<circle class="s2" cx="606.4" cy="165.5" r="4" stroke="var(--surface)" stroke-width="2" data-tip="gate power 1: sigma 0.80 -&gt; HH weight 1.20"/>
+<circle class="s2" cx="744.0" cy="199.2" r="4" stroke="var(--surface)" stroke-width="2" data-tip="gate power 1: sigma 1.00 -&gt; HH weight 1.00"/>
+<path class="line s3" d="M56.0,30.8 L73.2,39.1 L90.4,47.2 L107.6,55.1 L124.8,62.8 L142.0,70.3 L159.2,77.5 L176.4,84.6 L193.6,91.4 L210.8,98.1 L228.0,104.5 L245.2,110.7 L262.4,116.7 L279.6,122.5 L296.8,128.0 L314.0,133.4 L331.2,138.6 L348.4,143.5 L365.6,148.2 L382.8,152.8 L400.0,157.1 L417.2,161.2 L434.4,165.1 L451.6,168.8 L468.8,172.2 L486.0,175.5 L503.2,178.5 L520.4,181.4 L537.6,184.0 L554.8,186.4 L572.0,188.6 L589.2,190.6 L606.4,192.4 L623.6,194.0 L640.8,195.4 L658.0,196.5 L675.2,197.5 L692.4,198.2 L709.6,198.7 L726.8,199.1 L744.0,199.2" style="fill:none"/>
+<circle class="s3" cx="56.0" cy="30.8" r="4" stroke="var(--surface)" stroke-width="2" data-tip="gate power 2: sigma 0.00 -&gt; HH weight 2.00"/>
+<circle class="s3" cx="193.6" cy="91.4" r="4" stroke="var(--surface)" stroke-width="2" data-tip="gate power 2: sigma 0.20 -&gt; HH weight 1.64"/>
+<circle class="s3" cx="331.2" cy="138.6" r="4" stroke="var(--surface)" stroke-width="2" data-tip="gate power 2: sigma 0.40 -&gt; HH weight 1.36"/>
+<circle class="s3" cx="468.8" cy="172.2" r="4" stroke="var(--surface)" stroke-width="2" data-tip="gate power 2: sigma 0.60 -&gt; HH weight 1.16"/>
+<circle class="s3" cx="606.4" cy="192.4" r="4" stroke="var(--surface)" stroke-width="2" data-tip="gate power 2: sigma 0.80 -&gt; HH weight 1.04"/>
+<circle class="s3" cx="744.0" cy="199.2" r="4" stroke="var(--surface)" stroke-width="2" data-tip="gate power 2: sigma 1.00 -&gt; HH weight 1.00"/>
+<text x="400.0" y="259" text-anchor="middle">sigma (noise level, 0 = clean)</text>
+<text x="12" y="115.0" transform="rotate(-90 12 115.0)" text-anchor="middle">effective HH weight</text>
+</svg></div>
+
+<h2>5. Shootout YAML pack</h2>
+<div class="card"><p>Each file read through <code>get_config</code>, checked with <code>AITK_STRICT_CONFIG=1</code>
+(no key that nothing reads), built into the typed config classes and passed through <code>validate_configs</code>; the
+four arms of a family are byte-identical outside <code>train.loss_type</code> / <code>train.wavelet_*</code>.
+Overall: <span class="ok">PASS</span>.</p><table><tr><th>file</th><th>arch</th><th>loss_type</th><th>strict keys</th><th>status</th></tr><tr><td>moss_base_1024_arm0_mse.yaml</td><td>moss_image</td><td>mse</td><td>ok</td><td class=ok>PASS</td></tr><tr><td>moss_base_1024_arm1_wavelet_parseval_control.yaml</td><td>moss_image</td><td>weighted_wavelet</td><td>ok</td><td class=ok>PASS</td></tr><tr><td>moss_base_1024_arm2_wavelet_hf_boost.yaml</td><td>moss_image</td><td>weighted_wavelet</td><td>ok</td><td class=ok>PASS</td></tr><tr><td>moss_base_1024_arm3_wavelet_hf_sigma_gated.yaml</td><td>moss_image</td><td>weighted_wavelet</td><td>ok</td><td class=ok>PASS</td></tr><tr><td>sdxl_1024_arm0_mse.yaml</td><td>sdxl</td><td>mse</td><td>ok</td><td class=ok>PASS</td></tr><tr><td>sdxl_1024_arm1_wavelet_parseval_control.yaml</td><td>sdxl</td><td>weighted_wavelet</td><td>ok</td><td class=ok>PASS</td></tr><tr><td>sdxl_1024_arm2_wavelet_hf_boost.yaml</td><td>sdxl</td><td>weighted_wavelet</td><td>ok</td><td class=ok>PASS</td></tr><tr><td>sdxl_1024_arm3_wavelet_hf_sigma_gated.yaml</td><td>sdxl</td><td>weighted_wavelet</td><td>ok</td><td class=ok>PASS</td></tr></table></div>
+
+<h2>Method notes</h2>
+<div class="card"><ul>
+<li>Base model: four 3x3 convs (hidden 32) with a sigma channel, pretrained on smooth-only images so sharp
+content has to come from the adapter. LoRA rank 8 on every conv, Adam lr 0.002, identical
+init and data stream per seed across arms.</li>
+<li>Task: flow-matching velocity. Evaluation reconstructs x0 = x_t - sigma * v_hat at fixed sigmas with fixed noise.</li>
+<li>The mask handed to every loss is normalised to mean 1 per sample, as <code>latent_mask_multiplier</code> does in the
+trainer; wavelet arms apply it as sqrt(mask) before the DWT with energy normalisation on.</li>
+<li>This is a CPU toy to check that the machinery does what it says. Effect sizes on real diffusion latents are an open
+question; the pack in section 5 is the experiment that answers it.</li>
+</ul></div>
+</main><script>
+const tip = document.getElementById('tip');
+document.querySelectorAll('[data-tip]').forEach(el => {
+  el.addEventListener('mousemove', e => { tip.style.display='block'; tip.textContent = el.dataset.tip;
+    tip.style.left = (e.clientX + 12) + 'px'; tip.style.top = (e.clientY + 12) + 'px'; });
+  el.addEventListener('mouseleave', () => { tip.style.display='none'; });
+});
+</script></body></html>

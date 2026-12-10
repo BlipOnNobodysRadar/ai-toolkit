@@ -1,0 +1,92 @@
+# RL-008 weighted Haar wavelet loss shootout: family moss_base_1024, arm2_wavelet_hf_boost.
+# Parity-locked: the four arms of a family differ only in train.loss_type and train.wavelet_* (see
+# docs/RL008_WEIGHTED_WAVELET.md). Placeholder paths are relative; regenerate with real roots via
+# scripts/generate_rl008_wavelet_configs.py --out ... --dataset-root ... --moss-model ... --sdxl-model ...
+# Treatment: LH/HL x1.5, HH x2.0 over 2 levels, energy-normalised, sqrt(mask) before the DWT.
+job: extension
+config:
+  name: rl008_moss_base_1024_arm2_wavelet_hf_boost
+  process:
+  - type: sd_trainer
+    training_folder: ../runs/rl008_wavelet_shootout
+    training_seed: 20261207
+    device: cuda:0
+    network:
+      type: lora
+      linear: 64
+      linear_alpha: 64
+      compute_dtype: bf16
+      layer_offloading: false
+    save:
+      dtype: bf16
+      save_every: 300
+      max_step_saves_to_keep: 4
+    datasets:
+    - folder_path: ../datasets/rl008_subject_bg0
+      mask_path: ../datasets/rl008_subject_bg0_masks
+      mask_min_value: 0.0
+      caption_ext: txt
+      caption_dropout_rate: 0.05
+      num_workers: 0
+      batch_load_threads: 1
+      shuffle_tokens: false
+      cache_latents_to_disk: true
+      resolution:
+      - 1024
+    train:
+      batch_size: 2
+      steps: 900
+      gradient_accumulation: 1
+      train_unet: true
+      train_text_encoder: false
+      cache_text_embeddings: true
+      gradient_checkpointing: true
+      noise_scheduler: flowmatch
+      timestep_type: logit_normal
+      logit_normal_mean: 1.09
+      logit_normal_std: 0.95
+      logit_normal_cutoff: 0.95
+      logit_normal_uniform: 0.01
+      optimizer: adamw8bit
+      lr: 5.0e-05
+      lr_scheduler: cosine
+      max_grad_norm: 1.0
+      dtype: bf16
+      reseed_per_step: true
+      mask_resize_mode: area
+      disable_sampling: false
+      skip_first_sample: true
+      loss_type: weighted_wavelet
+      wavelet_levels: 2
+      wavelet_ll_weight: 1.0
+      wavelet_lh_weight: 1.5
+      wavelet_hl_weight: 1.5
+      wavelet_hh_weight: 2.0
+      wavelet_level_decay: 1.0
+      wavelet_normalize_energy: true
+      wavelet_mask_pre_dwt: true
+      wavelet_hf_sigma_gate_power: null
+    model:
+      name_or_path: ../models/MOSS-Image-Base
+      arch: moss_image
+      quantize: true
+      qtype: convrot8
+      quantize_te: true
+      qtype_te: convrot8
+      low_vram: false
+    sample:
+      sampler: flowmatch
+      sample_every: 300
+      width: 1024
+      height: 1024
+      prompts:
+      - a studio portrait of the subject, sharp focus, fine fabric texture, soft key light
+      - the subject standing in a sunlit field, crisp edges, detailed foliage
+      neg: ''
+      seed: 42
+      walk_seed: false
+      guidance_scale: 3.0
+      sample_steps: 30
+meta:
+  name: '[name]'
+  version: '1.0'

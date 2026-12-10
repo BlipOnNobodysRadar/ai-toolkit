@@ -325,6 +325,12 @@ class Wan225bModel(Wan21):
         )[0]
         return noise_pred
 
+    def take_loss_mask(self):
+        """Consume the per-forward I2V mask for losses that mask before mixing frames."""
+        mask = self._i2v_loss_mask
+        self._i2v_loss_mask = None
+        return mask
+
     def scale_loss(self, loss):
         # zero out the loss on i2v conditioned tokens, renormalized so the loss
         # magnitude matches unconditioned batches (masked mean)

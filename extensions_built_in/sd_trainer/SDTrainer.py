@@ -40,6 +40,9 @@ import math
 from toolkit.train_tools import precondition_model_outputs_flow_match
 from toolkit.models.diffusion_feature_extraction import DiffusionFeatureExtractor, load_dfe
 from toolkit.util.losses import wavelet_loss, stepped_loss, band_loss
+from toolkit.util.wavelet_loss import (
+    align_wavelet_mask, sigma_from_timesteps, wavelet_weights_are_neutral, weighted_wavelet_loss_from_config,
+)
 import torch.nn.functional as F
 from toolkit.unloader import unload_text_encoder
 from PIL import Image
@@ -676,11 +679,20 @@ class SDTrainer(BaseSDTrainProcess):
             **kwargs
     ):
         loss_target = self.train_config.loss_target
+        weighted_wavelet = self.train_config.loss_type == "weighted_wavelet"
+        if weighted_wavelet:
+            if loss_target in ('source', 'unaugmented'):
+                raise ValueError(f"weighted_wavelet is incompatible with loss_target={loss_target!r}")
+            if getattr(self, 'training_extras', None) is not None:
+                raise ValueError("weighted_wavelet is incompatible with the training_extras loss override")
+            mm = None
         is_reg = any(batch.get_is_reg_list())
         additional_loss = 0.0
 
         prior_mask_multiplier = None
         target_mask_multiplier = None
+        mask_applied_in_loss = False  # set by losses that fold mask_multiplier in themselves (weighted_wavelet)
+        wavelet_model_mask = None
         dtype = get_torch_dtype(self.train_config.dtype)
 
         # joint audio models return a DTO: video pred as the tensor, the audio
@@ -1059,6 +1071,18 @@ class SDTrainer(BaseSDTrainProcess):
                 loss = torch.nn.functional.l1_loss(pred.float(), target.float(), reduction="none")
             elif self.train_config.loss_type == "wavelet":
                 loss = wavelet_loss(pred, batch.latents, noise)
+            elif weighted_wavelet:
+                mm, wavelet_model_mask = self._prepare_wavelet_mask(pred, mask_multiplier)
+                cfg = self.train_config
+                mask_applied_in_loss = cfg.wavelet_mask_pre_dwt
+                if dopsd_normal_target is not None and wavelet_weights_are_neutral(
+                    cfg.wavelet_ll_weight, cfg.wavelet_lh_weight, cfg.wavelet_hl_weight, cfg.wavelet_hh_weight,
+                    cfg.wavelet_temporal_weight if pred.ndim == 5 else None,
+                ):
+                    # The neutral fast path is elementwise. Apply the mask after calibrating the
+                    # bleed term on the unmasked loss, as MSE does.
+                    mask_applied_in_loss = False
+                loss = self._weighted_wavelet_loss(pred, target, timesteps, mm if mask_applied_in_loss else None)
             elif self.train_config.loss_type == "band":
                 # per-sample frequency-weighted MSE: bands the noise has buried at this t drop out
                 loss = band_loss(pred, target, batch.latents, noise, timesteps, self.sd.is_flow_matching, self.sd.noise_scheduler)
@@ -1102,6 +1126,8 @@ class SDTrainer(BaseSDTrainProcess):
                 bleed_loss = torch.nn.functional.l1_loss(pred.float(), dopsd_normal_target.float(), reduction="none")
             else:
                 bleed_loss = torch.nn.functional.mse_loss(pred.float(), dopsd_normal_target.float(), reduction="none")
+            if mask_applied_in_loss:
+                bleed_loss = bleed_loss * mm
             # scale normal loss to the dopsd loss magnitude, then apply bleed strength
             with torch.no_grad():
                 bleed_scale = loss.detach().mean() / bleed_loss.detach().mean().clamp(min=1e-8)
@@ -1109,35 +1135,42 @@ class SDTrainer(BaseSDTrainProcess):
             loss = loss + bleed_loss * bleed_scale * bleed_strength
 
         if self.train_config.do_prior_divergence and prior_pred is not None:
-            loss = loss + (torch.nn.functional.mse_loss(pred.float(), prior_pred.float(), reduction="none") * -1.0)
+            divergence = torch.nn.functional.mse_loss(pred.float(), prior_pred.float(), reduction="none") * -1.0
+            if mask_applied_in_loss:
+                divergence = divergence * mm
+            loss = loss + divergence
 
-        if self.train_config.train_turbo:
-            mask_multiplier = mask_multiplier[:, 3:, :, :]
-            # resize to the size of the loss
-            mask_multiplier = torch.nn.functional.interpolate(mask_multiplier, size=(pred.shape[2], pred.shape[3]), mode='nearest')
+        if weighted_wavelet:
+            if not mask_applied_in_loss:
+                loss = loss * mm
+        else:
+            if self.train_config.train_turbo:
+                mask_multiplier = mask_multiplier[:, 3:, :, :]
+                # resize to the size of the loss
+                mask_multiplier = torch.nn.functional.interpolate(mask_multiplier, size=(pred.shape[2], pred.shape[3]), mode='nearest')
 
-        # multiply by our mask
-        try:
-            if len(noise_pred.shape) == 5:
-                # video B,C,T,H,W
-                mask_multiplier = mask_multiplier.unsqueeze(2)  # add time dimension back for video
-                mask_multiplier = mask_multiplier.repeat(1, 1, noise_pred.shape[2], 1, 1)
-            mm = mask_multiplier
-            if isinstance(mm, torch.Tensor) and loss.ndim == 4 and mm.ndim == 4:
-                # Spatial losses like Haar DWT wavelet_loss halve (H, W) and expand C -> 4*C;
-                # downsample mask with area averaging and collapse channels so it broadcasts cleanly.
-                if mm.shape[1] != 1 and mm.shape[1] != loss.shape[1]:
-                    mm = mm.mean(dim=1, keepdim=True)
-                if mm.shape[-2:] != loss.shape[-2:]:
-                    mm = torch.nn.functional.interpolate(
-                        mm.float(), size=loss.shape[-2:], mode='area'
-                    ).to(dtype=loss.dtype, device=loss.device)
-            loss = loss * mm
-        except Exception as e:
-            # todo handle mask with video models
-            print("Could not apply mask multiplier to loss")
-            print(e)
-            pass
+            # multiply by our mask
+            try:
+                if len(noise_pred.shape) == 5:
+                    # video B,C,T,H,W
+                    mask_multiplier = mask_multiplier.unsqueeze(2)  # add time dimension back for video
+                    mask_multiplier = mask_multiplier.repeat(1, 1, noise_pred.shape[2], 1, 1)
+                mm = mask_multiplier
+                if isinstance(mm, torch.Tensor) and loss.ndim == 4 and mm.ndim == 4:
+                    # Spatial losses like Haar DWT wavelet_loss halve (H, W) and expand C -> 4*C;
+                    # downsample mask with area averaging and collapse channels so it broadcasts cleanly.
+                    if mm.shape[1] != 1 and mm.shape[1] != loss.shape[1]:
+                        mm = mm.mean(dim=1, keepdim=True)
+                    if mm.shape[-2:] != loss.shape[-2:]:
+                        mm = torch.nn.functional.interpolate(
+                            mm.float(), size=loss.shape[-2:], mode='area'
+                        ).to(dtype=loss.dtype, device=loss.device)
+                loss = loss * mm
+            except Exception as e:
+                # todo handle mask with video models
+                print("Could not apply mask multiplier to loss")
+                print(e)
+                pass
 
         prior_loss = None
         if self.train_config.inverted_mask_prior and prior_pred is not None and prior_mask_multiplier is not None:
@@ -1148,6 +1181,8 @@ class SDTrainer(BaseSDTrainProcess):
                 prior_loss = torch.nn.functional.mse_loss(pred.float(), prior_pred.float(), reduction="none")
 
             prior_loss = prior_loss * prior_mask_multiplier * self.train_config.inverted_mask_prior_multiplier
+            if wavelet_model_mask is not None:
+                prior_loss = prior_loss * wavelet_model_mask
             if not torch.isfinite(prior_loss).all():
                 print_acc("Prior loss is nan")
                 prior_loss = None
@@ -1239,6 +1274,47 @@ class SDTrainer(BaseSDTrainProcess):
 
     def preprocess_batch(self, batch: 'DataLoaderBatchDTO'):
         return batch
+
+    def _prepare_wavelet_mask(self, pred, mask_multiplier):
+        if torch.is_tensor(mask_multiplier):
+            if self.train_config.train_turbo:
+                if mask_multiplier.shape[1] not in (1, pred.shape[1]):
+                    mask_multiplier = mask_multiplier[:, 3:, :, :]
+                    if mask_multiplier.shape[1] not in (1, pred.shape[1]):
+                        mask_multiplier = mask_multiplier.mean(dim=1, keepdim=True)
+                mask_multiplier = torch.nn.functional.interpolate(
+                    mask_multiplier, size=pred.shape[-2:], mode='nearest')
+            mask = align_wavelet_mask(mask_multiplier, pred)
+        else:
+            mask = max(float(mask_multiplier), 0.0)
+
+        # Consume the model mask before scale_loss so it is applied once. Normalize it the same
+        # way the model does for elementwise losses, before combining it with the subject mask.
+        norm_model_mask = None
+        take_loss_mask = getattr(self.sd, 'take_loss_mask', None)
+        if self.train_config.wavelet_mask_pre_dwt and take_loss_mask is not None:
+            model_mask = take_loss_mask()
+            if model_mask is not None:
+                model_mask = align_wavelet_mask(model_mask, pred)
+                norm_model_mask = model_mask / model_mask.mean().clamp_min(1e-8)
+                mask = mask * norm_model_mask
+        return mask, norm_model_mask
+
+    def _weighted_wavelet_loss(self, pred, target, timesteps, mask):
+        """Elementwise weighted Haar loss, with the optional mask folded in before the transform."""
+        cfg = self.train_config
+        sigma = None
+        if cfg.wavelet_hf_sigma_gate_power is not None:
+            sigma = sigma_from_timesteps(timesteps, bool(getattr(self.sd, 'is_flow_matching', False)),
+                                         getattr(self.sd, 'noise_scheduler', None)).to(pred.device)
+        loss, stats = weighted_wavelet_loss_from_config(
+            pred, target, cfg, mask=mask, sigma=sigma, return_stats=True)
+        # per-band residual RMS of the (masked) residual before weighting: is the HF boost acting on anything?
+        self.additional_logs['loss/wavelet_ll'] = stats['ll_rms']
+        self.additional_logs['loss/wavelet_hf'] = stats['hf_rms']
+        if 'temporal_hf_rms' in stats:
+            self.additional_logs['loss/wavelet_temporal_hf'] = stats['temporal_hf_rms']
+        return loss
 
     def get_guided_loss(
             self,
