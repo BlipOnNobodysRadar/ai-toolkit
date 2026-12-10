@@ -254,7 +254,7 @@ class FullModule(ToolkitModuleMixin, torch.nn.Module):
         orig_weight = om._parameters[self.parameter_name]
         # dequantize quantized weights to full precision so the delta can be added (the original
         # quantized tensor is restored in the finally block below)
-        base_weight = _dequantize_if_needed(orig_weight)
+        base_weight = _dequantize_if_needed(orig_weight) if self.weight_is_quantized else orig_weight
         # under network layer offloading diff/diff_b are pinned CPU masters
         # (_cpu_master_parameter_names). The copies can be async: the CPU writes the
         # masters only in optimizer.step, after backward's blocking grad copy to the
