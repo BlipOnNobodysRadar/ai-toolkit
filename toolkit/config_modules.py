@@ -908,7 +908,8 @@ class ModelConfig:
         self.layer_offloading_transformer_percent = kwargs.get("layer_offloading_transformer_percent", 1.0)
         self.layer_offloading_text_encoder_percent = kwargs.get("layer_offloading_text_encoder_percent", 1.0)
         # with gradient checkpointing, keep each transformer block's saved input in CPU RAM between forward and
-        # backward (toolkit/memory_management/activation_offload.py). Models opt in; currently MiniMax-H3.
+        # backward (toolkit/memory_management/activation_offload.py). Models opt in; currently MiniMax-H3 and the
+        # Wan family (wan21, wan22_5b, wan22_14b, wan22_14b_i2v).
         self.activation_offloading = kwargs.get("activation_offloading", False)
 
         # can be used to load the extras like text encoder or vae from here
@@ -932,10 +933,14 @@ class ModelConfig:
         self.compile_mode = kwargs.get("compile_mode", "default")
         self.compile_fullgraph = kwargs.get("compile_fullgraph", False)
         self.compile_dynamic = kwargs.get("compile_dynamic", True)
-        if self.activation_offloading and self.compile:
-            # activation offloading frees and refills storages and registers hooks from Python between blocks,
-            # which compiled graphs can neither capture nor be trusted around
-            raise ValueError("activation_offloading is eager-only; turn off model.compile to use it")
+        if self.activation_offloading and self.compile and not self.block_compile:
+            # regional block_compile compiles each block body; the offloader works in the eager loop between the
+            # checkpoint calls and is compatible with it. Whole-model compile would trace the offloader itself
+            # (storage resize, C-level use count, tensor hooks with closure state), which Dynamo cannot do.
+            raise ValueError(
+                "activation_offloading works with model.block_compile but not with whole-model compile; "
+                "set model.block_compile: true (or train.compile_blocks: true) or turn off model.compile"
+            )
         self.cache_size_limit = kwargs.get("cache_size_limit", None)
         
         # kwargs to pass to the model

@@ -503,7 +503,7 @@ export default function ForkTrainingOptions({
             checked={model.activation_offloading === true}
             onChange={value => write(FORK_CONTROL_PATHS.model.activationOffloading, value)}
           />
-          <p className="mt-1 text-xs text-gray-500">Eager-only, currently MiniMax-H3 (unbenchmarked on GPU). Requires compile off.</p>
+          <p className="mt-1 text-xs text-gray-500">Checkpointed block inputs kept in CPU RAM (MiniMax-H3, Wan 2.1/2.2). Works with block compile, not whole-model compile. Costs host RAM equal to the VRAM saved.</p>
         </div>
         {(isMossArch(arch) || arch.startsWith('minimax_h3') || isH3ImageArch(arch)) && (
           <NumberInput

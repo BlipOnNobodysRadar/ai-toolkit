@@ -1,5 +1,5 @@
-from functools import partial
 import os
+import types
 from typing import Any, Dict, Optional, Union, List
 from typing_extensions import Self
 import torch
@@ -111,12 +111,40 @@ class DualWanTransformer3DModel(torch.nn.Module):
     def transformer(self) -> WanTransformer3DModel:
         return getattr(self, self._active_transformer_name)
 
-    def enable_gradient_checkpointing(self):
+    def enable_gradient_checkpointing(self, gradient_checkpointing_func=None):
         """
-        Enable gradient checkpointing for both transformers.
+        Enable gradient checkpointing for both transformers (diffusers' signature: an optional custom checkpoint
+        function is forwarded to each DiT).
         """
-        self.transformer_1.enable_gradient_checkpointing()
-        self.transformer_2.enable_gradient_checkpointing()
+        self.transformer_1.enable_gradient_checkpointing(gradient_checkpointing_func)
+        self.transformer_2.enable_gradient_checkpointing(gradient_checkpointing_func)
+
+    def disable_gradient_checkpointing(self):
+        self.transformer_1.disable_gradient_checkpointing()
+        self.transformer_2.disable_gradient_checkpointing()
+
+    # the trainer sets these on the unet when the attribute exists (BaseSDTrainProcess); forward to both DiTs
+    @property
+    def checkpoint_every_n(self):
+        return self.transformer_1.checkpoint_every_n
+
+    @checkpoint_every_n.setter
+    def checkpoint_every_n(self, value):
+        self.transformer_1.checkpoint_every_n = value
+        self.transformer_2.checkpoint_every_n = value
+
+    @property
+    def activation_offloading(self):
+        return self.transformer_1.activation_offloading
+
+    @activation_offloading.setter
+    def activation_offloading(self, value):
+        self.transformer_1.activation_offloading = bool(value)
+        self.transformer_2.activation_offloading = bool(value)
+
+    def set_fused_pointwise(self, enabled):
+        self.transformer_1.set_fused_pointwise(enabled)
+        return self.transformer_2.set_fused_pointwise(enabled)
 
     def forward(
         self,
@@ -235,6 +263,14 @@ class Wan2214bModel(Wan21):
         # names are relative to each individual transformer (they quantize separately)
         return ["condition_embedder*", "proj_out*"]
 
+    def get_transformer_block_names(self):
+        # the trained module is the dual wrapper: regional block_compile and the ARA quantizer walk these dotted
+        # paths (toolkit/regional_compile.py, toolkit/util/quantize.py); the plain ['blocks'] inherited from Wan21
+        # matched nothing on it, so block_compile silently compiled no Wan 2.2 14B block (RL-005 audit). LoRA
+        # discovery may start at a single DiT (train_high_noise / train_low_noise only, get_model_to_train);
+        # toolkit/lora_special.py resolves these paths against its root, so a child root sees ['blocks'] (Astra P1-1)
+        return ["transformer_1.blocks", "transformer_2.blocks"]
+
     def lora_save_suffixes(self):
         # the files save_lora writes for one LoRA save: resume discovery and pruning treat them as one save, complete
         # only when every one exists (docs/STATE_MACHINES.md, OPUS-RES-01)
@@ -252,13 +288,10 @@ class Wan2214bModel(Wan21):
         self.pipeline.transformer = self.model.transformer_1
         self.pipeline.transformer_2 = self.model.transformer_2
 
-        # patch the condition embedder
-        self.model.transformer_1.condition_embedder.forward = partial(
-            time_text_monkeypatch, self.model.transformer_1.condition_embedder
-        )
-        self.model.transformer_2.condition_embedder.forward = partial(
-            time_text_monkeypatch, self.model.transformer_2.condition_embedder
-        )
+        # patch the condition embedder; bound as a method (not a partial over the instance) so a deep copy of the
+        # model runs the copy's embedder, not this one's
+        for dit in (self.model.transformer_1, self.model.transformer_2):
+            dit.condition_embedder.forward = types.MethodType(time_text_monkeypatch, dit.condition_embedder)
 
     def get_bucket_divisibility(self):
         # 8x compression  and 2x2 patch size
@@ -304,6 +337,10 @@ class Wan2214bModel(Wan21):
         # dual model below, offload attaches per transformer after that
         per_kwargs = self.component_load_kwargs("transformer")
         per_kwargs["offload"] = 0.0
+        # the holder's protected modules (condition_embedder*, proj_out*) are relative to each DiT; a per-DiT load
+        # only sees the component class's own (empty) list, so pass them explicitly or qint8/qfloat8 loads
+        # quantize the modulation path (Astra P1-7)
+        per_kwargs["exclude_quant_modules"] = list(self.get_quantization_exclude_modules() or [])
         if self.model_config.accuracy_recovery_adapter is not None:
             per_kwargs["qtype"] = None
 
@@ -318,6 +355,10 @@ class Wan2214bModel(Wan21):
             transformer_path_2, subfolder=subfolder_2, **per_kwargs
         )
         flush()
+
+        for t in (transformer_1, transformer_2):
+            t.activation_offloading = bool(getattr(self.model_config, "activation_offloading", False))
+            t.set_fused_pointwise(self.model_config.model_kwargs.get("fused_pointwise"))
 
         layer_offloading_transformer = self.model_config.layer_offloading and self.model_config.layer_offloading_transformer_percent > 0
         # make the combined model

@@ -715,21 +715,24 @@ class MiniMaxH3Transformer(nn.Module, OstrisModelMixin):
         )
         for index, block in enumerate(self.blocks):
             if checkpointing and checkpoint_block(index, ratio):
-                block_out = checkpoint(
-                    block,
-                    x,
-                    temb,
-                    adaln_indices,
-                    rotary_emb,
-                    attn_mask,
-                    vsa_ctx,
-                    policy,
-                    use_reentrant=False,
-                )
-                if offloader is not None:
-                    # x (this block's saved input) is not read again until
-                    # this block's recompute
-                    offloader.stash(x, block_out)
+                if offloader is None:
+                    block_out = checkpoint(
+                        block, x, temb, adaln_indices, rotary_emb, attn_mask, vsa_ctx, policy,
+                        use_reentrant=False,
+                    )
+                else:
+                    # the block, its hooks and the checkpoint call all see x
+                    # itself; only autograd's saved copy of x is the
+                    # offloader's private tensor, refilled before the replay.
+                    # x is never resized under a hook or alias that kept it,
+                    # and is freed by refcount once the loop moves on
+                    boundary = offloader.boundary(x)
+                    with boundary:
+                        block_out = checkpoint(
+                            block, x, temb, adaln_indices, rotary_emb, attn_mask, vsa_ctx, policy,
+                            use_reentrant=False,
+                        )
+                    offloader.stash(boundary, block_out)
                 x = block_out
             else:
                 x = block(x, temb, adaln_indices, rotary_emb, attn_mask, vsa_ctx, policy)

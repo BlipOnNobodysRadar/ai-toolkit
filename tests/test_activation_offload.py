@@ -106,15 +106,16 @@ def assert_identical(a, b):
 
 @pytest.fixture
 def stash_log(monkeypatch):
-    """Record every block input actually offloaded (stash returns early for the ones it skips)."""
+    """Record the private saved tensor of every block input actually offloaded (stash returns early for a boundary
+    whose output needs no grad)."""
     log = []
     orig = ActivationOffloader.stash
 
-    def recording(self, block_input, block_output):
+    def recording(self, boundary, block_output):
         before = self.num_offloaded
-        orig(self, block_input, block_output)
+        orig(self, boundary, block_output)
         if self.num_offloaded > before:
-            log.append(block_input)
+            log.append(boundary.saved)
 
     monkeypatch.setattr(ActivationOffloader, "stash", recording)
     return log
@@ -136,7 +137,7 @@ def test_storages_freed_after_forward_and_refilled_in_backward(stash_log):
     video_out, audio_out = model(**make_inputs(model.params))
     assert len(stash_log) == model.params.num_layers
     sizes = [t.numel() * t.element_size() for t in stash_log]
-    assert all(t.untyped_storage().nbytes() == 0 for t in stash_log)
+    assert all(t.untyped_storage().nbytes() == 0 for t in stash_log)  # the private saved tensors
     loss_of(video_out, audio_out).backward()
     # the log holds the tensors, so their refilled storages are still here to inspect
     assert [t.untyped_storage().nbytes() for t in stash_log] == sizes
@@ -197,40 +198,42 @@ def test_without_checkpointing_flag_is_ignored(stash_log):
     assert_identical(plain, offloaded)
 
 
-@pytest.mark.parametrize("make_view", [lambda b: b[:, :4], lambda b: b.view_as(b), lambda b: b.detach()],
-                         ids=["slice", "full-size-alias", "detached-alias"])
-def test_skips_inputs_that_do_not_own_their_storage(make_view):
+@pytest.mark.parametrize("make_view", [lambda b: b, lambda b: b[:, :4], lambda b: b.view_as(b), lambda b: b.detach()],
+                         ids=["fresh", "slice", "full-size-alias", "detached-alias"])
+def test_inputs_are_offloaded_through_a_private_copy(make_view):
+    """The checkpoint saves the offloader's private tensor, never the block input, so views and aliases offload like
+    fresh tensors and the base keeps every byte."""
+    from torch.utils.checkpoint import checkpoint
+
     base = (torch.randn(4, 8) * 1).requires_grad_(True)
     view = make_view(base)
     w = torch.ones(view.shape[-1], requires_grad=True)  # so the output needs grad for every variant
-    out = (view * w).sum(dim=1, keepdim=True)
     offloader = ActivationOffloader()
-    offloader.stash(view, out)
-    assert offloader.num_offloaded == 0 and offloader.num_skipped == 1
+    boundary = offloader.boundary(view)
+    with boundary:
+        out = checkpoint(lambda v, w: (v * w).sum(dim=1, keepdim=True), view, w, use_reentrant=False)
+    offloader.stash(boundary, out)
+    assert offloader.num_offloaded == 1 and boundary.captured
+    assert boundary.saved.untyped_storage().nbytes() == 0 and boundary.live is None
     assert base.untyped_storage().nbytes() == base.numel() * base.element_size()
-
-
-def test_sole_owner_is_offloaded():
-    x = torch.randn(4, 8) * 1
-    out = (x * torch.ones(8, requires_grad=True)).sum(dim=1, keepdim=True)
-    offloader = ActivationOffloader()
-    offloader.stash(x, out)
-    assert offloader.num_offloaded == 1 and x.untyped_storage().nbytes() == 0
+    assert view.untyped_storage().nbytes() == base.numel() * base.element_size()
+    out.sum().backward()
+    assert torch.equal(w.grad, view.detach().sum(dim=0)) and offloader.pending == 0
 
 
 def test_refilled_inputs_are_released_block_by_block(monkeypatch):
-    """Weak references only: at each refill at most two block inputs hold memory (the one just refilled and the
-    one whose block finished last), and none after backward."""
+    """Weak references only: at each refill at most two (private) block inputs hold memory (the one just refilled and
+    the one whose block finished last), and none after backward."""
     import weakref
 
     refs, alive_at_refill = [], []
     orig = ActivationOffloader.stash
 
-    def recording(self, block_input, block_output):
+    def recording(self, boundary, block_output):
         before = self.num_offloaded
-        orig(self, block_input, block_output)
+        orig(self, boundary, block_output)
         if self.num_offloaded > before:
-            refs.append(weakref.ref(block_input))
+            refs.append(weakref.ref(boundary.saved))
 
             def count(_grad):  # registered after the refill hook, so it runs right after it
                 alive_at_refill.append(
@@ -252,11 +255,16 @@ def test_refilled_inputs_are_released_block_by_block(monkeypatch):
     assert all(r() is None or r().untyped_storage().nbytes() == 0 for r in refs)
 
 
-def test_compile_is_refused_with_activation_offloading():
+def test_whole_model_compile_is_refused_with_activation_offloading():
     from toolkit.config_modules import ModelConfig
 
-    with pytest.raises(ValueError, match="eager-only"):
+    with pytest.raises(ValueError, match="whole-model compile"):
         ModelConfig(name_or_path="x", activation_offloading=True, compile=True)
+    # regional block compile is compatible (toolkit/regional_compile.py): the offloader runs in the eager loop
+    cfg = ModelConfig(name_or_path="x", activation_offloading=True, compile=True, block_compile=True)
+    assert cfg.activation_offloading and cfg.compile and cfg.block_compile
+    cfg = ModelConfig(name_or_path="x", activation_offloading=True, block_compile=True)
+    assert cfg.compile and cfg.block_compile
 
 
 def test_model_config_flag_defaults_off():

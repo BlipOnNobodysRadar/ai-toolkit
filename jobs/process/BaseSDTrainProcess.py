@@ -3688,10 +3688,20 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 # BLOCK COMPILE
                 # ====================================================
                 if block_compile:
-                    from toolkit.regional_compile import compile_transformer_blocks
+                    from toolkit.regional_compile import compile_transformer_blocks, uses_cudagraphs
+                    # activation offloading frees and refills each block input's storage in place; CUDA Graph
+                    # Trees hands graph outputs out on non-resizable storages, so offloaded regions must not be
+                    # graph-captured (Inductor fusion and autotuning stay on)
+                    cudagraphs = not getattr(self.model_config, 'activation_offloading', False)
+                    if not cudagraphs and uses_cudagraphs(compile_mode):
+                        print_acc(
+                            f"activation_offloading is on: compiling blocks with mode='{compile_mode}' "
+                            "but without CUDA Graph capture (triton.cudagraphs=False)."
+                        )
                     compiled_refs = compile_transformer_blocks(
                         inner_unet_check, self.sd.get_transformer_block_names(),
                         mode=compile_mode, dynamic=compile_dynamic, fullgraph=compile_fullgraph,
+                        cudagraphs=cudagraphs,
                     )
                     compiled_block_count = len(compiled_refs)
 

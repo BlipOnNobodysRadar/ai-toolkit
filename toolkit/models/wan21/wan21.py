@@ -355,13 +355,21 @@ class Wan21(BaseModel):
             raise ValueError(
                 "Loading LoRA is not supported for Wan2.1 models currently")
 
-        # load + quantize + offload + placement, all driven by model_config
+        # load + quantize + offload + placement, all driven by model_config. The holder's protected modules
+        # (Wan 2.2 5B: condition_embedder*, proj_out*) are passed explicitly: the component class carries no
+        # exclusions of its own, so without this a qint8/qfloat8 load quantized the modulation path (Astra 6.2)
+        load_kwargs = self.component_load_kwargs("transformer")
+        load_kwargs["exclude_quant_modules"] = list(self.get_quantization_exclude_modules() or [])
         transformer = WanTransformer3DModel.load(
             transformer_path,
             subfolder=subfolder,
-            **self.component_load_kwargs("transformer"),
+            **load_kwargs,
         )
         flush()
+
+        # training block loop options (toolkit/models/v2/diffusion_models/wan.py)
+        transformer.activation_offloading = bool(getattr(self.model_config, "activation_offloading", False))
+        transformer.set_fused_pointwise(self.model_config.model_kwargs.get("fused_pointwise"))
 
         return transformer
 
