@@ -28,7 +28,6 @@ Notes
 - The first step with `fused_pointwise` or `block_compile` pays compile time; dynamic shapes are on, so bucketed
   video resolutions and frame counts recompile rarely.
 - `activation_offloading` needs `train.gradient_checkpointing: true`; without checkpointing nothing is offloaded.
-- The GPU acceptance harness for these options lives in
-  `AntigravityCentral/runs/20261205-fable-sprint/bench_rl005_gpu.py`; the audit behind the design is
-  `docs/RL005_UPSTREAM_AUDIT.md`; the Astra 6.2 findings these guards answer are in
-  `AntigravityCentral/runs/20261205-fable-sprint/astra-rl005-review.md`.
+- The GPU acceptance harness for these options (`bench_rl005_gpu.py`) and the Astra 6.2 review these guards
+  answer live in the sprint run folder outside this repository; the audit behind the design is
+  `docs/RL005_UPSTREAM_AUDIT.md`.

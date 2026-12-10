@@ -55,7 +55,8 @@ from test_h3_video_dpo import (
     _perturb_lora, _run_dpo_step, _use_dtype, _video_config, _video_dataset, _write_clip, _write_manifest,
 )
 
-SMOKE_MANIFEST = r"C:\Users\someb\AI\AntigravityCentral\runs\20261205-fable-sprint\h3_rewind_dpo_pairs.jsonl"
+# local 8-pair H3 rewind smoke manifest; set AITK_RL001_SMOKE_MANIFEST to its path to run that test
+SMOKE_MANIFEST = os.environ.get("AITK_RL001_SMOKE_MANIFEST", "")
 
 
 def test_astra_signoff_partial_dpo_resume_requires_saved_pair_count():
@@ -711,8 +712,8 @@ def test_pair_admission_requires_matching_frame_count_and_rate(tmp_path):
 
 
 def test_real_smoke_pairs_still_pass_admission():
-    if not os.path.isfile(SMOKE_MANIFEST):
-        pytest.skip("RL-001 smoke manifest not on this machine")
+    if not SMOKE_MANIFEST or not os.path.isfile(SMOKE_MANIFEST):
+        pytest.skip("AITK_RL001_SMOKE_MANIFEST not set to a local smoke manifest")
     rows = [json.loads(line) for line in open(SMOKE_MANIFEST, encoding="utf-8") if line.strip()]
     if not all(os.path.isfile(r["chosen_video"]) and os.path.isfile(r["rejected_video"]) for r in rows):
         pytest.skip("smoke clips not on this machine")

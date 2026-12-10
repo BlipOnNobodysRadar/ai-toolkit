@@ -40,7 +40,8 @@ from toolkit.diffusion_dpo import (
 from toolkit.lora_special import LoRASpecialNetwork
 from toolkit.samplers.custom_flowmatch_sampler import CustomFlowMatchEulerDiscreteScheduler
 
-REAL_MANIFEST = r"C:\Users\someb\AI\AntigravityCentral\video-temporal-qa\reports\a4_vs_a1_dpo_candidates.jsonl"
+# local RL-011 bridge export (8 a4-vs-a1 rewind pairs); set AITK_RL001_REAL_MANIFEST to its path to run that test
+REAL_MANIFEST = os.environ.get("AITK_RL001_REAL_MANIFEST", "")
 
 B = 2
 C, T, H, W = 4, 3, 4, 4
@@ -805,8 +806,8 @@ def test_manifest_rejects_placeholders_and_bad_rows(tmp_path):
 
 
 def test_real_rl011_candidate_manifest_imports():
-    if not os.path.isfile(REAL_MANIFEST):
-        pytest.skip("RL-011 candidate manifest not on this machine")
+    if not REAL_MANIFEST or not os.path.isfile(REAL_MANIFEST):
+        pytest.skip("AITK_RL001_REAL_MANIFEST not set to a local RL-011 candidate manifest")
     # the bridge export carries placeholder prompts: refused without a caption
     with pytest.raises(ValueError, match="placeholder"):
         read_dpo_pairs_manifest(REAL_MANIFEST)

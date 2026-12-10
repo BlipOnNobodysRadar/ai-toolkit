@@ -1,12 +1,12 @@
 # RL-005 upstream audit: blissful-tuner / musubi-tuner Wan 2.2 and activation offloading vs `ai-toolkit` `bd7ffc08`
 
 Claude Fable 5.1 (headless worker 2A), 5 Dec 2026, CPU only (`CUDA_VISIBLE_DEVICES=-1`, GPU 0 untouched).
-Worktree `AntigravityCentral/worktrees/ai-toolkit-rl005`, branch `fable/rl005-blissful-wan22` off `bd7ffc08`.
+Branch `fable/rl005-blissful-wan22` off `bd7ffc08`, in an isolated worktree.
 Upstream read through `gh api` only, nothing cloned. The exact files read are saved under
 `runs/20261205-fable-sprint/rl005_upstream_src/` (`blissful/` at `ebfef075`, pushed 2026-05-17, parent
 `Sarania/blissful-tuner`; `musubi/` at `f8a1b037`, 2026-09-27). Line numbers below refer to those copies and to the
-worktree at `bd7ffc08`. Tags: **[L]** checked in local code, **[O]** upstream author's code or docs, **[R]** Ryan's
-own report, **[E]** estimate (the Milestone 3 bench is how to check it).
+worktree at `bd7ffc08`. Tags: **[L]** checked in local code, **[O]** upstream author's code or docs, **[R]** the fork
+maintainer's own report, **[E]** estimate (the Milestone 3 bench is how to check it).
 
 ## Bottom line
 
@@ -33,7 +33,7 @@ own report, **[E]** estimate (the Milestone 3 bench is how to check it).
    Feb 2026 "wan 2.2 VRAM optimizations" commit (`528399f9`, "saves ~2.5GB+ of VRAM for 14B") fixes a per-token
    expansion that only musubi's own Wan implementation had **[O][L]**. Only the TI2V-5B per-token path still expands.
 5. **What is actually worth porting for the local 24 GB Wan 2.2 recipe**, ranked in §4: a custom block loop with
-   fused pointwise helpers (blissful's `--optimized_compile` mechanism, which gave Ryan the "MAJOR" VRAM win on
+   fused pointwise helpers (blissful's `--optimized_compile` mechanism, which gave the maintainer the "MAJOR" VRAM win on
    Linux **[R]**), the block-name fix so `block_compile` compiles Wan, activation offloading wired into that loop
    (−0.39 MiB/token on 14B: about −5.2 GiB at 49 f/512², −8.4 GiB at 81 f/512²), the FA2-then-cuDNN attention policy,
    and `checkpoint_every_n`. The 81-frame FPV clips are currently trained at 49 frames; the first three items are what
@@ -77,7 +77,7 @@ inside. Each is 3 to 5 separate kernels with fp32 `(B, S, 5120)` temporaries, an
 saves the fp32 LayerNorm input and the fp32 products. At 49 f/512² (13,312 tokens) one fp32 temporary is 273 MB, at
 81 f/512² (21,504 tokens) 440 MB; several are alive at the backward peak **[L][E]**. This is exactly what blissful's
 `--optimized_compile` fuses: `block._forward = torch.compile(block._forward, **compile_args)` with `get_modulation`
-kept eager via `@torch.compiler.disable()` (`blissful/model.py:567-586,1044-1097`) **[O]**; Ryan's Sep 2025 Linux
+kept eager via `@torch.compiler.disable()` (`blissful/model.py:567-586,1044-1097`) **[O]**; the maintainer's Sep 2025 Linux
 report of a "MAJOR improvement in VRAM management" from `--optimized_compile --rope_func comfy` **[R]** and Sarania's
 "~10% faster, several GB less" **[O]** come from this. The fork's `fused_pointwise` machinery (`_pointwise` compiles
 only the pointwise function, Linears stay eager, falls back to eager on CPU or inside a compiled region) is the
