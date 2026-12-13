@@ -3016,7 +3016,8 @@ class TextEmbeddingCachingMixin:
                 start = 0
                 while start < len(pending):
                     chunk = pending[start:start + size]
-                    embeds = self.sd.encode_prompt([c for _, c in chunk])
+                    with torch.no_grad():
+                        embeds = self.sd.encode_prompt([c for _, c in chunk])
                     if isinstance(embeds, AdvancedPromptEmbeds):
                         batch_ok[0] = True
                         parts = AdvancedPromptEmbeds.split_prompt_embeds(embeds, len(chunk))

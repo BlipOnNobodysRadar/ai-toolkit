@@ -567,9 +567,21 @@ class Wan21(BaseModel):
         )[0]
         return noise_pred
 
+    @torch.no_grad()
     def get_prompt_embeds(self, prompt: str) -> PromptEmbeds:
-        if self.pipeline.text_encoder.device != self.device_torch:
-            self.pipeline.text_encoder.to(self.device_torch)
+        dual = getattr(self, "model", None)
+        if dual is not None and hasattr(dual, "transformer_1") and hasattr(dual, "transformer_2"):
+            t1_managed = hasattr(dual.transformer_1, "_memory_manager")
+            t2_managed = hasattr(dual.transformer_2, "_memory_manager")
+            if self.model_config.low_vram and not (t1_managed or t2_managed):
+                dual.transformer_1.to("cpu")
+                dual.transformer_2.to("cpu")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+        te = self.pipeline.text_encoder
+        if not hasattr(te, "_memory_manager") and te.device != self.device_torch:
+            te.to(self.device_torch)
         prompt_embeds, _ = self.pipeline.encode_prompt(
             prompt,
             do_classifier_free_guidance=False,
