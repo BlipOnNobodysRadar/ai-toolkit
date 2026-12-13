@@ -1217,3 +1217,63 @@ def test_astra_reaudit_comfy_diffusion_model_sdxl_and_live_cp_target_and_exact_z
         "alpha": 3.0, "scalar": None,
     }
     assert lo.bank_basis([zero_entry], basis="delta").shape == (0, 16)
+
+
+def test_apply_gradient_per_module_matches_penalty_across_dtypes_bank_and_cp(tmp_path):
+    """Per-module apply_gradient() must match single-graph penalty() backward across bf16/fp32, frozen & CP modules."""
+    cp_mod = SimpleNamespace(
+        lora_name="lora_unet_down_blocks_0_resnets_0_conv1",
+        lora_down=torch.nn.Conv2d(6, 4, kernel_size=1, bias=False),
+        lora_mid=torch.nn.Conv2d(4, 4, kernel_size=3, bias=False),
+        lora_up=torch.nn.Conv2d(4, 8, kernel_size=1, bias=False),
+    )
+    cp_ref = SimpleNamespace(
+        lora_name="lora_unet_down_blocks_0_resnets_0_conv1",
+        lora_down=copy.deepcopy(cp_mod.lora_down),
+        lora_mid=copy.deepcopy(cp_mod.lora_mid),
+        lora_up=copy.deepcopy(cp_mod.lora_up),
+    )
+    m_fp32 = linear_lora("lora_unet_down_blocks_1_attentions_0_proj_in", r=4, d_in=16, seed=3, dtype=torch.float32)
+    m_bf16 = linear_lora("lora_unet_up_blocks_1_attentions_0_proj_out", r=4, d_in=16, seed=4, dtype=torch.bfloat16)
+    m_frozen = linear_lora("lora_unet_unmatched", r=4, d_in=16, seed=5, dtype=torch.float32)
+    m_frozen.lora_down.weight.requires_grad_(False)
+
+    bank_path = tmp_path / "mixed_bank.safetensors"
+    save_file({
+        "lora_unet_down_blocks_0_resnets_0_conv1.lora_down.weight": cp_mod.lora_down.weight.detach().clone(),
+        "lora_unet_down_blocks_0_resnets_0_conv1.lora_mid.weight": cp_mod.lora_mid.weight.detach().clone(),
+        "lora_unet_down_blocks_0_resnets_0_conv1.lora_up.weight": cp_mod.lora_up.weight.detach().clone(),
+        "lora_unet_down_blocks_0_resnets_0_conv1.alpha": torch.tensor(4.0),
+        "lora_unet_down_blocks_1_attentions_0_proj_in.lora_down.weight": m_fp32.lora_down.weight.detach().clone(),
+        "lora_unet_down_blocks_1_attentions_0_proj_in.lora_up.weight": torch.randn(12, 4),
+        "lora_unet_down_blocks_1_attentions_0_proj_in.alpha": torch.tensor(4.0),
+    }, str(bank_path), metadata={"format": "pt"})
+
+    mods_new = [cp_mod, m_fp32, m_bf16, m_frozen]
+    mods_ref = [cp_ref, copy.deepcopy(m_fp32), copy.deepcopy(m_bf16), copy.deepcopy(m_frozen)]
+    cfg = cm.TrainConfig(ortho_self_weight=0.25, ortho_bank_weight=0.6, ortho_bank_paths=[str(bank_path)])
+    with pytest.warns(RuntimeWarning, match="matches 2 of the network's 4"):
+        reg_new = lo.from_config(cfg, FakeNetwork(mods_new))
+    with pytest.warns(RuntimeWarning, match="matches 2 of the network's 4"):
+        reg_ref = lo.from_config(cfg, FakeNetwork(mods_ref))
+
+    scale = 2.5
+    logs_new = reg_new.apply_gradient("cpu", scale=scale)
+    loss_ref, logs_ref = reg_ref.penalty("cpu")
+    ref_params = [p for m in mods_ref for p in lo._module_down_params(m) if p.requires_grad]
+    ref_grads = torch.autograd.grad(loss_ref * scale, ref_params, allow_unused=True)
+    for p, g in zip(ref_params, ref_grads):
+        p.grad = g.to(dtype=p.dtype) if g is not None else None
+
+    assert logs_new["loss/ortho_self"].item() == pytest.approx(logs_ref["loss/ortho_self"].item(), rel=1e-6, abs=1e-6)
+    assert logs_new["loss/ortho_bank"].item() == pytest.approx(logs_ref["loss/ortho_bank"].item(), rel=1e-6, abs=1e-6)
+    assert m_frozen.lora_down.weight.grad is None
+
+    new_params = [p for m in mods_new for p in lo._module_down_params(m) if p.requires_grad]
+    for p_new, p_ref in zip(new_params, ref_params):
+        assert p_new.grad is not None and p_ref.grad is not None
+        if p_new.dtype == torch.float32:
+            assert (p_new.grad - p_ref.grad).abs().max().item() < 1e-6
+        else:
+            # bf16 has 7 mantissa bits (~7.8e-3 ULP step), so scaling before vs after fp32 autograd can differ by 1 ULP
+            assert torch.allclose(p_new.grad.float(), p_ref.grad.float(), rtol=1e-2, atol=1e-4)

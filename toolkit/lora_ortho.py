@@ -389,36 +389,84 @@ class OrthoRegularizer:
         """Add ``scale * d(penalty)/d(param)`` to every active module's pending gradient; returns the logs.
 
         Call once per optimizer step after the window's data backward has finished and the offloaded gradient
-        transfers are joined (``SDTrainer.hook_train_loop``). Only parameters with ``requires_grad=True`` are
-        differentiated (safe under Adafactor ``do_paramiter_swapping`` and partially frozen adapters)."""
+        transfers are joined (``SDTrainer.hook_train_loop``). Differentiates module-by-module so peak memory stays
+        O(1 module) even at high ranks/module counts while producing identical gradients and logs to ``penalty()``.
+        Only parameters with ``requires_grad=True`` are differentiated (safe under Adafactor
+        ``do_paramiter_swapping`` and partially frozen adapters)."""
         if not (math.isfinite(scale) and scale > 0):
             raise ValueError("ortho gradient scale must be finite and positive")
-        active_params: List[torch.Tensor] = []
-        seen = set()
-        for module in self.modules:
+        if self.self_weight == 0 and self.bank_weight == 0:
+            return {}
+        log_device = device if device is not None else self.modules[0].lora_down.weight.device
+        n_mods = len(self.modules)
+        n_bank = len(self.bank_bases)
+        self_sum = torch.zeros((), device=log_device, dtype=torch.float32)
+        bank_sum = torch.zeros((), device=log_device, dtype=torch.float32)
+        eyes: Dict[Tuple[int, torch.device, torch.dtype], torch.Tensor] = {}
+
+        for index, module in enumerate(self.modules):
+            mod_params: List[torch.Tensor] = []
+            seen = set()
             for p in _module_down_params(module):
                 if p.requires_grad and id(p) not in seen:
                     seen.add(id(p))
-                    active_params.append(p)
-        if not active_params:
-            with torch.no_grad():
-                _, logs = self.penalty(device)
-            return logs
-        total, logs = self.penalty(device)
-        if not total.requires_grad:
-            return logs
-        grads = torch.autograd.grad(total, active_params, allow_unused=True)
-        with torch.no_grad():
-            for weight, grad in zip(active_params, grads):
-                if grad is None:
-                    continue
-                if scale != 1.0:
-                    grad = grad * scale
-                grad = grad.to(dtype=weight.dtype)
-                if weight.grad is None:
-                    weight.grad = grad.contiguous()
-                else:
-                    weight.grad.add_(grad)
+                    mod_params.append(p)
+
+            if not mod_params:
+                with torch.no_grad():
+                    flat = _effective_down(module).flatten(1).float()
+                    unit = F.normalize(flat, dim=-1, eps=EPS)
+                    if self.self_weight > 0:
+                        r = flat.shape[0]
+                        eye = eyes.setdefault((r, unit.device, unit.dtype),
+                                              torch.eye(r, device=unit.device, dtype=unit.dtype))
+                        stacked_unit = unit.unsqueeze(0)
+                        gram = torch.bmm(stacked_unit, stacked_unit.transpose(1, 2))
+                        self_sum = self_sum + ((gram - eye).square().sum(dim=(1, 2)) / r).sum().to(log_device)
+                    if self.bank_weight > 0 and index in self.bank_bases:
+                        basis = self._basis_on(index, unit.device)
+                        bank_sum = bank_sum + ((unit @ basis.T).square().sum() / flat.shape[0]).to(log_device)
+                continue
+
+            flat = _effective_down(module).flatten(1).float()
+            unit = F.normalize(flat, dim=-1, eps=EPS)
+            mod_loss = None
+            if self.self_weight > 0:
+                r = flat.shape[0]
+                eye = eyes.setdefault((r, unit.device, unit.dtype),
+                                      torch.eye(r, device=unit.device, dtype=unit.dtype))
+                stacked_unit = unit.unsqueeze(0)
+                gram = torch.bmm(stacked_unit, stacked_unit.transpose(1, 2))
+                s_val = ((gram - eye).square().sum(dim=(1, 2)) / r).sum()
+                self_sum = self_sum + s_val.detach().to(log_device)
+                term = (self.self_weight / n_mods) * s_val
+                mod_loss = term
+            if self.bank_weight > 0 and index in self.bank_bases:
+                basis = self._basis_on(index, unit.device)
+                b_val = (unit @ basis.T).square().sum() / flat.shape[0]
+                bank_sum = bank_sum + b_val.detach().to(log_device)
+                term = (self.bank_weight / n_bank) * b_val
+                mod_loss = term if mod_loss is None else mod_loss + term
+
+            if mod_loss is not None and mod_loss.requires_grad:
+                grads = torch.autograd.grad(mod_loss, mod_params, allow_unused=True)
+                with torch.no_grad():
+                    for weight, grad in zip(mod_params, grads):
+                        if grad is None:
+                            continue
+                        if scale != 1.0:
+                            grad = grad * scale
+                        grad = grad.to(dtype=weight.dtype)
+                        if weight.grad is None:
+                            weight.grad = grad.contiguous()
+                        else:
+                            weight.grad.add_(grad)
+
+        logs: Dict[str, torch.Tensor] = {}
+        if self.self_weight > 0:
+            logs["loss/ortho_self"] = self_sum / n_mods
+        if self.bank_weight > 0:
+            logs["loss/ortho_bank"] = bank_sum / n_bank
         return logs
 
     def self_orthogonality(self) -> float:
